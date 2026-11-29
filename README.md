@@ -144,6 +144,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 > **Notes on Transports & v2.7.1 Fixes:**
 > - **DTLS:** Permanently removed in v2.7 due to persistent upstream packet-handling instabilities.
 > - **Setup Link Rule:** Only the Iran server generates a `tuntunnel://` setup link. The foreign server applies it.
+> - **v2.7.5 Fixes:** `tuntunnel-core` no longer uses kernel splice (it capped Iran→Abroad at ~35 Mbps on direct-wrapped backhaul/rathole/backpack); direct now starts from Iran and runs both ways at full speed; `health`/`test` ignore stale journal errors; benchmark launches core with `-config`.
 > - **v2.7.1 Fixes:** Embedded `bundle_runner.py` and fixed `TE_SOURCE` / `<stdin>` path resolution across `create`, `join`, `link apply`, and `edit`; enabled `smux` multiplexing (`pool`) on `httpupgrade-tls` and `pango-tls`; bound GRE/private endpoints directly instead of `0.0.0.0`; fixed multi-IP `link_commands` endpoint selection and added `TCPMSS` clamping for GRE/IPIP/VXLAN carriers; fixed `pango-tcp` benchmark transport parity; ensured systemd units pick system `python3`.
 
 ## Benchmark
