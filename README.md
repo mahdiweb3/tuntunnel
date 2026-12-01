@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v2.8.2 release notes](docs/v2.8.2.md)
+[English](README.md) | [فارسی](README.fa.md) | [v2.7.6 release notes](docs/v2.7.6.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 

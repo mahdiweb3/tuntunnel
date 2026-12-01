@@ -62,20 +62,38 @@ report = json.loads(Path(sys.argv[2]).read_text())
 rows = report['results']
 assert rows and all(set(r['connection']) == {'direct', 'reverse'} for r in rows)
 eligible = sum('speed_orientation' in r for r in rows)
+if os.environ.get('TT_TEST_PARALLEL') == '1':
+    windows = []
+    for r in rows:
+        up, down = r['runs']
+        assert up['started'] == down['started'] < up['ended'] == down['ended'], r['profile']
+        assert min(up['bytes_received'], down['bytes_received']) > 0, r['profile']
+        windows.append((up['started'], up['ended']))
+    assert len(windows) >= 2 and max(start for start, _ in windows) < min(end for _, end in windows), windows
+    print('Parallel speed windows overlap across transports; both directions moved bytes')
 for side in ('iran', 'abroad'):
     log = Path(sys.argv[1]).with_name(side + '.log').read_text()
     log = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', log).replace('\r', '')
-    phases = re.findall(r'^[12]/2 (?:Connection screening|Connection done|Speed \|).*', log, re.M)
-    assert len(phases) == 3, (side, phases)
-    assert phases[0].startswith('1/2 Connection screening')
-    assert phases[1] == f'1/2 Connection done | {eligible} of {len(rows)} held'
-    assert phases[2].startswith(f'2/2 Speed | {eligible}/{len(rows)} eligible')
-    assert log.count('TUNTUNNEL CONNECTION TEST') == 1 and 'Works Steadily:' in log, side
-    if eligible and os.environ.get('TT_TEST_TTY') == '1':
-        assert re.search(r'\x1b\[\d+A', Path(sys.argv[1]).with_name(side + '.log').read_text()), side
-        assert log.count('RESULT  KIND') > 1 and re.search(r'\b(?:QUEUED|SPEED)\s+0/2', log), side
+    phases = re.findall(r'^(?:[12]/2  |     Passed:).*', log, re.M)
+    assert phases == ['1/2  Connection checks', f'     Passed: {eligible}/{len(rows)} transports',
+                      f'2/2  Speed tests · {eligible} transports'], (side, phases)
+    if os.environ.get('TT_TEST_TTY') == '1':
+        assert f'Checking links  {len(rows)*2}/{len(rows)*2}' in log, side
+        assert all(len(line) < 40 for line in log.splitlines()
+                   if line.startswith(('1/2  ', '2/2  ', '  Checking links', '  Retesting links'))), side
+    assert log.count('TUNTUNNEL BENCHMARK SUMMARY') == 1, side
     assert '\nFinished | elapsed ' in log
-    assert all(r['profile'] not in log for r in rows if r['status'] == 'filtered'), side
+    verdict = log.split('TUNTUNNEL BENCHMARK SUMMARY', 1)[1]
+    for r in rows:
+        assert (r['profile'][:16] in verdict) == (r['status'] == 'ok'), (side, r['profile'])
+    if os.environ.get('TT_TEST_TTY') == '1':
+        assert re.search(r'\x1b\[\d+A', Path(sys.argv[1]).with_name(side + '.log').read_text()), side
+        assert '| PROFILE' in log and '| ENGINE' in log, side
+        speed = log.split('2/2  Speed tests', 1)[1].split('Finished |', 1)[0]
+        if sys.argv[3] == 'both':
+            assert 'tt-tcp' not in speed and not re.search(r'\bFAIL(?:ED)?\b', log), side
+        if eligible:
+            assert 'Measured' in speed and '| PROFILE' in speed, side
 print(f'Both UIs: one final table each, {len(rows)*2} connection checks, {eligible} speed results')
 if sys.argv[3] != 'none':
     row, = json.loads(Path(sys.argv[2]).read_text())['results']
