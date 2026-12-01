@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v2.7.6 release notes](docs/v2.7.6.md)
+[English](README.md) | [فارسی](README.fa.md) | [v2.8.0 release notes](docs/v2.8.0.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -109,7 +109,7 @@ Choose **Update TunTunnel** (option 5) or run:
 tuntunnel update
 ```
 
-The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash and embedded Python, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. It never downgrades a newer local build. A native installation becomes the equivalent source launcher and still requires Python 3. Reopen `tuntunnel` after updating. Older versions without this option need the installation command above once.
+The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash and embedded Python, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest version never downgrades a newer build. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Older versions without this option need the installation command above once.
 
 Review downloaded scripts before running them as root. Only use a repository and branch you trust.
 
