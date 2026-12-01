@@ -72,7 +72,7 @@ def run_case(profile, direction, cdn=False):
         env = None
         if cdn:
             edge = port()
-            d['cdn'] = f'wss://localhost:{edge}/tuntunnel/test'
+            d['cdn'] = f'wss://localhost:{edge}/tuntunnel/test~edge'
             subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
                             '-nodes', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
                             '-keyout', str(tmp / 'edge.key'), '-out', str(tmp / 'edge.pem')],
@@ -80,7 +80,7 @@ def run_case(profile, direction, cdn=False):
             (tmp / 'Caddyfile').write_text(
                 '{\n admin off\n auto_https off\n}\n'
                 f'https://localhost:{edge} {{\n tls {tmp}/edge.pem {tmp}/edge.key\n'
-                f' reverse_proxy /tuntunnel/test 127.0.0.1:{ports[0]}\n}}\n')
+                f' reverse_proxy /tuntunnel/test~edge 127.0.0.1:{ports[0]}\n}}\n')
             env = dict(os.environ, SSL_CERT_FILE=str(tmp / 'edge.pem'), XDG_CONFIG_HOME=str(tmp), XDG_DATA_HOME=str(tmp))
         try:
             bundles = {r: cli.config_bundle(d, r, tmp) for r in ('server', 'client')}
@@ -91,11 +91,11 @@ def run_case(profile, direction, cdn=False):
             return 'no-binary', ','.join(e for (e, _), b in bins.items() if not b)
         stop, procs = threading.Event(), []
 
-        def echo():
-            with socket.socket(type=socket.SOCK_DGRAM if network == 'udp' else socket.SOCK_STREAM) as srv:
+        def echo(proto):
+            with socket.socket(type=socket.SOCK_DGRAM if proto == 'udp' else socket.SOCK_STREAM) as srv:
                 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 srv.bind(('127.0.0.1', ports[2])); srv.settimeout(.2)
-                if network == 'udp':
+                if proto == 'udp':
                     while not stop.is_set():
                         try:
                             data, peer = srv.recvfrom(65535)
@@ -116,7 +116,8 @@ def run_case(profile, direction, cdn=False):
                                 c.sendall(b)
                         except OSError:
                             pass
-        threading.Thread(target=echo, daemon=True).start()
+        for proto in ('tcp', 'udp') if network == 'both' else (network,):
+            threading.Thread(target=echo, args=(proto,), daemon=True).start()
         try:
             if cdn:
                 procs.append(subprocess.Popen(['caddy', 'run', '--config', str(tmp / 'Caddyfile'), '--adapter', 'caddyfile'],
@@ -131,15 +132,16 @@ def run_case(profile, direction, cdn=False):
             deadline, blob = time.monotonic() + 25, b'x' * 262144
             while True:
                 try:
-                    if network == 'udp':
+                    if network in ('udp', 'both'):
                         with socket.socket(type=socket.SOCK_DGRAM) as c:
                             c.settimeout(2)
-                            probe = os.urandom(1200)
-                            for _ in range(8):
+                            for size in (1, 1200, 16384, 0) if network == 'both' else (1200,) * 8:
+                                probe = os.urandom(size)
                                 c.sendto(probe, ('127.0.0.1', ports[1]))
                                 if c.recvfrom(65535)[0] != probe:
                                     raise OSError('UDP payload mismatch')
-                        return 'ok', '8 x 1200 UDP bytes matched'
+                        if network == 'udp':
+                            return 'ok', '8 x 1200 UDP bytes matched'
                     with socket.create_connection(('127.0.0.1', ports[1]), timeout=1) as c:
                         c.settimeout(4); c.sendall(blob); got = b''
                         while len(got) < len(blob):
@@ -148,7 +150,7 @@ def run_case(profile, direction, cdn=False):
                                 break
                             got += chunk
                         if got == blob:
-                            return 'ok', f'{len(blob)} TCP bytes matched'
+                            return 'ok', f'{len(blob)} TCP bytes matched' + ('; UDP datagrams matched' if network == 'both' else '')
                 except OSError:
                     pass
                 if time.monotonic() > deadline:

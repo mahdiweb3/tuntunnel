@@ -344,8 +344,6 @@ def validate(d):
 
     if p['engine'] in CORE_WRAPPED and direction_for(d) == 'direct' and any(m['network'] != 'tcp' for m in d['maps']):
         raise ValueError(f"{p['engine']} direct mode runs through tuntunnel-core and carries TCP mappings only.")
-    if p['engine'] == 'tuntunnel-core' and any(m['network'] != 'tcp' for m in d['maps']):
-        raise ValueError('tuntunnel-core carries TCP mappings only.')
     if p['engine'] == 'native':
         if direction_for(d) != 'direct':
             raise ValueError('IPIP is symmetric and has no reverse dial mode.')
@@ -777,7 +775,8 @@ def make_config(d, role, directory):
         return {role: cfg}
     if p['engine'] == 'tuntunnel-core':
         token = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + d['secret']).encode()).digest()).decode()
-        maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(d['target'], m['target'])) for m in d['maps']]
+        maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(d['target'], m['target']),
+                     network=m['network']) for m in d['maps']]
         tr = p['transport']
         pool = d.get('pool', 16) if 'mux' in tr else 0
         if d.get('cdn'):
@@ -1027,19 +1026,20 @@ def _link_action(d, role, up):
                      '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
 
 
-def core_binary(require_cdn=False):
+def core_binary(require_cdn=False, require_udp=False):
     """tuntunnel-core: local build first, else the checksummed asset of this tuntunnel release."""
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
     if not arch:
         raise RuntimeError('Unsupported CPU architecture.')
-    if require_cdn:
-        target = BIN / f'tuntunnel-core-{VERSION}-cdn'
-        for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
-                     _self_path().parent / '.tools' / 'tuntunnel-core', target):
-            if not cand.is_file() or not os.access(cand, os.X_OK):
-                continue
-            if run([str(cand), '-cdn-support'], check=False, timeout=5).returncode != 0:
-                continue
+    flags = [flag for required, flag in ((require_cdn, '-cdn-support'), (require_udp, '-udp-support')) if required]
+    def supported(path):
+        return path.is_file() and os.access(path, os.X_OK) and all(
+            run([str(path), flag], check=False, timeout=5).returncode == 0 for flag in flags)
+    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '')
+    target = BIN / f'tuntunnel-core-{VERSION}{suffix}'
+    for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
+                 _self_path().parent / '.tools' / 'tuntunnel-core', target):
+        if supported(cand):
             if cand.resolve() != target.resolve():
                 BIN.mkdir(parents=True, exist_ok=True)
                 with tempfile.TemporaryDirectory(dir=BIN) as tmp:
@@ -1047,20 +1047,9 @@ def core_binary(require_cdn=False):
                     shutil.copy2(cand, pending)
                     os.replace(pending, target)
             return target
-    else:
-        target = BIN / f'tuntunnel-core-{VERSION}'
-        if target.is_file() and os.access(target, os.X_OK):
-            return target
-        for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
-                     _self_path().parent / '.tools' / 'tuntunnel-core', BIN / f'tuntunnel-core-{VERSION}-cdn'):
-            if cand.is_file() and os.access(cand, os.X_OK):
-                BIN.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(cand, target)
-                target.chmod(0o755)
-                return target
     asset = f'tuntunnel-core-linux-{arch}'
     blob = sums = None
-    for ver in ((f'v{VERSION}',) if require_cdn else (f'v{VERSION}', 'v2.7.1')):
+    for ver in ((f'v{VERSION}',) if flags else (f'v{VERSION}', 'v2.7.1')):
         base = f'https://github.com/mahdiweb3/tuntunnel/releases/download/{ver}'
         try:
             with urllib.request.urlopen(f'{base}/{asset}', timeout=120) as resp:
@@ -1080,8 +1069,8 @@ def core_binary(require_cdn=False):
         pending = Path(tmp) / target.name
         pending.write_bytes(blob)
         pending.chmod(0o755)
-        if require_cdn and run([str(pending), '-cdn-support'], check=False, timeout=5).returncode != 0:
-            raise RuntimeError('Release core does not support CDN mode.')
+        if not supported(pending):
+            raise RuntimeError('Release core lacks required capabilities: ' + ', '.join(flags))
         os.replace(pending, target)
     return target
 
@@ -1286,7 +1275,11 @@ def stage_bundle(d, role, directory):
     commands = []
     primary = None
     for item in config_bundle(d, role, directory):
-        binary = core_binary(require_cdn=True) if item['engine'] == 'tuntunnel-core' and d.get('cdn') else download_engine(item['engine'], pin=item.get('pin'))
+        if item['engine'] == 'tuntunnel-core':
+            binary = core_binary(require_cdn=bool(d.get('cdn')),
+                                 require_udp=any(m.get('network') in ('udp', 'both') for m in item['config']['maps']))
+        else:
+            binary = download_engine(item['engine'], pin=item.get('pin'))
         primary = primary or binary
         cfg = directory / item['name']
         write(cfg, json.dumps(item['config'], indent=2) if isinstance(item['config'], dict) else item['config'])

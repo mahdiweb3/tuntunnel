@@ -754,7 +754,8 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
         direction = p.get('direction', 'direct')
         tr = p['transport']
         auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
-        maps = [dict(entry=endpoint(loop, e), target=endpoint(loop, b)) for e, b in pairs]
+        maps = [dict(entry=endpoint(loop, e), target=endpoint(loop, b),
+                     network='both' if udp and e == entry else 'tcp') for e, b in pairs]
         pool_sz = pool if 'mux' in tr else 0
         server = dict(listen=endpoint(server_ip, tunnel), connect=False, mode=direction,
                       transport=tr, pool=pool_sz, token=auth, maps=maps)
@@ -1606,9 +1607,6 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
     if p.get('unsupported'):
         result.update(status='unsupported', reason=p.get('unsupported'))
         return result
-    if p['engine'] == 'tuntunnel-core' and opts.udp:
-        result.update(status='unsupported', reason='tuntunnel-core supports TCP mappings only')
-        return result
     if p['engine'] == 'native':
         if a.target == b.target or ar['ip'] == br['ip']:
             result.update(status='unsupported', reason='IPIP requires two distinct IPv4 endpoints')
@@ -1673,6 +1671,8 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
         elif engine in ('gost', 'gost-dtls'):
             checked(node, ['bash', '-n', path])
         elif engine == 'tuntunnel-core':
+            if any(m.get('network') in ('udp', 'both') for m in config['maps']):
+                checked(node, [binary, '-udp-support'])
             checked(node, [binary, '-check', path])
         started.append((node, pname))
         node.call('start', name=pname, argv=command(engine, binary, path))
@@ -1778,7 +1778,7 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 relay, bridge_dst = entry, backend
             sc, cc = configs(profile, bp_ip, bp_client_ip, bp_port, relay, bridge_dst, token, cert, key,
                              cert_pem, ca, opts.streams, opts.pool, opts.objective, mtu,
-                             'tuntunnel-core' not in engines and (opts.udp or opts.objective == 'gaming'),
+                             not wrapped and (opts.udp or opts.objective == 'gaming'),
                              None if wrapped else echo_entry, None if wrapped else echo_backend)
             if p.get('outer_tls'):
                 cc = cc.replace(endpoint(loop, inner), endpoint(loop, bridge))
@@ -1820,7 +1820,7 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
         started.append((a, f"{p['id']}-speed"))
         for trial in range(opts.rounds):
             result['runs'].extend(measure(trial, opts.udp))
-            if opts.objective == 'gaming' and 'tuntunnel-core' not in engines:
+            if opts.objective == 'gaming' and not wrapped:
                 result['udp_runs'].extend(measure(trial, udp=True, gaming=True))
         resources = [node.call('resources_end', id=p['id']) for node in metered]
         metered.clear()
@@ -1846,7 +1846,9 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 and not result['latency_failures'] and not result['loaded_failures']
                 and (opts.objective != 'gaming' or result['gaming_udp_ok'])) else 'partial'
             if result['status'] == 'partial':
-                result['reason'] = split['reason'] or 'incomplete transfer, idle/loaded echo failure, or missing gaming UDP metrics'
+                result['reason'] = split['reason'] or (
+                    'Wrapped profile is TCP only' if opts.objective == 'gaming' and wrapped else
+                    'incomplete transfer, idle/loaded echo failure, or missing gaming UDP metrics')
         else:
             result['status'] = 'failed'
             result['reason'] = split['reason'] or 'missing successful transfer in one/both directions'
@@ -1964,7 +1966,7 @@ def tunnel_scripts(profile_id, engine=None):
 
 
 def print_results(report):
-    results = [r for r in report.get('results', []) if r.get('status') == 'ok']
+    results = [r for r in report.get('results', []) if r.get('status') != 'filtered']
     ranking = report.get('ranking', [])
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
@@ -1982,15 +1984,24 @@ def print_results(report):
         pid = r.get('profile', '-')[:16]
         guide = tunnel_scripts(r.get('profile', ''), r.get('engine'))
         scr = guide['short'][:19]
-        st = (r.get('status') or 'failed').upper()[:8]
+        st = (r.get('status') or 'failed').upper()
+        if st == 'UNSUPPORTED':
+            st = 'N/A'
         s = r.get('summary') or {}
         d_mbps = s.get('up_mbps', (r.get('direct') or {}).get('mbps'))
         rev_mbps = s.get('down_mbps', (r.get('reverse') or {}).get('mbps'))
-        d_str = f'{d_mbps:.2f} Mbps' if isinstance(d_mbps, (int, float)) and (d_mbps > 0 or st in ('OK', 'PARTIAL')) else '-'
-        r_str = f'{rev_mbps:.2f} Mbps' if isinstance(rev_mbps, (int, float)) and (rev_mbps > 0 or st in ('OK', 'PARTIAL')) else '-'
+        d_str = f'{d_mbps:.2f} Mbps' if isinstance(d_mbps, (int, float)) and d_mbps > 0 else '-'
+        r_str = f'{rev_mbps:.2f} Mbps' if isinstance(rev_mbps, (int, float)) and rev_mbps > 0 else '-'
         rtt = s.get('loaded_rtt_p95_ms') or s.get('rtt_p95_ms')
         rtt_str = f'{rtt:.1f} ms' if isinstance(rtt, (int, float)) and rtt > 0 else '-'
-        if s.get('udp_jitter_ms') is not None:
+        checks = r.get('connection', {})
+        if st != 'OK' or any(c['status'] != 'ok' for c in checks.values()):
+            links = '/'.join({'ok': 'OK', 'failed': 'FAIL'}.get(checks.get(d, {}).get('status'), 'N/A')
+                             for d in ('direct', 'reverse'))
+            note = f'Link {links}'
+            if st == 'N/A' and 'TCP mappings only' in r.get('reason', ''):
+                note = 'TCP only; no UDP'
+        elif s.get('udp_jitter_ms') is not None:
             note = f'jit={s["udp_jitter_ms"]:.1f}ms loss={s.get("udp_loss_percent", 0):.1f}%'
         elif s.get('rtt_p50_ms') is not None:
             note = f'p50={s["rtt_p50_ms"]:.1f}ms rtx={s.get("retransmits", 0)}'
@@ -2018,7 +2029,7 @@ def print_results(report):
                 print(f'|   Runner-ups               : {", ".join(ranking[1:4])}')
             print(line)
     else:
-        print('| BEST TRANSPORT: None (no transport completed both Direct and Reverse checks without failure)                 |')
+        print('| BEST TRANSPORT: None (no result met all ranking criteria)                                                                        |')
         print(line)
 
 

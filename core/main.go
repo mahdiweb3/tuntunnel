@@ -22,8 +22,9 @@ import (
 )
 
 type mapping struct {
-	Entry  string `json:"entry"`
-	Target string `json:"target"`
+	Entry   string `json:"entry"`
+	Target  string `json:"target"`
+	Network string `json:"network,omitempty"`
 }
 
 type config struct {
@@ -70,6 +71,11 @@ func (c config) validate() error {
 		return errors.New("client needs peer, server needs listen")
 	}
 	for _, m := range c.Maps {
+		switch m.Network {
+		case "", "tcp", "udp", "both":
+		default:
+			return fmt.Errorf("invalid mapping network %q", m.Network)
+		}
 		for _, a := range []string{m.Entry, m.Target} {
 			if _, _, err := net.SplitHostPort(a); err != nil {
 				return fmt.Errorf("bad address %q: %v", a, err)
@@ -210,11 +216,35 @@ func (n *node) serve(l net.Listener, handle func(net.Conn)) {
 	}()
 }
 
-func (n *node) dialTarget(idx uint32) (net.Conn, error) {
-	if int(idx) >= len(n.cfg.Maps) {
-		return nil, errors.New("unknown mapping")
+func (n *node) bridgeTarget(idx uint32, peer net.Conn) {
+	defer peer.Close()
+	udp := idx&udpFlag != 0
+	idx &^= udpFlag
+	if uint64(idx) >= uint64(len(n.cfg.Maps)) {
+		return
 	}
-	return net.DialTimeout("tcp", n.cfg.Maps[idx].Target, dialWait)
+	m := n.cfg.Maps[idx]
+	proto := "tcp"
+	if udp {
+		if m.Network != "udp" && m.Network != "both" {
+			return
+		}
+		proto = "udp"
+	} else if m.Network == "udp" {
+		return
+	}
+	d := net.Dialer{Timeout: dialWait}
+	t, err := d.DialContext(n.ctx, proto, m.Target)
+	if err != nil {
+		log.Printf("target: %v", err)
+		return
+	}
+	defer t.Close()
+	if udp {
+		n.bridgeDatagrams(peer, t)
+	} else {
+		splice(peer, t)
+	}
 }
 
 // server side: authenticated inbound peer connections
@@ -230,13 +260,7 @@ func (n *node) onPeer(c net.Conn) {
 	}
 	switch {
 	case kind == kindDirect && n.cfg.Mode == "direct":
-		t, err := n.dialTarget(arg)
-		if err != nil {
-			log.Printf("target: %v", err)
-			c.Close()
-			return
-		}
-		splice(c, t)
+		n.bridgeTarget(arg, c)
 	case kind == kindControl && n.cfg.Mode == "reverse":
 		n.mu.Lock()
 		if n.control != nil {
@@ -256,12 +280,13 @@ func (n *node) onPeer(c net.Conn) {
 		n.mu.Lock()
 		ch := n.pending[arg]
 		delete(n.pending, arg)
+		if ch != nil {
+			ch <- c
+		}
 		n.mu.Unlock()
 		if ch == nil {
 			c.Close()
-			return
 		}
-		ch <- c
 	default:
 		c.Close()
 	}
@@ -287,38 +312,47 @@ func (n *node) sendControl(id, idx uint32) error {
 	return err
 }
 
-// server side, reverse mode: entry accepted, ask the client to open a data stream
-func (n *node) reverseEntry(idx uint32, c net.Conn) {
+// openEntry opens a carrier stream in either initiation topology.
+func (n *node) openEntry(idx uint32) (net.Conn, error) {
+	if n.cfg.Connect {
+		return dialVia(n.ctx, n.car, kindDirect, idx)
+	}
 	n.mu.Lock()
 	n.nextID++
+	if n.nextID == 0 {
+		n.nextID++
+	}
 	id := n.nextID
 	ch := make(chan net.Conn, 1)
 	n.pending[id] = ch
 	n.mu.Unlock()
-	if err := n.sendControl(id, idx); err != nil {
-		log.Printf("entry: %v", err)
+	defer func() {
 		n.mu.Lock()
 		delete(n.pending, id)
+		select {
+		case p := <-ch:
+			p.Close()
+		default:
+		}
 		n.mu.Unlock()
-		c.Close()
-		return
+	}()
+	if err := n.sendControl(id, idx); err != nil {
+		return nil, err
 	}
+	timer := time.NewTimer(2 * dialWait)
+	defer timer.Stop()
 	select {
 	case p := <-ch:
-		splice(c, p)
-	case <-time.After(2 * dialWait):
-		n.mu.Lock()
-		delete(n.pending, id)
-		n.mu.Unlock()
-		c.Close()
+		return p, nil
+	case <-timer.C:
+		return nil, errors.New("reverse peer timed out")
 	case <-n.ctx.Done():
-		c.Close()
+		return nil, n.ctx.Err()
 	}
 }
 
-// client side, direct mode
-func (n *node) directEntry(idx uint32, c net.Conn) {
-	p, err := dialVia(n.ctx, n.car, kindDirect, idx)
+func (n *node) tcpEntry(idx uint32, c net.Conn) {
+	p, err := n.openEntry(idx)
 	if err != nil {
 		log.Printf("peer: %v", err)
 		c.Close()
@@ -368,18 +402,12 @@ func (n *node) reverseLoop() {
 			n.wg.Add(1)
 			go func() {
 				defer n.wg.Done()
-				t, err := n.dialTarget(idx)
-				if err != nil {
-					log.Printf("target: %v", err)
-					return
-				}
 				p, err := dialVia(n.ctx, n.car, kindReverse, id)
 				if err != nil {
-					t.Close()
 					log.Printf("peer: %v", err)
 					return
 				}
-				splice(p, t)
+				n.bridgeTarget(idx, p)
 			}()
 		}
 		close(stop)
@@ -437,18 +465,26 @@ func run(ctx context.Context, cfg config, ready chan<- bound) error {
 	entrySide := cfg.Connect == (cfg.Mode == "direct")
 	if entrySide {
 		for i, m := range cfg.Maps {
-			l, err := net.Listen("tcp", m.Entry)
-			if err != nil {
-				return err
+			addr, idx := m.Entry, uint32(i)
+			if m.Network != "udp" {
+				l, err := net.Listen("tcp", addr)
+				if err != nil {
+					return err
+				}
+				n.track(l)
+				addr = l.Addr().String()
+				n.serve(l, func(c net.Conn) { n.tcpEntry(idx, c) })
 			}
-			n.track(l)
-			b.Entries = append(b.Entries, l.Addr().String())
-			idx := uint32(i)
-			if cfg.Connect {
-				n.serve(l, func(c net.Conn) { n.directEntry(idx, c) })
-			} else {
-				n.serve(l, func(c net.Conn) { n.reverseEntry(idx, c) })
+			if m.Network == "udp" || m.Network == "both" {
+				l, err := net.ListenPacket("udp", addr)
+				if err != nil {
+					return err
+				}
+				n.track(l)
+				addr = l.LocalAddr().String()
+				n.serveUDP(l, idx)
 			}
+			b.Entries = append(b.Entries, addr)
 		}
 	}
 	if cfg.Connect && cfg.Mode == "reverse" {
@@ -482,8 +518,9 @@ func main() {
 	cfgPath := flag.String("config", "", "config JSON")
 	check := flag.String("check", "", "validate config JSON and exit")
 	cdnSupport := flag.Bool("cdn-support", false, "check CDN support and exit")
+	udpSupport := flag.Bool("udp-support", false, "check UDP mapping support and exit")
 	flag.Parse()
-	if *cdnSupport {
+	if *cdnSupport || *udpSupport {
 		return
 	}
 	if *check != "" {

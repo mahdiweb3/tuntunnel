@@ -85,7 +85,7 @@ for side in ('iran', 'abroad'):
     assert '\nFinished | elapsed ' in log
     verdict = log.split('TUNTUNNEL BENCHMARK SUMMARY', 1)[1]
     for r in rows:
-        assert (r['profile'][:16] in verdict) == (r['status'] == 'ok'), (side, r['profile'])
+        assert (r['profile'][:16] in verdict) == (r['status'] != 'filtered'), (side, r['profile'])
     if os.environ.get('TT_TEST_TTY') == '1':
         assert re.search(r'\x1b\[\d+A', Path(sys.argv[1]).with_name(side + '.log').read_text()), side
         assert '| PROFILE' in log and '| ENGINE' in log, side

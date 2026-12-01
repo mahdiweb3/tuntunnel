@@ -35,7 +35,7 @@ type carrier struct {
 	rr              int
 }
 
-var wsPathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_-]+)*/?$`)
+var wsPathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_~-]+)*/?$`)
 
 func newCarrier(cfg config) (*carrier, error) {
 	k := &carrier{cfg: cfg}

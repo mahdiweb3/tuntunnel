@@ -44,10 +44,10 @@ func TestReverseReconnect(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	for _, c := range []config{
-		{Listen: ":1", Mode: "dtls", Token: make([]byte, 32), Maps: []mapping{{"127.0.0.1:1", "127.0.0.1:2"}}},
-		{Listen: ":1", Mode: "direct", Token: make([]byte, 8), Maps: []mapping{{"127.0.0.1:1", "127.0.0.1:2"}}},
+		{Listen: ":1", Mode: "dtls", Token: make([]byte, 32), Maps: []mapping{{Entry: "127.0.0.1:1", Target: "127.0.0.1:2"}}},
+		{Listen: ":1", Mode: "direct", Token: make([]byte, 8), Maps: []mapping{{Entry: "127.0.0.1:1", Target: "127.0.0.1:2"}}},
 		{Listen: ":1", Mode: "direct", Token: make([]byte, 32)},
-		{Connect: true, Mode: "direct", Token: make([]byte, 32), Maps: []mapping{{"127.0.0.1:1", "127.0.0.1:2"}}},
+		{Connect: true, Mode: "direct", Token: make([]byte, 32), Maps: []mapping{{Entry: "127.0.0.1:1", Target: "127.0.0.1:2"}}},
 	} {
 		if c.validate() == nil {
 			t.Fatalf("accepted %+v", c)
