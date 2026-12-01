@@ -38,7 +38,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '2.8.1'
+TT_VERSION = '2.8.2'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -2200,18 +2200,18 @@ def main():
                 way = direction(p, swapped)
                 check = {k: r[k] for k in ('status', 'reason', 'latency_ms') if k in r}
                 checks[p['id']][way] = check
-                reason = (check.get('reason') or '').splitlines()
-                detail = f' | {reason[0][:95]}' if reason else ''
-                ui(f'{progress} | {p["id"]} | {way.upper()}: OK' if check['status'] == 'ok' else None, progress)
+                ui(live=progress)
 
-            # ponytail: a both-way failure under shared load may be load, not the transport; recheck alone before filtering.
-            for p in run_list:
-                if all(c['status'] == 'failed' for c in checks[p['id']].values()):
-                    ui(f'1/2 Recheck | {p["id"]} | both ways failed under load, retrying alone')
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as solo:
-                        for _, swapped, r, _ in phase(solo, [(p, False), (p, True)], '1/2 Recheck',
-                                                      lambda p, swapped: run(p, swapped, probe_only=True)):
-                            checks[p['id']][direction(p, swapped)] = {k: r[k] for k in ('status', 'reason', 'latency_ms') if k in r}
+            # ponytail: isolate retries so shared load does not incorrectly filter a transport.
+            rechecks = [(p, swapped) for p in run_list
+                        if all(c['status'] == 'failed' for c in checks[p['id']].values())
+                        for swapped in (False, True)]
+            if rechecks:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as solo:
+                    for p, swapped, r, progress in phase(solo, rechecks, '1/2 Recheck',
+                                                          lambda p, swapped: run(p, swapped, probe_only=True)):
+                        checks[p['id']][direction(p, swapped)] = {k: r[k] for k in ('status', 'reason', 'latency_ms') if k in r}
+                        ui(live=progress)
             for p in run_list:
                 connection = checks[p['id']]
                 preferred = next((s for s in (False, True) if connection[direction(p, s)]['status'] == 'ok'), None)
@@ -2224,16 +2224,12 @@ def main():
                 report['results'].append(dict(profile=p['id'], engine=p['engine'], status=status,
                                               connection=connection, reason=reason, runs=[], udp_runs=[]))
 
-            gone = [r['profile'] for r in report['results']]
             ui(f'1/2 Connection done | {len(eligible)} of {total} held')
             ui(f'2/2 Speed | {len(eligible)}/{total} eligible | download + upload, both directions | held transports only')
             for p, swapped, r, progress in phase(executor, eligible, '2/2 Speed', run):
                 r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped))
                 report['results'].append(r)
-                up, down = (r.get(way, {}).get('mbps') for way in ('direct', 'reverse'))
-                direct = '-' if up is None else f'{up:.2f} Mbps'
-                reverse = '-' if down is None else f'{down:.2f} Mbps'
-                ui(f'{progress} | {p["id"]} | {r["status"].upper()} | Direct {direct} | Reverse {reverse}', progress)
+                ui(live=progress)
 
             # ponytail: shared-load zero throughput is not a transport verdict; retry once alone.
             # Solo recheck passed 6/7 of the failures seen at 8 workers.
@@ -2241,13 +2237,12 @@ def main():
               retry = [(p, s) for p, s in eligible
                      if next(r for r in report['results'] if r['profile'] == p['id'])['status'] != 'ok']
               if retry:
-                ui(f'2/2 Speed retry | {len(retry)} not ok under shared load | one at a time')
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as solo:
                     for p, swapped, r, progress in phase(solo, retry, '2/2 Retry', run):
                         r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped), retried_solo=True)
                         old = next(i for i, x in enumerate(report['results']) if x['profile'] == p['id'])
                         report['results'][old] = r
-                        ui(f'{progress} | {p["id"]} | {r["status"].upper()}', progress)
+                        ui(live=progress)
 
         key = lambda row: rank_key(row, opts.objective)
         report['ranking'] = [row['profile'] for row in sorted(report['results'], key=key, reverse=True) if key(row)[0]]

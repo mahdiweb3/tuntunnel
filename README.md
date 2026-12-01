@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v2.8.1 release notes](docs/v2.8.1.md)
+[English](README.md) | [فارسی](README.fa.md) | [v2.8.2 release notes](docs/v2.8.2.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -128,7 +128,7 @@ A setup link can contain sensitive connection material. Never publish it or shar
 
 ## Supported Transports & Engines
 
-New tunnels use the native `tt-*` profiles for `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux`. Equivalent Backhaul, BackPack and Kariz profiles are hidden from new-tunnel creation only; the benchmark still measures them and existing links still resolve. Run `tuntunnel create --help` for current creation choices. See [v2.8.1 release notes](docs/v2.8.1.md) for CDN setup and GRETAP.
+New tunnels use the native `tt-*` profiles for `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux`. Equivalent Backhaul, BackPack and Kariz profiles are hidden from new-tunnel creation only; the benchmark still measures them and existing links still resolve. Run `tuntunnel create --help` for current creation choices. See [v2.8.2 release notes](docs/v2.8.2.md) for CDN setup and GRETAP.
 
 TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups across all stable engines. Reverse-only engines (Backhaul, Rathole, BackPack) seamlessly run in Direct mode via the supervised `tuntunnel-core` stream bridge.
 

@@ -43,21 +43,29 @@ case "${TT_TEST_BLOCK:-none}" in
         fi ;;
     *) exit 1 ;;
 esac
-ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip 10.74.8.1 --b-ip 10.74.8.2 --seconds 1 --omit 0 --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" || rc=$?
+ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip 10.74.8.1 --b-ip 10.74.8.2 --seconds 1 --omit 0 --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
+cat "$scratch/abroad.log"
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
 python3 - "$scratch/iran.log" "$scratch/report.json" "${TT_TEST_BLOCK:-none}" <<'PY'
 from pathlib import Path
 import json, re, sys
 
-log = Path(sys.argv[1]).read_text()
-total = int(re.search(r'Profiles:\s*(\d+)', log)[1])
-connect = re.findall(r'^1/2 Connection .* \| (?:DIRECT|REVERSE):', log, re.M)
-eligible = int(re.search(r'^2/2 Speed \| (\d+)/', log, re.M)[1])
-speed = re.findall(r'^2/2 Speed \[.* \| Direct .* \| Reverse ', log, re.M)
-assert len(connect) == 2*total and len(speed) == eligible, (len(connect), total, len(speed), eligible)
-assert log.rfind('\n1/2 Connection [') < log.index('\n2/2 Speed |')
-assert '\nFinished | elapsed ' in log
-print(f'Iran UI: {len(connect)} connection checks, {len(speed)} speed results')
+report = json.loads(Path(sys.argv[2]).read_text())
+rows = report['results']
+assert rows and all(set(r['connection']) == {'direct', 'reverse'} for r in rows)
+eligible = sum('speed_orientation' in r for r in rows)
+for side in ('iran', 'abroad'):
+    log = Path(sys.argv[1]).with_name(side + '.log').read_text()
+    log = re.sub(r'\x1b\[[0-9;]*m', '', log)
+    phases = re.findall(r'^[12]/2 .*', log, re.M)
+    assert len(phases) == 3, (side, phases)
+    assert phases[0].startswith('1/2 Connection screening')
+    assert phases[1] == f'1/2 Connection done | {eligible} of {len(rows)} held'
+    assert phases[2].startswith(f'2/2 Speed | {eligible}/{len(rows)} eligible')
+    assert log.count('TUNTUNNEL CONNECTION TEST') == 1, side
+    assert '\nFinished | elapsed ' in log
+    assert all(r['profile'] not in log for r in rows if r['status'] == 'filtered'), side
+print(f'Both UIs: one final table each, {len(rows)*2} connection checks, {eligible} speed results')
 if sys.argv[3] != 'none':
     row, = json.loads(Path(sys.argv[2]).read_text())['results']
     assert row['connection']['direct']['status'] == 'failed', row
