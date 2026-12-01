@@ -1,0 +1,515 @@
+// tuntunnel-core: authenticated TCP stream bridge, direct or reverse, over any reliable stream carrier.
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type mapping struct {
+	Entry  string `json:"entry"`
+	Target string `json:"target"`
+}
+
+type config struct {
+	Listen  string `json:"listen,omitempty"`
+	Connect bool   `json:"connect"`
+	Peer    string `json:"peer,omitempty"`
+	Mode    string `json:"mode"`
+	Token   []byte `json:"token"`
+	// Transport: tcp (default), tcpraw, tcpmux, ws, wss, wsmux, wssmux.
+	Transport string    `json:"transport,omitempty"`
+	CDN       string    `json:"cdn,omitempty"`
+	WSPath    string    `json:"ws_path,omitempty"`
+	Cert      string    `json:"cert,omitempty"` // secure transports, listening side
+	Key       string    `json:"key,omitempty"`
+	Pin       string    `json:"pin,omitempty"` // secure transports, dialing side: hex sha256 of server cert
+	Pool      int       `json:"pool,omitempty"`
+	Maps      []mapping `json:"maps"`
+}
+
+type bound struct {
+	Peer    string
+	Entries []string
+}
+
+const (
+	kindControl = 'C'
+	kindDirect  = 'D'
+	kindReverse = 'R'
+	dialWait    = 5 * time.Second
+	pingEvery   = 15 * time.Second
+)
+
+func (c config) validate() error {
+	if c.Mode != "direct" && c.Mode != "reverse" {
+		return errors.New("mode must be direct or reverse")
+	}
+	if len(c.Token) < 16 {
+		return errors.New("token must be at least 16 bytes")
+	}
+	if len(c.Maps) == 0 {
+		return errors.New("at least one mapping required")
+	}
+	if c.Connect && c.Peer == "" || !c.Connect && c.Listen == "" {
+		return errors.New("client needs peer, server needs listen")
+	}
+	for _, m := range c.Maps {
+		for _, a := range []string{m.Entry, m.Target} {
+			if _, _, err := net.SplitHostPort(a); err != nil {
+				return fmt.Errorf("bad address %q: %v", a, err)
+			}
+		}
+	}
+	return nil
+}
+
+func mac(token, nonce []byte, kind byte, arg uint32) []byte {
+	h := hmac.New(sha256.New, token)
+	h.Write(nonce)
+	h.Write([]byte{kind})
+	binary.Write(h, binary.BigEndian, arg)
+	return h.Sum(nil)
+}
+
+// dialPeer opens an authenticated connection to the server side.
+func dialPeer(ctx context.Context, cfg config, kind byte, arg uint32) (net.Conn, error) {
+	k, err := newCarrier(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return dialVia(ctx, k, kind, arg)
+}
+
+func dialVia(ctx context.Context, k *carrier, kind byte, arg uint32) (net.Conn, error) {
+	cfg := k.cfg
+	c, err := k.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.SetDeadline(time.Now().Add(dialWait))
+	nonce := make([]byte, 16)
+	if _, err = io.ReadFull(c, nonce); err == nil {
+		hdr := []byte{kind, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(hdr[1:], arg)
+		_, err = c.Write(append(hdr, mac(cfg.Token, nonce, kind, arg)...))
+	}
+	ok := []byte{0}
+	if err == nil {
+		_, err = io.ReadFull(c, ok)
+	}
+	if err == nil && ok[0] != 1 {
+		err = errors.New("peer rejected authentication")
+	}
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	c.SetDeadline(time.Time{})
+	if kind != kindControl {
+		c = k.frame(c)
+	}
+	return c, nil
+}
+
+// accept authenticates an inbound connection on the server side.
+func accept(cfg config, c net.Conn) (byte, uint32, error) {
+	c.SetDeadline(time.Now().Add(dialWait))
+	nonce := make([]byte, 16)
+	rand.Read(nonce)
+	if _, err := c.Write(nonce); err != nil {
+		return 0, 0, err
+	}
+	buf := make([]byte, 5+32)
+	if _, err := io.ReadFull(c, buf); err != nil {
+		return 0, 0, err
+	}
+	kind, arg := buf[0], binary.BigEndian.Uint32(buf[1:5])
+	if !hmac.Equal(buf[5:], mac(cfg.Token, nonce, kind, arg)) {
+		return 0, 0, errors.New("authentication failed")
+	}
+	if _, err := c.Write([]byte{1}); err != nil {
+		return 0, 0, err
+	}
+	c.SetDeadline(time.Time{})
+	return kind, arg, nil
+}
+
+func closeWrite(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
+	} else {
+		c.Close()
+	}
+}
+
+type onlyW struct{ io.Writer }
+type onlyR struct{ io.Reader }
+
+func splice(a, b net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	cp := func(dst, src net.Conn) {
+		defer wg.Done()
+		io.CopyBuffer(onlyW{dst}, onlyR{src}, make([]byte, 256<<10))
+		closeWrite(dst)
+	}
+	go cp(a, b)
+	go cp(b, a)
+	wg.Wait()
+	a.Close()
+	b.Close()
+}
+
+type node struct {
+	car     *carrier
+	cfg     config
+	ctx     context.Context
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	control net.Conn
+	ctrlMu  sync.Mutex
+	nextID  uint32
+	pending map[uint32]chan net.Conn
+	closers []io.Closer
+}
+
+func (n *node) track(c io.Closer) {
+	n.mu.Lock()
+	n.closers = append(n.closers, c)
+	n.mu.Unlock()
+}
+
+func (n *node) serve(l net.Listener, handle func(net.Conn)) {
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			n.wg.Add(1)
+			go func() { defer n.wg.Done(); handle(c) }()
+		}
+	}()
+}
+
+func (n *node) dialTarget(idx uint32) (net.Conn, error) {
+	if int(idx) >= len(n.cfg.Maps) {
+		return nil, errors.New("unknown mapping")
+	}
+	return net.DialTimeout("tcp", n.cfg.Maps[idx].Target, dialWait)
+}
+
+// server side: authenticated inbound peer connections
+func (n *node) onPeer(c net.Conn) {
+	kind, arg, err := accept(n.cfg, c)
+	if err != nil {
+		log.Printf("peer %s: %v", c.RemoteAddr(), err)
+		c.Close()
+		return
+	}
+	if kind != kindControl {
+		c = n.car.frame(c)
+	}
+	switch {
+	case kind == kindDirect && n.cfg.Mode == "direct":
+		t, err := n.dialTarget(arg)
+		if err != nil {
+			log.Printf("target: %v", err)
+			c.Close()
+			return
+		}
+		splice(c, t)
+	case kind == kindControl && n.cfg.Mode == "reverse":
+		n.mu.Lock()
+		if n.control != nil {
+			n.control.Close()
+		}
+		n.control = c
+		n.mu.Unlock()
+		log.Printf("reverse control connected from %s", c.RemoteAddr())
+		io.Copy(io.Discard, c) // returns when the client goes away
+		n.mu.Lock()
+		if n.control == c {
+			n.control = nil
+		}
+		n.mu.Unlock()
+		c.Close()
+	case kind == kindReverse && n.cfg.Mode == "reverse":
+		n.mu.Lock()
+		ch := n.pending[arg]
+		delete(n.pending, arg)
+		n.mu.Unlock()
+		if ch == nil {
+			c.Close()
+			return
+		}
+		ch <- c
+	default:
+		c.Close()
+	}
+}
+
+func (n *node) sendControl(id, idx uint32) error {
+	n.mu.Lock()
+	c := n.control
+	n.mu.Unlock()
+	if c == nil {
+		return errors.New("no reverse peer connected")
+	}
+	msg := make([]byte, 8)
+	binary.BigEndian.PutUint32(msg, id)
+	binary.BigEndian.PutUint32(msg[4:], idx)
+	n.ctrlMu.Lock()
+	defer n.ctrlMu.Unlock()
+	c.SetWriteDeadline(time.Now().Add(dialWait))
+	_, err := c.Write(msg)
+	if err != nil {
+		c.Close()
+	}
+	return err
+}
+
+// server side, reverse mode: entry accepted, ask the client to open a data stream
+func (n *node) reverseEntry(idx uint32, c net.Conn) {
+	n.mu.Lock()
+	n.nextID++
+	id := n.nextID
+	ch := make(chan net.Conn, 1)
+	n.pending[id] = ch
+	n.mu.Unlock()
+	if err := n.sendControl(id, idx); err != nil {
+		log.Printf("entry: %v", err)
+		n.mu.Lock()
+		delete(n.pending, id)
+		n.mu.Unlock()
+		c.Close()
+		return
+	}
+	select {
+	case p := <-ch:
+		splice(c, p)
+	case <-time.After(2 * dialWait):
+		n.mu.Lock()
+		delete(n.pending, id)
+		n.mu.Unlock()
+		c.Close()
+	case <-n.ctx.Done():
+		c.Close()
+	}
+}
+
+// client side, direct mode
+func (n *node) directEntry(idx uint32, c net.Conn) {
+	p, err := dialVia(n.ctx, n.car, kindDirect, idx)
+	if err != nil {
+		log.Printf("peer: %v", err)
+		c.Close()
+		return
+	}
+	splice(c, p)
+}
+
+// client side, reverse mode: keep a control connection, open data streams on request
+func (n *node) reverseLoop() {
+	defer n.wg.Done()
+	backoff := 200 * time.Millisecond
+	for n.ctx.Err() == nil {
+		c, err := dialVia(n.ctx, n.car, kindControl, 0)
+		if err != nil {
+			log.Printf("control: %v", err)
+			select {
+			case <-time.After(backoff):
+			case <-n.ctx.Done():
+				return
+			}
+			if backoff < 5*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = 200 * time.Millisecond
+		n.track(c)
+		stop := make(chan struct{})
+		go func() {
+			select {
+			case <-n.ctx.Done():
+			case <-stop:
+			}
+			c.Close()
+		}()
+		msg := make([]byte, 8)
+		for {
+			c.SetReadDeadline(time.Now().Add(3 * pingEvery))
+			if _, err := io.ReadFull(c, msg); err != nil {
+				break
+			}
+			id, idx := binary.BigEndian.Uint32(msg), binary.BigEndian.Uint32(msg[4:])
+			if id == 0 {
+				continue // ping
+			}
+			n.wg.Add(1)
+			go func() {
+				defer n.wg.Done()
+				t, err := n.dialTarget(idx)
+				if err != nil {
+					log.Printf("target: %v", err)
+					return
+				}
+				p, err := dialVia(n.ctx, n.car, kindReverse, id)
+				if err != nil {
+					t.Close()
+					log.Printf("peer: %v", err)
+					return
+				}
+				splice(p, t)
+			}()
+		}
+		close(stop)
+	}
+}
+
+func (n *node) pingLoop() {
+	defer n.wg.Done()
+	t := time.NewTicker(pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-t.C:
+			n.sendControl(0, 0)
+		}
+	}
+}
+
+func run(ctx context.Context, cfg config, ready chan<- bound) error {
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	car, err := newCarrier(cfg)
+	if err != nil {
+		return err
+	}
+	n := &node{cfg: cfg, ctx: ctx, car: car, pending: map[uint32]chan net.Conn{}}
+	var b bound
+	defer func() {
+		cancel()
+		n.car.close()
+		n.mu.Lock()
+		for _, c := range n.closers {
+			c.Close()
+		}
+		if n.control != nil {
+			n.control.Close()
+		}
+		n.mu.Unlock()
+		n.wg.Wait()
+	}()
+	if !cfg.Connect {
+		l, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			return err
+		}
+		n.track(l)
+		b.Peer = l.Addr().String()
+		n.servePeers(l)
+	}
+	entrySide := cfg.Connect == (cfg.Mode == "direct")
+	if entrySide {
+		for i, m := range cfg.Maps {
+			l, err := net.Listen("tcp", m.Entry)
+			if err != nil {
+				return err
+			}
+			n.track(l)
+			b.Entries = append(b.Entries, l.Addr().String())
+			idx := uint32(i)
+			if cfg.Connect {
+				n.serve(l, func(c net.Conn) { n.directEntry(idx, c) })
+			} else {
+				n.serve(l, func(c net.Conn) { n.reverseEntry(idx, c) })
+			}
+		}
+	}
+	if cfg.Connect && cfg.Mode == "reverse" {
+		n.wg.Add(1)
+		go n.reverseLoop()
+	}
+	if !cfg.Connect && cfg.Mode == "reverse" {
+		n.wg.Add(1)
+		go n.pingLoop()
+	}
+	if ready != nil {
+		ready <- b
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func load(path string) (config, error) {
+	var cfg config
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		err = json.Unmarshal(raw, &cfg)
+	}
+	if err == nil {
+		err = cfg.validate()
+	}
+	return cfg, err
+}
+
+func main() {
+	cfgPath := flag.String("config", "", "config JSON")
+	check := flag.String("check", "", "validate config JSON and exit")
+	cdnSupport := flag.Bool("cdn-support", false, "check CDN support and exit")
+	flag.Parse()
+	if *cdnSupport {
+		return
+	}
+	if *check != "" {
+		cfg, err := load(*check)
+		if err == nil {
+			_, err = newCarrier(cfg)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "invalid:", err)
+			os.Exit(1)
+		}
+		fmt.Println("ok")
+		return
+	}
+	cfg, err := load(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ready := make(chan bound, 1)
+	go func() {
+		b := <-ready
+		log.Printf("tuntunnel-core %s ready peer=%s entries=%v", cfg.Mode, b.Peer, b.Entries)
+	}()
+	if err := run(ctx, cfg, ready); err != nil {
+		log.Fatal(err)
+	}
+}

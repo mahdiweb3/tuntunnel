@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md)
+[English](README.md) | [فارسی](README.fa.md) | [v2.8.0 release notes](docs/v2.8.0.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -13,7 +13,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Transports & Engines](#supported-transports--engines-v27)
+- [Supported Transports & Engines](#supported-transports--engines)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -126,7 +126,9 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Transports & Engines (v2.7)
+## Supported Transports & Engines
+
+New tunnels use the native `tt-*` profiles for `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux`. Equivalent Backhaul, BackPack and Kariz profiles are hidden from new-tunnel creation only; the benchmark still measures them and existing links still resolve. Run `tuntunnel create --help` for current creation choices. See [v2.8.0 release notes](docs/v2.8.0.md) for CDN setup and GRETAP.
 
 TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups across all stable engines. Reverse-only engines (Backhaul, Rathole, BackPack) seamlessly run in Direct mode via the supervised `tuntunnel-core` stream bridge.
 
@@ -142,7 +144,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 | **Pango** | `pango-tcp`, `pango-ws`, `pango-tls`, `pango-grpc` | Direct & Reverse | Pangolin-compatible stream tunnels over TLS 1.3, smux, and HTTPUpgrade. |
 
 > **Notes on Transports & v2.7.1 Fixes:**
-> - **DTLS:** Permanently removed in v2.7 due to persistent upstream packet-handling instabilities.
+
 > - **Setup Link Rule:** Only the Iran server generates a `tuntunnel://` setup link. The foreign server applies it.
 > - **v2.7.5 Fixes:** `tuntunnel-core` no longer uses kernel splice (it capped Iran→Abroad at ~35 Mbps on direct-wrapped backhaul/rathole/backpack); direct now starts from Iran and runs both ways at full speed; `health`/`test` ignore stale journal errors; benchmark launches core with `-config`.
 > - **v2.7.1 Fixes:** Embedded `bundle_runner.py` and fixed `TE_SOURCE` / `<stdin>` path resolution across `create`, `join`, `link apply`, and `edit`; enabled `smux` multiplexing (`pool`) on `httpupgrade-tls` and `pango-tls`; bound GRE/private endpoints directly instead of `0.0.0.0`; fixed multi-IP `link_commands` endpoint selection and added `TCPMSS` clamping for GRE/IPIP/VXLAN carriers; fixed `pango-tcp` benchmark transport parity; ensured systemd units pick system `python3`.

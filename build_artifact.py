@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Build embedded tuntunnel script without modifying installed copy."""
+import ast
+import base64
+from pathlib import Path
+import subprocess
+import zlib
+
+root = Path(__file__).parent
+cli = (root / 'cli.py').read_text()
+bench = (root / 'bench.py').read_bytes()
+compile(bench, 'embedded-bench', 'exec')
+tree = ast.parse(cli)
+node = next(n for n in tree.body if isinstance(n, ast.Assign) and
+            any(isinstance(t, ast.Name) and t.id == 'BENCH_ZLIB_B64' for t in n.targets))
+br_node = next(n for n in tree.body if isinstance(n, ast.Assign) and
+               any(isinstance(t, ast.Name) and t.id == 'BUNDLE_RUNNER_SOURCE' for t in n.targets))
+lines = cli.splitlines(keepends=True)
+repls = [
+    (node, ['BENCH_ZLIB_B64 = ' + repr(base64.b64encode(zlib.compress(bench, 9)).decode()) + '\n']),
+    (br_node, ['BUNDLE_RUNNER_SOURCE = ' + repr((root / 'bundle_runner.py').read_text()) + '\n']),
+]
+for target_node, new_lines in sorted(repls, key=lambda x: x[0].lineno, reverse=True):
+    lines[target_node.lineno - 1:target_node.end_lineno] = new_lines
+cli = ''.join(lines)
+compile(cli, 'embedded-cli', 'exec')
+template = root / 'tunnel-extra.sh'
+if not template.exists():
+    template = root / 'tunnel-extra.sh.orig'
+original = template.read_text()
+marker = "<<'__TUNNEL_EXTRA_PY__'\n"
+head = original[:original.index(marker) + len(marker)]
+artifact = root / 'tunnel-extra.fixed.sh'
+artifact.write_text(head + cli.rstrip() + '\n__TUNNEL_EXTRA_PY__\n')
+artifact.chmod(0o755)
+subprocess.run(['bash', '-n', str(artifact)], check=True)
+subprocess.run([str(artifact), '--help'], check=True, stdout=subprocess.DEVNULL)
+print('PASS: embedded Python compile, shell syntax, launcher --help; ' + str(artifact))

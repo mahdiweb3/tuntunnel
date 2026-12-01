@@ -29,9 +29,9 @@ with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.String
         present.add(ns['device'](data))
 
     ns.update(run=run, root_required=lambda: None, link_commands=lambda d, r: [], link_action=apply)
-    for carrier in ('gre', 'vxlan', 'ipip'):
+    for carrier in ('gre', 'gretap', 'vxlan', 'ipip'):
         name = 'test-' + carrier
-        answers = iter([carrier, 'iran', name, '192.0.2.1', '198.51.100.2', '10.203.88.0/30', '100'] + (['4789'] if carrier == 'vxlan' else []) + ['yes'])
+        answers = iter([carrier, 'iran', name, '192.0.2.1', '198.51.100.2', '10.203.88.0/30'] + (['100'] if carrier != 'ipip' else []) + (['4789'] if carrier == 'vxlan' else []) + ['yes'])
         with patch('builtins.input', side_effect=lambda _: next(answers)):
             ns['create_network_wizard']()
         record = Path(temp) / 'networks' / (name + '.json')
@@ -74,4 +74,4 @@ with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.String
     assert not ns['saved_networks']()
     assert all(c[0] == 'ip' for c in calls)
     assert 'Deletion cancelled.' in output.getvalue()
-print('PASS: GRE/VXLAN/IPIP create, list, cancel, dependency guard, failure retention, delete; no live changes')
+print('PASS: GRE/GRETAP/VXLAN/IPIP create, list, cancel, dependency guard, failure retention, delete; no live changes')

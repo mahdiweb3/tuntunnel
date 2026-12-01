@@ -16,7 +16,7 @@ def check(script):
     tree = ast.parse(text.rsplit('__TUNNEL_EXTRA_PY__', 1)[0])
     nodes = [n for n in tree.body if
              isinstance(n, ast.FunctionDef) and n.name in
-             ('health_check', 'link_test', 'transport_protocol') or
+             ('health_check', 'link_test', 'transport_protocol', 'endpoint') or
              isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'PROFILES' for t in n.targets)]
     scope = dict(socket=socket, subprocess=subprocess, time=time)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(script), 'exec'), scope)

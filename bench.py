@@ -1,0 +1,2283 @@
+#!/usr/bin/env python3
+"""Encrypted, bidirectional Linux tunnel benchmark; Python stdlib only.
+Run once on each server. Iran displays a one-use key; abroad enters it and runs the test.
+No SSH, installs, firewall/sysctl edits, production restarts, or plaintext baseline.
+"""
+import re
+import argparse
+import base64
+import getpass
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import pathlib
+import signal
+import secrets
+import shlex
+import socket
+import socketserver
+import ssl
+import statistics
+import subprocess
+import shutil
+import sys
+import tempfile
+import threading
+import time
+
+BP = 'https://github.com/AminMGMT/BackPack'
+SB = 'https://sing-box.sagernet.org'
+XR = 'https://github.com/XTLS/Xray-core'
+KZ = 'https://github.com/Erfan-XRay/Kariz'
+PG = 'https://github.com/fosrl/pangolin'
+
+
+GST = 'https://github.com/go-gost/gost'
+BH = 'https://github.com/Musixal/Backhaul'
+RH = 'https://github.com/rathole-org/rathole'
+TT = 'https://github.com/mahdiweb3/tuntunnel'
+TT_VERSION = '2.8.0'
+
+PROFILES = [
+    # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
+    dict(id='gost-relay-tls', engine='gost', transport='relay+tls', direction='direct', crypto='GOST Relay TLS 1.3 (Direct: IR->AB)', url=GST),
+    dict(id='gost-relay-ws', engine='gost', transport='relay+ws', direction='direct', crypto='GOST Relay WebSocket (Direct: IR->AB)', url=GST),
+    dict(id='gost-relay-wss', engine='gost', transport='relay+wss', direction='direct', crypto='GOST Relay WebSocket+TLS (Direct: IR->AB)', url=GST),
+    dict(id='gost-relay-kcp', engine='gost', transport='relay+kcp', direction='direct', udp=True, crypto='GOST Relay KCP/UDP (Direct: IR->AB)', url=GST),
+    dict(id='gost-relay-quic', engine='gost', transport='relay+quic', direction='direct', udp=True, crypto='GOST Relay QUIC (Direct: IR->AB)', url=GST),
+    dict(id='gost-relay-grpc', engine='gost', transport='relay+grpc', direction='direct', crypto='GOST Relay gRPC (Direct: IR->AB)', url=GST),
+    dict(id='gost-relay-h2', engine='gost', transport='relay+h2', direction='direct', crypto='GOST Relay HTTP/2 (Direct: IR->AB)', url=GST),
+
+    dict(id='gost-relay-pht', engine='gost', transport='relay+pht', direction='direct', crypto='GOST Relay PHT (Direct: IR->AB)', url=GST),
+
+    # === 2. GOST v3: Reverse (Abroad client -> Iran server ?bind=true) ===
+    dict(id='gost-reverse-tls', engine='gost', transport='relay+tls', direction='reverse', crypto='GOST Reverse Relay TLS 1.3 (Reverse: AB->IR)', url=GST),
+    dict(id='gost-reverse-ws', engine='gost', transport='relay+ws', direction='reverse', crypto='GOST Reverse Relay WebSocket (Reverse: AB->IR)', url=GST),
+    dict(id='gost-reverse-wss', engine='gost', transport='relay+wss', direction='reverse', crypto='GOST Reverse Relay WebSocket+TLS (Reverse: AB->IR)', url=GST),
+    dict(id='gost-reverse-kcp', engine='gost', transport='relay+kcp', direction='reverse', udp=True, crypto='GOST Reverse Relay KCP/UDP (Reverse: AB->IR)', url=GST),
+    dict(id='gost-reverse-quic', engine='gost', transport='relay+quic', direction='reverse', udp=True, crypto='GOST Reverse Relay QUIC (Reverse: AB->IR)', url=GST),
+    dict(id='gost-reverse-grpc', engine='gost', transport='relay+grpc', direction='reverse', crypto='GOST Reverse Relay gRPC (Reverse: AB->IR)', url=GST),
+    dict(id='gost-reverse-h2', engine='gost', transport='relay+h2', direction='reverse', crypto='GOST Reverse Relay HTTP/2 (Reverse: AB->IR)', url=GST),
+
+    dict(id='gost-reverse-pht', engine='gost', transport='relay+pht', direction='reverse', crypto='GOST Reverse Relay PHT (Reverse: AB->IR)', url=GST),
+
+    # === 3. Rathole: Reverse (Iran server <- Abroad client) ===
+    dict(id='rathole-tcp', engine='rathole', transport='tcp', direction='reverse', crypto='Rathole Raw TCP (Reverse: AB->IR)', url=RH),
+    dict(id='rathole-noise', engine='rathole', transport='noise', direction='reverse', crypto='Rathole Noise NK 25519 ChaChaPoly BLAKE2s (Reverse: AB->IR)', url=RH),
+    dict(id='rathole-tls', engine='rathole', transport='tls', direction='reverse', crypto='Rathole TLS (Reverse: AB->IR)', url=RH),
+    dict(id='rathole-ws', engine='rathole', transport='websocket', direction='reverse', crypto='Rathole plain WebSocket (Reverse: AB->IR)', url=RH),
+
+    # === 4. Rathole: Direct (Iran client -> Abroad server) ===
+    dict(id='rathole-direct-tcp', engine='rathole', transport='tcp', direction='direct', crypto='Rathole Raw TCP (Direct: IR->AB)', url=RH),
+    dict(id='rathole-direct-noise', engine='rathole', transport='noise', direction='direct', crypto='Rathole Noise NK 25519 ChaChaPoly BLAKE2s (Direct: IR->AB)', url=RH),
+    dict(id='rathole-direct-tls', engine='rathole', transport='tls', direction='direct', crypto='Rathole TLS (Direct: IR->AB)', url=RH),
+    dict(id='rathole-direct-ws', engine='rathole', transport='websocket', direction='direct', crypto='Rathole plain WebSocket (Direct: IR->AB)', url=RH),
+
+    *[dict(id='backhaul-' + prefix + t, engine='backhaul', transport=t, direction=direction,
+           crypto=f'Backhaul {t.upper()} ({direction})', url=BH)
+      for prefix, direction in (('', 'reverse'), ('direct-', 'direct'))
+      for t in ('tcp', 'tcpmux', 'ws', 'wsmux', 'wssmux')],
+
+    *[dict(id='kariz-' + prefix + t, engine='kariz', transport=t, direction=direction,
+           crypto=f'Kariz {t.upper()} ({direction})', url=KZ)
+      for prefix, direction in (('', 'direct'), ('reverse-', 'reverse'))
+      for t in ('tcp', 'tcpmux', 'ws', 'wss')],
+    # === 7. Kariz: Native Binary Direct (Entry=IR -> Exit=AB) ===
+    dict(id='kariz-quic', engine='kariz', transport='quic', direction='direct', udp=True, crypto='Kariz Native QUIC (Direct: IR->AB)', url=KZ),
+    dict(id='kariz-kcp', engine='kariz', transport='kcp', direction='direct', udp=True, crypto='Kariz Native KCP/UDP (Direct: IR->AB)', url=KZ),
+    dict(id='kariz-paqet', engine='kariz', transport='paqet', direction='direct', raw=True, crypto='Kariz Native Paqet Raw (Direct: IR->AB)', url=KZ),
+
+    # === 8. Kariz: Native Binary Reverse (Entry=IR <- Exit=AB) ===
+    dict(id='kariz-reverse-quic', engine='kariz', transport='quic', direction='reverse', udp=True, crypto='Kariz Native Reverse QUIC (Reverse: AB->IR)', url=KZ),
+    dict(id='kariz-reverse-kcp', engine='kariz', transport='kcp', direction='reverse', udp=True, crypto='Kariz Native Reverse KCP/UDP (Reverse: AB->IR)', url=KZ),
+    dict(id='kariz-reverse-paqet', engine='kariz', transport='paqet', direction='reverse', raw=True, crypto='Kariz Native Reverse Paqet Raw (Reverse: AB->IR)', url=KZ),
+
+    # === 9. Sing-box Advanced & Missing Transports ===
+    dict(id='tuic-tls', engine='sing-box', transport='tuic', direction='direct', udp=True, crypto='Sing-box TUIC v5 BBR / QUIC TLS 1.3', url=SB),
+    dict(id='tuic-udp', engine='sing-box', transport='tuic', direction='direct', udp=True, crypto='Sing-box TUIC v5 / QUIC TLS 1.3', url=SB),
+    dict(id='hysteria2-udp', engine='sing-box', transport='hysteria2', direction='direct', udp=True, crypto='Sing-box Hysteria2 / QUIC TLS 1.3', url=SB),
+    dict(id='vless-reality', engine='sing-box', transport='reality', direction='direct', crypto='Sing-box VLESS / REALITY', url=SB),
+    dict(id='shadowtls-v3', engine='sing-box', transport='shadowtls', direction='direct', crypto='Sing-box ShadowTLS v3 SNI-Spoof', url=SB),
+    dict(id='tcp-tls', engine='sing-box', transport=None, crypto='Trojan / TLS 1.3 (sing-box)', url=SB),
+    dict(id='smux-tls', engine='sing-box', mux='smux', transport=None, crypto='Trojan / smux / TLS 1.3', url=SB),
+    dict(id='yamux-tls', engine='sing-box', mux='yamux', transport=None, crypto='Trojan / yamux / TLS 1.3', url=SB),
+    dict(id='h2mux-tls', engine='sing-box', mux='h2mux', transport=None, crypto='Trojan / h2mux / TLS 1.3', url=SB),
+    dict(id='wss', engine='sing-box', transport='ws', crypto='Trojan / WebSocket / TLS 1.3', url=SB),
+    dict(id='wss-smux', engine='sing-box', mux='smux', transport='ws', crypto='Trojan / WebSocket / smux / TLS 1.3', url=SB),
+    dict(id='httpupgrade-tls', engine='sing-box', mux='smux', transport='httpupgrade', crypto='VLESS / HTTPUpgrade / smux / TLS 1.3', url=SB),
+    dict(id='grpc-tls', engine='sing-box', transport='grpc', crypto='Trojan / gRPC / TLS 1.3', url=SB),
+    dict(id='h2-tls', engine='sing-box', transport='http', crypto='Trojan / HTTP/2 / TLS 1.3', url=SB),
+    dict(id='quic-tls', engine='sing-box', transport='hysteria2', udp=True, crypto='Hysteria2 QUIC / TLS 1.3 / BBR', url=SB),
+
+    # === 10. Xray Advanced & Missing Transports ===
+
+    dict(id='reality-grpc', engine='xray', transport='reality-grpc', direction='direct', crypto='VLESS + REALITY over gRPC (Direct)', url=XR),
+    dict(id='reality-xhttp', engine='xray', transport='reality-xhttp', direction='direct', crypto='VLESS + REALITY over XHTTP/SplitHTTP (Direct)', url=XR),
+    dict(id='xhttp-tls', engine='xray', transport='xhttp', crypto='Xray SplitHTTP / TLS 1.3', url=XR),
+    dict(id='xray-wss', engine='xray', transport='ws', crypto='Xray WebSocket / TLS 1.3', url=XR),
+    dict(id='xray-grpc', engine='xray', transport='grpc', crypto='Xray gRPC / TLS 1.3', url=XR),
+    dict(id='mkcp-chacha', engine='xray', transport='kcp', cipher='chacha20-poly1305', udp=True, crypto='VMess mKCP / ChaCha20-Poly1305', url=XR),
+    dict(id='mkcp-aes', engine='xray', transport='kcp', cipher='aes-128-gcm', udp=True, crypto='VMess mKCP / AES-128-GCM', url=XR),
+
+    # === 11. BackPack Direct Carriers ===
+    *[dict(id='bp-direct-' + t, engine='backpack', transport=t, direction='direct',
+           crypto=f'BackPack {t.upper()} (direct)', url=BP) for t in ('tcp', 'ws')],
+    dict(id='bp-direct-faketcp', engine='backpack', transport='pck', direction='direct', raw=True, crypto='BackPack FakeTCP (Direct: IR->AB)', url=BP),
+    dict(id='bp-direct-kcp', engine='backpack', transport='kcp', direction='direct', udp=True, crypto='BackPack KCP/UDP (Direct: IR->AB)', url=BP),
+
+    # === 12. BackPack Reverse Carriers ===
+    *[dict(id='bp-' + t, engine='backpack', transport=t, crypto=f'BackPack {t.upper()}', url=BP)
+      for t in ('tcp', 'tcpmux', 'ws', 'wss', 'wssmux')],
+    dict(id='tcp-stealth', engine='backpack', transport='stealth', crypto='BackPack Stealth Noise NNpsk0', url=BP),
+    dict(id='faketcp-aes', engine='backpack', transport='pck', raw=True, crypto='BackPack FakeTCP AES-256', url=BP),
+    dict(id='faketcp-pck', engine='backpack', transport='pck', raw=True, crypto='BackPack FakeTCP AES-256', url=BP),
+    dict(id='kcp-aes', engine='backpack', transport='kcp', udp=True, crypto='BackPack KCP AES-256', url=BP),
+    dict(id='icmp-aes', engine='backpack', transport='xdi', raw=True, crypto='BackPack ICMP AES-256', url=BP),
+    dict(id='bp-quic', engine='backpack', transport='quic', udp=True, crypto='BackPack QUIC / TLS 1.3', url=BP),
+
+    # === 13. Pango Profiles ===
+    dict(id='pango-tcp', engine='sing-box', transport=None, crypto='Pango Direct/Reverse TCP (TLS 1.3)', url=PG),
+    dict(id='pango-ws', engine='sing-box', mux='smux', transport='ws', crypto='Pango Direct/Reverse WebSocket (smux / TLS 1.3)', url=PG),
+    dict(id='pango-tls', engine='sing-box', mux='smux', transport='httpupgrade', crypto='Pango Direct/Reverse HTTPUpgrade (smux / TLS 1.3)', url=PG),
+    dict(id='pango-grpc', engine='sing-box', transport='grpc', crypto='Pango Direct/Reverse gRPC (TLS 1.3)', url=PG),
+
+
+    # === 14. Native Kernel ===
+    dict(id='native-ipip', engine='native', transport='ipip', raw=True, crypto='Linux Native IP-in-IP (Kernel IPIP Encapsulation)', url='https://en.wikipedia.org/wiki/IP_in_IP'),
+
+    # === 15. TunTunnel Core (Dedicated Custom Core: Direct & Reverse) ===
+    *[dict(id=f'tt-{tr}', engine='tuntunnel-core', transport=tr, direction='direct',
+           crypto=f'TunTunnel Core {tr.upper()} (Direct: IR->AB)', url=TT)
+      for tr in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux')],
+    *[dict(id=f'tt-reverse-{tr}', engine='tuntunnel-core', transport=tr, direction='reverse',
+           crypto=f'TunTunnel Core {tr.upper()} (Reverse: AB->IR)', url=TT)
+      for tr in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux')],
+]
+# ponytail: gate, not delete. Backhaul/BackPack/Kariz clones of our own tt-* transports are hidden; set TT_BENCH_OVERLAP=1 to bring them back.
+_OVERLAP = re.compile(r'^(backhaul|backhaul-direct|bp|bp-direct|kariz|kariz-reverse)-(tcp|tcpmux|tcpraw|ws|wsmux|wss|wssmux)$')
+if os.environ.get('TT_BENCH_OVERLAP') != '1':
+    PROFILES = [p for p in PROFILES if not _OVERLAP.match(p['id'])]
+
+OBJECTIVES = {
+    # ponytail: 3-4s steady-state after omit=1 cuts full benchmark runtime ~2x
+    'gaming': dict(name='Gaming', description='Low latency, jitter, and UDP loss',
+                   streams=1, seconds=3, rounds=1, mux=4, tick=10, window=512, fec=3),
+    'ultra-speed': dict(name='Ultra speed', description='Maximum throughput',
+                        streams=16, seconds=4, rounds=1, mux=16, tick=20, window=4096, fec=0),
+    'balance-speed': dict(name='Balance speed', description='Stable throughput',
+                          streams=4, seconds=4, rounds=1, mux=8, tick=30, window=2048, fec=3),
+    'balance': dict(name='Balance', description='Lower resource use',
+                    streams=2, seconds=3, rounds=1, mux=2, tick=50, window=256, fec=0),
+}
+
+
+def choose_objective():
+    print(f'\n{B_LINE}')
+    print(f'  {B_TITLE}◆ Select Tunnel Usage Profile{B_RST}')
+    print(B_LINE)
+    for i, setting in enumerate(OBJECTIVES.values(), 1):
+        print(f'  {B_TITLE}[{i}]{B_RST} {B_ACCENT}•{B_RST} \033[1;97m{setting["name"]:<11}{B_RST} {B_INFO}({setting["description"]}){B_RST}')
+    print(B_LINE)
+    while True:
+        value = input(f'  {B_TITLE}Select an option [4]:{B_RST} ').strip() or '4'
+        if value in OBJECTIVES:
+            return value
+        if value.isdecimal() and 1 <= int(value) <= len(OBJECTIVES):
+            return list(OBJECTIVES)[int(value)-1]
+        print(f'  {B_ERR}Choose 1–4.{B_RST}')
+
+
+def addresses(links):
+    rows = []
+    for link in links:
+        for a in link.get('addr_info', []):
+            if a.get('family') not in ('inet', 'inet6'):
+                continue
+            addr = a['local']
+            if a['family'] == 'inet6' and a.get('scope') == 'link':
+                addr += '%' + link['ifname']
+            rows.append(dict(ip=addr, family=a['family'], interface=link['ifname'],
+                             prefix=a.get('prefixlen'), scope=a.get('scope', ''),
+                             state=link.get('operstate', ''), mtu=link.get('mtu'),
+                             flags=a.get('flags', []),
+                             kind=link.get('linkinfo', {}).get('info_kind', 'physical/virtual')))
+    return rows
+
+
+def usable(row):
+    return row['state'] != 'DOWN' and not {'tentative', 'dadfailed'} & set(row.get('flags', []))
+
+
+def network_candidates(rows):
+    out = []
+    for row in rows:
+        if not usable(row) or row.get('scope') != 'global':
+            continue
+        addr = ipaddress.ip_address(row['ip'].split('%')[0])
+        if not addr.is_loopback and not addr.is_link_local:
+            out.append(row)
+    return out
+
+
+CORE_TOOLS = {'ip': {'apt-get': 'iproute2', 'dnf': 'iproute', 'yum': 'iproute',
+                     'apk': 'iproute2', 'zypper': 'iproute2'},
+              'iperf3': {m: 'iperf3' for m in ('apt-get', 'dnf', 'yum', 'apk', 'zypper')},
+              'openssl': {m: 'openssl' for m in ('apt-get', 'dnf', 'yum', 'apk', 'zypper')}}
+ENGINE_TOOLS = ('backpack', 'sing-box', 'xray', 'kariz', 'gost', 'rathole', 'backhaul')
+
+
+def ensure_prerequisites(which=shutil.which, runner=subprocess.run, uid=None):
+    missing = [tool for tool in CORE_TOOLS if not which(tool)]
+    if missing:
+        raise RuntimeError('Prerequisites must be installed inside agent session: ' + ', '.join(missing))
+    return []
+
+
+B_LINE = '\033[38;5;33m' + ('─' * 58) + '\033[0m'
+B_TITLE = '\033[1;38;5;39m'
+B_ACCENT = '\033[38;5;45m'
+B_INFO = '\033[38;5;117m'
+B_OK = '\033[38;5;48m'
+B_WARN = '\033[38;5;220m'
+B_ERR = '\033[38;5;196m'
+B_RST = '\033[0m'
+
+
+def check_node_prerequisites(node, engines=()):
+    query = sorted(set(CORE_TOOLS) | set(engines))
+    paths = node.call('which', names=query)
+    paths.update({n: p for n, p in getattr(node, 'overrides', {}).items() if n in engines and p})
+    uid = node.call('identity')
+    missing_core = [t for t in CORE_TOOLS if not paths.get(t)]
+    missing_engines = [t for t in engines if not paths.get(t)]
+    return dict(paths=paths, uid=uid, missing_core=missing_core, missing_engines=missing_engines)
+
+
+def ensure_node_prerequisites(node, announce=True, state=None):
+    st = state or check_node_prerequisites(node)
+    paths, uid = st['paths'], st['uid']
+    missing_core, missing_engines = st['missing_core'], st['missing_engines']
+    if not missing_core and not missing_engines:
+        return []
+    label = getattr(node, 'target', 'node')
+    if announce:
+        print(f'  {B_TITLE}[{label}]{B_RST} {B_INFO}Installing tunnel cores & tools:{B_RST} ' +
+              ', '.join(missing_core + missing_engines))
+    installed = []
+    if missing_core:
+        node.call('install_deps', names=missing_core)
+        installed.extend(missing_core)
+    if missing_engines:
+        node.call('install_engines', names=missing_engines)
+        installed.extend(missing_engines)
+    rechecked = node.call('which', names=sorted(st['paths']))
+    rechecked.update({n: p for n, p in getattr(node, 'overrides', {}).items() if n in st['paths'] and p})
+    missing = [t for t in missing_core + missing_engines if not rechecked.get(t)]
+    if missing:
+        raise RuntimeError('Required tools unavailable: ' + ', '.join(missing))
+    if hasattr(node, 'inv') and isinstance(node.inv, dict) and 'tools' in node.inv:
+        node.inv['tools'].update(rechecked)
+    return installed
+
+
+def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
+    engines = sorted({engine for p in PROFILES if p['id'] in selected for engine in profile_engines(p)})
+    states = [(label, node, check_node_prerequisites(node, engines)) for label, node in nodes_with_labels]
+    print(f'\n{B_LINE}')
+    print(f'  {B_TITLE}◆ Tunnel Cores & Benchmark Prerequisites{B_RST}')
+    print(B_LINE)
+    any_missing = []
+    for label, node, st in states:
+        print(f'  {B_TITLE}[{label}]{B_RST}')
+        for tool in list(CORE_TOOLS) + engines:
+            p = st['paths'].get(tool)
+            if p:
+                print(f'    {B_ACCENT}•{B_RST} {tool:<10} : {B_OK}✓ Installed{B_RST} \033[2;37m({p}){B_RST}')
+            else:
+                any_missing.append((label, tool))
+                print(f'    {B_ACCENT}•{B_RST} {tool:<10} : {B_WARN}✗ Not Installed (Required for test){B_RST}')
+    print(B_LINE)
+    missing_names = sorted({t for _, t in any_missing})
+    core_summary = ', '.join(missing_names)
+    if missing_names and not auto_yes:
+        while True:
+            try:
+                ans = input(
+                    f'  {B_TITLE}Do you agree to install these tunnel cores ({core_summary}) for testing? [Y/n]:{B_RST} '
+                ).strip().lower()
+            except EOFError:
+                return False
+            if ans in ('', 'y', 'yes', '1', 'ok'):
+                break
+            if ans in ('n', 'no', '0'):
+                print(f'  {B_WARN}⚠ Skipping core installation by user choice.{B_RST}')
+                return False
+            print(f'  {B_ERR}Please enter y (yes) or n (no).{B_RST}')
+    abroad_entry = next(((l, n, s) for l, n, s in states if 'Abroad' in l or 'Foreign' in l or 'Local' in l), None)
+    ordered = ([abroad_entry] + [x for x in states if x[0] != abroad_entry[0]]) if abroad_entry else states
+    for label, node, st in ordered:
+        if st['missing_core'] or st['missing_engines']:
+            try:
+                ensure_node_prerequisites(node, announce=True, state=st)
+            except Exception as exc:
+                print(f'  {B_WARN}⚠ Direct install warning on {label}: {exc}{B_RST}')
+    if len(states) >= 2:
+        # ponytail: sync binaries bidirectionally so either peer can supply preinstalled tools
+        for label, dst_node, _ in ordered:
+            recheck = dst_node.call('which', names=engines)
+            for eng in engines:
+                if not recheck.get(eng):
+                    for _, src_node, _ in ordered:
+                        if src_node is dst_node:
+                            continue
+                        try:
+                            if src_node.call('machine') != dst_node.call('machine'):
+                                continue
+                            b64 = src_node.call('get_binary', name=eng)
+                            if b64:
+                                p = dst_node.call('put_binary', name=eng, b64=b64)
+                                print(f'  {B_OK}✓ Synced {eng} binary to {label}: {p}{B_RST}')
+                                break
+                        except Exception:
+                            pass
+            if hasattr(dst_node, 'inv') and isinstance(dst_node.inv, dict) and 'tools' in dst_node.inv:
+                dst_node.inv['tools'].update(dst_node.call('which', names=sorted(set(CORE_TOOLS) | set(engines))))
+    for label, node, _ in states:
+        final_paths = node.call('which', names=engines + list(CORE_TOOLS))
+        final_paths.update({n: p for n, p in getattr(node, 'overrides', {}).items() if n in engines and p})
+        missing = [t for t, path in final_paths.items() if not path]
+        if missing:
+            raise RuntimeError(f'[{label}] Required tools unavailable: ' + ', '.join(missing))
+        ready = [k for k, v in final_paths.items() if v]
+        print(f'  {B_OK}✓ [{label}] Ready cores:{B_RST} {", ".join(ready)}')
+    print(B_LINE)
+    return True
+
+
+def cleanup_test_cores(nodes_with_labels):
+    any_removed = False
+    for label, node in nodes_with_labels:
+        try:
+            removed = node.call('cleanup_installed')
+            if removed:
+                any_removed = True
+                print(f'  {B_OK}✓ [{label}] Removed temporary test cores:{B_RST} {", ".join(removed)}')
+        except Exception:
+            pass
+    if any_removed:
+        print(B_LINE)
+
+
+def match_iran_network(node, abroad_row, iran_rows):
+    abroad_ip = abroad_row['ip'].split('%')[0]
+    source = ''
+    try:
+        source = node.call('default_source', dest=abroad_ip).split('%')[0]
+    except Exception:
+        source = ''
+    iran_row = next((r for r in iran_rows if r['ip'].split('%')[0] == source and r['family'] == abroad_row['family']), None)
+    if iran_row is None and abroad_row.get('prefix'):
+        net = ipaddress.ip_network(f"{abroad_ip}/{abroad_row['prefix']}", strict=False)
+        iran_row = next((r for r in iran_rows if r['family'] == abroad_row['family']
+                         and ipaddress.ip_address(r['ip'].split('%')[0]) in net), None)
+    if iran_row is None:
+        iran_row = next((r for r in iran_rows if r['family'] == abroad_row['family']
+                         and r.get('interface') == abroad_row.get('interface')), None)
+    if iran_row is None or iran_row['family'] != abroad_row['family']:
+        raise ValueError('Iran has no matching route source for selected abroad network')
+    return iran_row, abroad_row
+
+
+def endpoint(ip, port):
+    return f'[{ip}]:{port}' if ':' in ip else f'{ip}:{port}'
+
+
+def camouflage(value='microsoft.com:443'):
+    host, sep, port = value.rpartition(':')
+    if not sep or not host or any(c.isspace() for c in host) or '/' in host:
+        raise ValueError('camouflage must be host:port')
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError('camouflage port out of range')
+    return host, int(port)
+
+
+def iperf_result(doc, reverse=False):
+    if doc.get('error'):
+        raise ValueError(doc['error'])
+    end = doc.get('end', {})
+    suffix = '_bidir_reverse' if reverse else ''
+    recv = end.get('sum_received' + suffix, end.get('sum' + suffix, {}))
+    sent = end.get('sum_sent' + suffix, {})
+    rate = recv.get('bits_per_second')
+    if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
+        raise ValueError('iperf3 returned no positive received throughput')
+    intervals = [s.get('bits_per_second', 0) / 1e6
+                 for item in doc.get('intervals', [])
+                 for s in [item.get('sum' + suffix, {})] if s and not s.get('omitted')]
+    return dict(mbps=rate / 1e6, retransmits=sent.get('retransmits'),
+                bytes_received=recv.get('bytes', 0), interval_mbps=intervals,
+                jitter_ms=recv.get('jitter_ms'), loss_percent=recv.get('lost_percent'),
+                cpu=end.get('cpu_utilization_percent', {}))
+
+
+def rank_key(result, objective='balance-speed'):
+    if result.get('status') != 'ok':
+        return (0,)
+    s = result['summary']
+    speed = min(s['up_mbps'], s['down_mbps'])
+    latency = s.get('loaded_rtt_p95_ms') or s['rtt_p95_ms']
+    if objective == 'gaming':
+        if not result.get('gaming_udp_ok'):
+            return (0,)
+        return (1, -s.get('udp_loss_percent', 100), -latency,
+                -s.get('udp_jitter_ms', float('inf')), speed)
+    if objective == 'ultra-speed':
+        return (1, speed, s['up_mbps'] + s['down_mbps'], -latency)
+    if objective == 'balance':
+        if s.get('cpu_seconds_per_gib') is None or s.get('rss_peak_mib') is None:
+            return (0,)
+        return (1, s['stability'], -s['cpu_seconds_per_gib'], -s['rss_peak_mib'], speed)
+    return (1, s['stability'], -s.get('throughput_cv', float('inf')), speed, -latency)
+
+
+def summarize(runs, latency, loaded, rounds):
+    good = [r for r in runs if r['status'] == 'ok']
+    rates = {d: [r['mbps'] for r in good if r['direction'] == d] for d in ('up', 'down')}
+    if not all(rates.values()) or not latency:
+        return None
+    variations = []
+    floors = []
+    for direction in rates:
+        samples = [v for r in good if r['direction'] == direction for v in r.get('interval_mbps', [])]
+        samples = samples or rates[direction]
+        mean = statistics.mean(samples)
+        variations.append(statistics.pstdev(samples) / mean if mean else float('inf'))
+        floors.append(percentile(samples, .10))
+    return dict(up_mbps=statistics.median(rates['up']), down_mbps=statistics.median(rates['down']),
+                stability=len(good) / (2 * rounds), throughput_cv=max(variations),
+                floor_mbps=min(floors), rtt_p50_ms=statistics.median(latency),
+                rtt_p95_ms=percentile(latency, .95),
+                rtt_spread_ms=percentile(latency, .95) - statistics.median(latency),
+                loaded_rtt_p95_ms=percentile(loaded, .95) if loaded else None,
+                retransmits=sum(r.get('retransmits') or 0 for r in good))
+
+
+def summarize_side(runs, udp_runs, direction, rounds):
+    side_runs = [r for r in runs if r.get('direction') == direction]
+    ok_runs = [r for r in side_runs if r.get('status') == 'ok']
+    fail_runs = [r for r in side_runs if r.get('status') != 'ok']
+    udp_side = [r for r in udp_runs if r.get('direction') == direction and r.get('status') == 'ok']
+    if not ok_runs:
+        err = next((r.get('error') for r in fail_runs if r.get('error')), 'no successful transfer')
+        return dict(direction='Iran -> Abroad' if direction == 'up' else 'Abroad -> Iran',
+                    status='failed', mbps=0.0, floor_mbps=0.0, cv=float('inf'),
+                    retransmits=0, rounds_ok=0, rounds_total=rounds, reason=err)
+    rates = [r['mbps'] for r in ok_runs]
+    samples = [v for r in ok_runs for v in r.get('interval_mbps', [])] or rates
+    mean = statistics.mean(samples)
+    out = dict(direction='Iran -> Abroad' if direction == 'up' else 'Abroad -> Iran',
+               status='ok' if len(ok_runs) == rounds else 'partial',
+               mbps=statistics.median(rates), floor_mbps=percentile(samples, .10), peak_mbps=max(samples),
+               cv=statistics.pstdev(samples) / mean if mean else float('inf'),
+               retransmits=sum(r.get('retransmits') or 0 for r in ok_runs),
+               rounds_ok=len(ok_runs), rounds_total=rounds)
+    if udp_side:
+        out.update(udp_mbps=statistics.median([r['mbps'] for r in udp_side]),
+                   udp_jitter_ms=max((r.get('jitter_ms') or 0.0) for r in udp_side),
+                   udp_loss_percent=max((r.get('loss_percent') or 0.0) for r in udp_side))
+    if fail_runs:
+        out['reason'] = next((r.get('error') for r in fail_runs if r.get('error')), 'partial failure')
+    return out
+
+
+def summarize_directions(runs, udp_runs, latency, loaded, rounds):
+    direct = summarize_side(runs, udp_runs, 'up', rounds)
+    reverse = summarize_side(runs, udp_runs, 'down', rounds)
+    full = summarize(runs, latency, loaded, rounds)
+    if full and direct['status'] == 'ok' and reverse['status'] == 'ok':
+        return dict(status='ok', direct=direct, reverse=reverse, summary=full, reason='')
+    if direct['status'] != 'failed' or reverse['status'] != 'failed':
+        good = [r for r in runs if r.get('status') == 'ok']
+        summary = dict(
+            up_mbps=direct['mbps'],
+            down_mbps=reverse['mbps'],
+            stability=len(good) / max(1, 2 * rounds),
+            throughput_cv=max(v for v in (direct['cv'], reverse['cv']) if math.isfinite(v)) if any(math.isfinite(v) for v in (direct['cv'], reverse['cv'])) else float('inf'),
+            floor_mbps=min(v for v in (direct['floor_mbps'], reverse['floor_mbps']) if v > 0) if any(v > 0 for v in (direct['floor_mbps'], reverse['floor_mbps'])) else 0.0,
+            rtt_p50_ms=statistics.median(latency) if latency else 0.0,
+            rtt_p95_ms=percentile(latency, .95) if latency else 0.0,
+            rtt_spread_ms=(percentile(latency, .95) - statistics.median(latency)) if latency else 0.0,
+            loaded_rtt_p95_ms=percentile(loaded, .95) if loaded else None,
+            retransmits=direct['retransmits'] + reverse['retransmits'],
+        )
+        reasons = []
+        if direct.get('reason'):
+            reasons.append('direct: ' + direct['reason'].splitlines()[0][:120])
+        if reverse.get('reason'):
+            reasons.append('reverse: ' + reverse['reason'].splitlines()[0][:120])
+        return dict(status='partial', direct=direct, reverse=reverse, summary=summary,
+                    reason='; '.join(reasons) or 'one direction incomplete')
+    reasons = [lbl + ': ' + side.get('reason', 'failed').splitlines()[0][:100]
+               for lbl, side in (('direct', direct), ('reverse', reverse)) if side.get('reason')]
+    return dict(status='failed', direct=direct, reverse=reverse, summary=None,
+                reason='; '.join(reasons) or 'both directions failed')
+
+
+def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
+            cert, key, cert_pem, ca, streams=4, pool=48, objective='balance-speed', mtu=1200,
+            udp=False, echo_entry=None, echo_backend=None):
+    loop = '::1' if ':' in server_ip else '127.0.0.1'
+    tuning = OBJECTIVES[objective]
+    pairs = [(entry, backend)] + ([(echo_entry, echo_backend)] if echo_entry else [])
+    bind_host = '::' if ':' in server_ip else '0.0.0.0'
+
+    # === GOST v3 ===
+    if p['engine'] == 'gost':
+        tr = p['transport']
+        direction = p.get('direction', 'direct')
+        if tr == 'relay+dtls':
+            local_udp, peer_udp = p['reliable_ports']
+            kcp = 'kcp.key=' + token + '&kcp.crypt=none&kcp.mtu=1000&kcp.nocomp=true&kcp.mode=fast&kcp.sndwnd=256&kcp.rcvwnd=256'
+            dtls = 'mtu=1200&flightInterval=1000ms'
+            s_cmd = (f"/usr/local/bin/gost -L 'udp+dtls://{bind_host}:{tunnel}/{loop}:{peer_udp}?certFile={cert}&keyFile={key}&{dtls}'"
+                     f" -F 'forward+udp://{loop}:{peer_udp}' &\n"
+                     "bridge=$!\ntrap 'kill \"$bridge\" 2>/dev/null; wait \"$bridge\" 2>/dev/null' EXIT\n"
+                     "trap 'exit 143' TERM INT\n"
+                     f"/usr/local/bin/gost -L 'relay+kcp://admin:{token}@{loop}:{peer_udp}?bind={'true' if direction == 'reverse' else 'false'}&{kcp}'\n")
+            prefix = 'rtcp' if direction == 'reverse' else 'tcp'
+            entries = ' '.join(f"-L '{prefix}://{loop}:{left}/{loop}:{right}'" for left, right in pairs)
+            c_cmd = (f"/usr/local/bin/gost -L 'udp://{loop}:{local_udp}/{loop}:{peer_udp}?keepalive=true&ttl=120s&readBufferSize=65535'"
+                     f" -F 'forward+dtls://{server_ip}:{tunnel}?secure=true&serverName=tunnel-bench.local&caFile={ca}&{dtls}' &\n"
+                     "bridge=$!\ntrap 'kill \"$bridge\" 2>/dev/null; wait \"$bridge\" 2>/dev/null' EXIT\n"
+                     "trap 'exit 143' TERM INT\n"
+                     f"/usr/local/bin/gost {entries} -F 'relay+kcp://admin:{token}@{loop}:{local_udp}?{kcp}'\n")
+            return s_cmd, c_cmd
+        dq = '&mtu=1200&flightInterval=1000ms' if tr.endswith('dtls') else ''  # gost dtls rejects zero MTU/flight interval
+        if direction == 'reverse':
+            s_cmd = f"exec /usr/local/bin/gost -L '{tr}://admin:{token}@{bind_host}:{tunnel}?bind=true{dq}'\n"
+            extra_echo = f" -L 'rtcp://{loop}:{echo_entry}/{loop}:{echo_backend}'" if echo_entry else ""
+            c_cmd = f"exec /usr/local/bin/gost -L 'rtcp://{loop}:{entry}/{loop}:{backend}'{extra_echo} -F '{tr}://admin:{token}@{server_ip}:{tunnel}?noverify=true{dq}'\n"
+        else:
+            s_cmd = f"exec /usr/local/bin/gost -L '{tr}://admin:{token}@{bind_host}:{tunnel}{('?' + dq[1:]) if dq else ''}'\n"
+            extra_echo = f" -L 'tcp://{loop}:{echo_entry}/{loop}:{echo_backend}'" if echo_entry else ""
+            c_cmd = f"exec /usr/local/bin/gost -L 'tcp://{loop}:{entry}/{loop}:{backend}'{extra_echo} -F '{tr}://admin:{token}@{server_ip}:{tunnel}?noverify=true{dq}'\n"
+        return s_cmd, c_cmd
+
+    # === Kariz Native Binary ===
+    if p['engine'] == 'kariz':
+        tr = p['transport']
+        direction = p.get('direction', 'direct')
+        k_token = (token * 3)[:24]
+        if direction == 'reverse':
+            forwards = f'[[forward]]\nlisten = "{loop}:{entry}"\ntarget = "{loop}:{backend}"\n'
+            if echo_entry:
+                forwards += f'[[forward]]\nlisten = "{loop}:{echo_entry}"\ntarget = "{loop}:{echo_backend}"\n'
+            server = (f'role = "entry"\nmode = "reverse"\nprofile = "ultraspeed"\n'
+                      f'[tunnel]\ntransport = "{tr}"\nlisten = "{bind_host}:{tunnel}"\ntoken = "{k_token}"\n'
+                      f'[log]\nlevel = "warn"\n' + forwards)
+            client = (f'role = "exit"\nmode = "reverse"\nprofile = "ultraspeed"\n'
+                      f'[tunnel]\ntransport = "{tr}"\nremote = "{server_ip}:{tunnel}"\ntoken = "{k_token}"\n'
+                      f'[log]\nlevel = "warn"\n')
+        else:
+            forwards = f'[[forward]]\nlisten = "{loop}:{entry}"\ntarget = "{loop}:{backend}"\n'
+            if echo_entry:
+                forwards += f'[[forward]]\nlisten = "{loop}:{echo_entry}"\ntarget = "{loop}:{echo_backend}"\n'
+            server = (f'role = "exit"\nmode = "direct"\nprofile = "ultraspeed"\n'
+                      f'[tunnel]\ntransport = "{tr}"\nlisten = "{bind_host}:{tunnel}"\ntoken = "{k_token}"\n'
+                      f'[log]\nlevel = "warn"\n')
+            client = (f'role = "entry"\nmode = "direct"\nprofile = "ultraspeed"\n'
+                      f'[tunnel]\ntransport = "{tr}"\nremote = "{server_ip}:{tunnel}"\ntoken = "{k_token}"\n'
+                      f'[log]\nlevel = "warn"\n' + forwards)
+        if tr == 'wss':
+            server += f'\n[tunnel.tls]\ncert = "{cert}"\nkey = "{key}"\n'
+            pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_pem)).hexdigest()
+            client += f'\n[tunnel.tls]\nsni = "tunnel-bench.local"\npin_sha256 = "{pin}"\n'
+        return server, client
+
+    # === Rathole ===
+    if p['engine'] == 'rathole':
+        tr = p['transport']
+        direction = p.get('direction', 'reverse')
+        t_srv = f'[server.transport]\ntype = "{tr}"\n' if tr != 'tcp' else ''
+        t_cli = f'[client.transport]\ntype = "{tr}"\n' if tr != 'tcp' else ''
+        if tr == 'noise':
+            priv = "6Sc9u36eMajfoiio18E/7RA371W4BQn9ceZYB46mIsU="
+            pub = "KJnsYfTzC+55tkRP1d5klfBunPZluDxhPLVRv6U+cjw="
+            t_srv += f'[server.transport.noise]\nlocal_private_key = "{priv}"\n'
+            t_cli += f'[client.transport.noise]\nremote_public_key = "{pub}"\n'
+        if tr == 'websocket':
+            t_srv += '[server.transport.websocket]\ntls = false\n'
+            t_cli += '[client.transport.websocket]\ntls = false\n'
+        if tr == 'tls':
+            t_srv += f'[server.transport.tls]\npkcs12 = "{key}.p12"\npkcs12_password = "{token}"\n'
+            t_cli += f'[client.transport.tls]\nhostname = "tunnel-bench.local"\ntrusted_root = "{ca or cert}"\n'
+        if direction == 'reverse':
+            server = (f'[server]\nbind_addr = "{bind_host}:{tunnel}"\n' + t_srv +
+                      f'[server.services.iperf]\ntoken = "{token}"\nbind_addr = "{loop}:{entry}"\n')
+            client = (f'[client]\nremote_addr = "{server_ip}:{tunnel}"\n' + t_cli +
+                      f'[client.services.iperf]\ntoken = "{token}"\nlocal_addr = "{loop}:{backend}"\n')
+            if echo_entry:
+                server += f'[server.services.echo]\ntoken = "{token}"\nbind_addr = "{loop}:{echo_entry}"\n'
+                client += f'[client.services.echo]\ntoken = "{token}"\nlocal_addr = "{loop}:{echo_backend}"\n'
+        else:
+            server = (f'[server]\nbind_addr = "{bind_host}:{tunnel}"\n' + t_srv +
+                      f'[server.services.iperf]\ntoken = "{token}"\nbind_addr = "{loop}:{entry}"\n')
+            client = (f'[client]\nremote_addr = "{server_ip}:{tunnel}"\n' + t_cli +
+                      f'[client.services.iperf]\ntoken = "{token}"\nlocal_addr = "{loop}:{backend}"\n')
+            if echo_entry:
+                server += f'[server.services.echo]\ntoken = "{token}"\nbind_addr = "{loop}:{echo_entry}"\n'
+                client += f'[client.services.echo]\ntoken = "{token}"\nlocal_addr = "{loop}:{echo_backend}"\n'
+        return server, client
+
+    # === Backhaul ===
+    if p['engine'] == 'backhaul':
+        tr = p['transport']
+        mappings = [f'127.0.0.1:{left}=127.0.0.1:{right}' for left, right in pairs]
+        server = (f'[server]\nbind_addr = "{endpoint(server_ip, tunnel)}"\n'
+                  f'transport = "{tr}"\ntoken = "{token}"\n'
+                  f'channel_size = 2048\nkeepalive = 60\nnodelay = true\nheartbeat = 20\n'
+                  f'ports = {json.dumps(mappings)}\n')
+        client = (f'[client]\nremote_addr = "{endpoint(server_ip, tunnel)}"\n'
+                  f'transport = "{tr}"\ntoken = "{token}"\n'
+                  f'connection_pool = {min(pool, 48)}\n'
+                  f'nodelay = true\nkeepalive = 60\nretry_interval = 1\n')
+        server += 'skip_optz = true\n'
+        if tr in ('wss', 'wssmux'):
+            server += f'tls_cert = {json.dumps(cert)}\ntls_key = {json.dumps(key)}\n'
+        return server, client
+
+    if p['engine'] == 'native':
+        return f'# Native {server_ip}', f'# Native {client_ip}'
+    if p['engine'] == 'backpack':
+        common = (f'transport = {json.dumps(p["transport"])}\ntoken = {json.dumps(token)}\n'
+                  'skip_optz = true\nlog_level = "warn"\nnodelay = true\nkeepalive = 60\n'
+                  f'mux_con = {tuning["mux"]}\nmux_version = 2\nmux_framesize = 32768\n'
+                  'mux_recievebuffer = 16777216\nmux_streambuffer = 1048576\n')
+        if p['transport'] in ('kcp', 'pck', 'xdi'):
+            common += (f'kcp_mtu = {mtu}\nkcp_interval = {tuning["tick"]}\nkcp_resend = 2\n'
+                       f'kcp_nodelay = 1\nkcp_nocongestion = 0\nkcp_sndwnd = {tuning["window"]}\n'
+                       f'kcp_rcvwnd = {tuning["window"]}\nkcp_acknodelay = true\n'
+                       f'kcp_datashards = {10 if tuning["fec"] else 0}\nkcp_parityshards = {tuning["fec"]}\n')
+        mappings = [endpoint(loop, e)+'='+endpoint(loop, b) for e, b in pairs]
+        bind_host = '::' if ':' in server_ip else '0.0.0.0'
+        server = ('[server]\n' + common + f'bind_addr = {json.dumps(endpoint(bind_host, tunnel))}\n'
+                  f'ports = {json.dumps(mappings)}\naccept_udp = {str(udp).lower()}\n'
+                  'channel_size = 2048\nheartbeat = 20\nweb_port = 0\n'
+                  + (f'tls_cert = {json.dumps(cert)}\ntls_key = {json.dumps(key)}\n'
+                     if p['transport'] in ('wss', 'wssmux', 'quic') else ''))
+        client = ('[client]\n' + common + f'remote_addr = {json.dumps(endpoint(server_ip, tunnel))}\n'
+                  + (f'local_addr = {json.dumps(client_ip)}\n' if p['transport'] == 'stealth' else '')
+                  + f'connection_pool = {pool}\nretry_interval = 1\n'
+                  'dial_timeout = 5\n')
+        return server, client
+    if p['engine'] == 'sing-box':
+        transport = p['transport']
+        tls_server = dict(enabled=True, min_version='1.3', certificate_path=cert, key_path=key)
+        tls_client = dict(enabled=True, min_version='1.3', server_name='tunnel-bench.local',
+                          certificate_path=ca)
+        bind_host = '::' if ':' in server_ip else '0.0.0.0'
+        inbound = dict(type='trojan', tag='tunnel', listen=bind_host, listen_port=tunnel,
+                       users=[dict(password=token)], tls=tls_server)
+        outbound = dict(type='trojan', tag='tunnel', server=server_ip, server_port=tunnel,
+                        password=token, tls=tls_client, inet4_bind_address=client_ip) if ':' not in client_ip else dict(
+                            type='trojan', tag='tunnel', server=server_ip, server_port=tunnel,
+                            password=token, tls=tls_client, inet6_bind_address=client_ip)
+        if transport == 'hysteria2':
+            inbound['type'] = outbound['type'] = 'hysteria2'
+        elif transport == 'tuic':
+            uid = '8adf7897-c5b8-4cd9-aa85-e8f54b333fb5'
+            inbound.update(type='tuic', users=[dict(uuid=uid, password=token)])
+            outbound.pop('password')
+            outbound.update(type='tuic', uuid=uid, password=token, congestion_control='bbr')
+        elif transport == 'reality':
+            host, port = camouflage(p.get('camouflage', 'microsoft.com:443'))
+            private = hashlib.sha256(('reality:' + token).encode()).digest()
+            public = subprocess.run(['openssl', 'pkey', '-inform', 'DER', '-pubout', '-outform', 'DER'],
+                                    input=bytes.fromhex('302e020100300506032b656e04220420') + private,
+                                    capture_output=True, check=True).stdout[-32:]
+            encode = lambda key: base64.urlsafe_b64encode(key).decode().rstrip('=')
+            sid = hashlib.sha256(('sid:' + token).encode()).hexdigest()[:16]
+            uid = '8adf7897-c5b8-4cd9-aa85-e8f54b333fb5'
+            inbound.update(type='vless', users=[dict(uuid=uid)], tls=dict(enabled=True, server_name=host,
+                reality=dict(enabled=True, handshake=dict(server=host, server_port=int(port)),
+                             private_key=encode(private), short_id=[sid])))
+            outbound.pop('password')
+            outbound.update(type='vless', uuid=uid, tls=dict(enabled=True, server_name=host,
+                utls=dict(enabled=True, fingerprint='chrome'),
+                reality=dict(enabled=True, public_key=encode(public), short_id=sid)))
+        elif transport:
+            tr = dict(type=transport)
+            if transport in ('ws', 'httpupgrade', 'http'):
+                tr['path'] = '/bench'
+            if transport == 'http':
+                tr['host'] = ['tunnel-bench.local']
+            if transport == 'grpc':
+                tr['service_name'] = 'bench'
+            inbound['transport'] = outbound['transport'] = tr
+            if transport == 'httpupgrade':
+                # ponytail: keep HTTPUpgrade; VLESS handles fragmented request headers.
+                uid = '8adf7897-c5b8-4cd9-aa85-e8f54b333fb5'
+                inbound.update(type='vless', users=[dict(uuid=uid)])
+                outbound.update(type='vless', uuid=uid)
+                outbound.pop('password', None)
+                tls_server['alpn'] = tls_client['alpn'] = ['http/1.1']
+        if p.get('mux'):
+            inbound['multiplex'] = dict(enabled=True)
+            outbound['multiplex'] = dict(enabled=True, protocol=p['mux'], max_connections=tuning['mux'],
+                                         min_streams=1, max_streams=max(16, streams))
+        inbounds, outbounds = [inbound], [outbound]
+        if transport == 'shadowtls':
+            host, hp = camouflage(p.get('camouflage', 'microsoft.com:443'))
+            password = base64.b64encode(hashlib.sha256(token.encode()).digest()[:16]).decode()
+            ss = dict(type='shadowsocks', tag='tunnel', method='2022-blake3-aes-128-gcm', password=password,
+                      multiplex=dict(enabled=True))
+            inbounds = [dict(type='shadowtls', tag='cover', listen=bind_host, listen_port=tunnel, version=3,
+                            users=[dict(name='bench', password=token)], handshake=dict(server=host, server_port=int(hp)),
+                            strict_mode=True, detour='tunnel'), ss]
+            outbounds = [dict(ss, server=server_ip, server_port=tunnel, detour='cover', multiplex=dict(enabled=True, protocol='smux')),
+                         dict(type='shadowtls', tag='cover', server=server_ip, server_port=tunnel, version=3,
+                              password=token, tls=dict(enabled=True, server_name=host, insecure=True))]
+        # Restrict remote tunnel to this test's loopback iperf3, never a general relay.
+        server = dict(log=dict(level='warn'), inbounds=inbounds,
+                      outbounds=[dict(type='direct', tag='backend')],
+                      route=dict(rules=[dict(inbound=['tunnel'], ip_cidr=[loop + ('/128' if ':' in loop else '/32')],
+                                             port=[b for e, b in pairs], action='route', outbound='backend'),
+                                        dict(inbound=['tunnel'], action='reject')], final='backend'))
+        client = dict(log=dict(level='warn'),
+                      inbounds=[dict(type='direct', tag='entry'+str(e), listen=loop, listen_port=e,
+                                     override_address=loop, override_port=b) for e, b in pairs],
+                      outbounds=outbounds, route=dict(final='tunnel'))
+        return server, client
+    if p['engine'] == 'tuntunnel-core':
+        direction = p.get('direction', 'direct')
+        tr = p['transport']
+        auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
+        maps = [dict(entry=endpoint(loop, e), target=endpoint(loop, b)) for e, b in pairs]
+        pool_sz = pool if 'mux' in tr else 0
+        server = dict(listen=endpoint(server_ip, tunnel), connect=False, mode=direction,
+                      transport=tr, pool=pool_sz, token=auth, maps=maps)
+        client = dict(peer=endpoint(server_ip, tunnel), connect=True, mode=direction,
+                      transport=tr, pool=pool_sz, token=auth, maps=maps)
+        if tr in ('wss', 'wssmux'):
+            server['cert'], server['key'] = cert, key
+            der = base64.b64decode(''.join(ln for ln in cert_pem.splitlines() if not ln.startswith('-----')))
+            client['pin'] = hashlib.sha256(der).hexdigest()
+        return server, client
+    tr = p['transport']
+    real = tr.startswith('reality')
+    tr = {'reality': 'tcp', 'reality-grpc': 'grpc', 'reality-xhttp': 'xhttp'}.get(tr, tr)
+    security = 'reality' if real else 'none' if tr == 'kcp' else 'tls'
+    ss = dict(network=tr, security=security)
+    cs = dict(network=tr, security=security)
+    if real:
+        host, hp = camouflage(p.get('camouflage', 'microsoft.com:443'))
+        priv = hashlib.sha256(('reality:' + token).encode()).digest()
+        der = bytes.fromhex('302e020100300506032b656e04220420') + priv
+        pub = subprocess.run(['openssl', 'pkey', '-inform', 'DER', '-pubout', '-outform', 'DER'],
+                             input=der, capture_output=True, check=True).stdout[-32:]
+        enc = lambda v: base64.urlsafe_b64encode(v).decode().rstrip('=')
+        sid = hashlib.sha256(('sid:' + token).encode()).hexdigest()[:16]
+        ss['realitySettings'] = dict(dest=p.get('camouflage', 'microsoft.com:443'), serverNames=[host],
+                                     privateKey=enc(priv), shortIds=[sid])
+        cs['realitySettings'] = dict(serverName=host, fingerprint='chrome', publicKey=enc(pub), shortId=sid)
+        if tr in ('grpc', 'xhttp'):
+            k, v = ('grpcSettings', dict(serviceName='bench')) if tr == 'grpc' else ('xhttpSettings', dict(path='/bench', mode='auto'))
+            ss[k] = cs[k] = v
+    elif security == 'tls':
+        ss['tlsSettings'] = dict(minVersion='1.3', certificates=[dict(certificateFile=cert, keyFile=key)])
+        cs['tlsSettings'] = dict(serverName='tunnel-bench.local', minVersion='1.3',
+                                 certificates=[dict(certificate=cert_pem.splitlines())])
+        key_, val_ = {'xhttp': ('xhttpSettings', dict(path='/bench', mode='auto')),
+                      'ws': ('wsSettings', dict(path='/bench')),
+                      'grpc': ('grpcSettings', dict(serviceName='bench'))}[tr]
+        ss[key_] = cs[key_] = val_
+    else:
+        kcp = dict(mtu=mtu, tti=tuning['tick'], uplinkCapacity=100, downlinkCapacity=100,
+                   congestion=True, readBufferSize=16, writeBufferSize=16,
+                   seed=token, header=dict(type='none'))
+        ss['kcpSettings'] = cs['kcpSettings'] = kcp
+    # Xray's built-in sendThrough binds source; no routing edits or helper relay.
+    protocol = 'vless' if security in ('tls', 'reality') else 'vmess'
+    user = dict(id=token)
+    if protocol == 'vless':
+        user['encryption'] = 'none'  # TLS remains mandatory and enabled.
+    else:
+        user['security'] = p.get('cipher', 'auto')
+    inbound_settings = dict(clients=[dict(id=token)])
+    if protocol == 'vless':
+        inbound_settings['decryption'] = 'none'
+    bind_host = '::' if ':' in server_ip else '0.0.0.0'
+    server = dict(log=dict(loglevel='warning'),
+                  inbounds=[dict(tag='tunnel', listen=bind_host, port=tunnel, protocol=protocol,
+                                 settings=inbound_settings, streamSettings=ss)],
+                  outbounds=[dict(tag='backend'+str(b), protocol='freedom', settings=dict(
+                      redirect=endpoint(loop, b), finalRules=[dict(
+                          action='allow', network='tcp,udp', ip=[loop], port=str(b))])) for e, b in pairs],
+                  routing=dict(rules=[dict(type='field', port=str(b), outboundTag='backend'+str(b)) for e, b in pairs]))
+    client = dict(log=dict(loglevel='warning'),
+                  inbounds=[dict(tag='entry'+str(e), listen=loop, port=e, protocol='dokodemo-door',
+                                 settings=dict(address=loop, port=b, network='tcp,udp')) for e, b in pairs],
+                  outbounds=[dict(protocol=protocol, tag='tunnel', sendThrough=client_ip,
+                                  settings=dict(vnext=[dict(address=server_ip, port=tunnel, users=[user])]),
+                                  streamSettings=cs)])
+    return server, client
+
+
+# ponytail: one persistent stdio agent per host; EOF kills only its own child groups/files.
+AGENT = r'''
+import atexit, base64, json, os, pathlib, platform, secrets, shutil, signal, socket, statistics
+import subprocess, sys, tarfile, tempfile, time, threading, urllib.request, zipfile, zlib, queue
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+root = pathlib.Path(tempfile.mkdtemp(prefix="tunnel-bench-"))
+os.chmod(root, 0o700)
+children = {}
+meters = {}
+measurements = {}
+installed_files = set()
+installed_links = set()
+ENGINE_TOOLS = ('backpack', 'sing-box', 'xray', 'kariz', 'gost', 'rathole', 'backhaul')
+
+def usage(names):
+    cpu = 0; rss = 0
+    for name in names:
+        p = children.get(name)
+        if not p: continue
+        try:
+            fields = pathlib.Path('/proc/%d/stat' % p.pid).read_text().rsplit(')', 1)[1].split()
+            cpu += (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+            rss += int(fields[21]) * os.sysconf('SC_PAGE_SIZE')
+        except (OSError, ValueError, IndexError): pass
+    return cpu, rss
+
+def stop(name):
+    job = measurements.pop(name, None)
+    if job: job['done'].set()
+    p = children.get(name)
+    if not p: return
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=4)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        p.wait()
+    try: os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    children.pop(name, None)
+
+def cleanup():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for m in meters.values(): m['stop'].set()
+    for job in measurements.values(): job['done'].set()
+    for p in children.values():
+        try: os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+    for name in list(children): stop(name)
+    for name in list(installed_links):
+        try: run(['ip', 'link', 'del', 'dev', name], timeout=5)
+        except Exception: pass
+    for fp in list(installed_files):
+        try:
+            if os.path.exists(fp): os.remove(fp)
+        except OSError: pass
+    shutil.rmtree(root, ignore_errors=True)
+atexit.register(cleanup)
+
+def run(argv, timeout=20):
+    link = None
+    if pathlib.Path(argv[0]).name == 'ip' and len(argv) > 3:
+        if argv[1:3] == ['tunnel', 'add']: link = argv[3]
+        elif argv[1:3] == ['link', 'add']: link = argv[4] if argv[3] == 'name' else argv[3]
+    if link and pathlib.Path('/sys/class/net', link).exists(): link = None
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env, cwd=root)
+    name = 'run-' + str(p.pid)
+    children[name] = p
+    try: out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("command timeout")
+    finally:
+        stop(name)
+        if link and pathlib.Path('/sys/class/net', link).exists(): installed_links.add(link)
+    if pathlib.Path(argv[0]).name == 'ip' and argv[1:4] == ['link', 'del', 'dev'] and p.returncode == 0:
+        installed_links.discard(argv[4])
+    return dict(code=p.returncode, stdout=out, stderr=err[-4000:])
+
+def find_tool(name):
+    private = root / 'bin' / name
+    if os.access(private, os.X_OK): return str(private)
+    if name in (*ENGINE_TOOLS, "tuntunnel-core", "gost-dtls"):
+        for p in [f"/usr/local/bin/{name}"]:
+            if os.access(p, os.X_OK): return p
+        opt_bin = pathlib.Path("/opt/tunnel-extra/bin")
+        if opt_bin.exists():
+            pattern = 'gost-v3.2.6' if name == 'gost-dtls' else f'{name}*'
+            for p in sorted(opt_bin.glob(pattern), reverse=True):
+                if os.access(p, os.X_OK): return str(p)
+    found = shutil.which(name)
+    return found if found else None
+
+def install_deps(names):
+    names = [n for n in names if not find_tool(n)]
+    if not names: return {}
+    packages = {'ip': 'iproute2', 'iperf3': 'iperf3', 'openssl': 'openssl'}
+    if any(n not in packages for n in names): raise ValueError('unknown prerequisite')
+    if not shutil.which('apt-get') or not shutil.which('dpkg-deb'):
+        raise RuntimeError('Private prerequisite install requires apt-get/dpkg-deb; preinstall prerequisites on this OS')
+    # ponytail: unpack dependencies privately; no package install or service changes.
+    result = run(['apt-get', '-s', '--no-install-recommends', 'install'] + [packages[n] for n in names], timeout=60)
+    if result['code']: raise RuntimeError(result['stderr'] or result['stdout'])
+    wanted = {}
+    for line in result['stdout'].splitlines():
+        fields = line.split()
+        if len(fields) > 2 and fields[0] == 'Inst':
+            wanted[fields[1]] = line.split('(', 1)[1].split()[0]
+    for n in names: wanted.setdefault(packages[n], None)
+    deps = root / 'deps'; deps.mkdir(exist_ok=True)
+    for package, version in wanted.items():
+        result = run(['apt-get', 'download', package + ('=' + version if version else '')], timeout=180)
+        if result['code']: raise RuntimeError(result['stderr'] or result['stdout'])
+    for archive in root.glob('*.deb'):
+        result = run(['dpkg-deb', '-x', str(archive), str(deps)], timeout=60)
+        if result['code']: raise RuntimeError(result['stderr'] or result['stdout'])
+        archive.unlink()
+    dirs = [str(deps / p) for p in ('usr/bin', 'usr/sbin', 'bin', 'sbin')]
+    os.environ['PATH'] = os.pathsep.join(dirs + [os.environ.get('PATH', '')])
+    libs = sorted({str(p.parent) for p in deps.rglob('*.so*')})
+    os.environ['LD_LIBRARY_PATH'] = os.pathsep.join(libs + [os.environ.get('LD_LIBRARY_PATH', '')])
+    missing = [n for n in names if not find_tool(n)]
+    if missing: raise RuntimeError('Private prerequisites unavailable: ' + ', '.join(missing))
+    return {n: find_tool(n) for n in names}
+
+def install_engines(names):
+    m = platform.machine().lower()
+    arch = "amd64" if m in ("x86_64", "amd64") else "arm64" if m in ("aarch64", "arm64") else m
+    if arch not in ('amd64', 'arm64'): raise RuntimeError('Unsupported engine architecture: ' + m)
+    xarch = "64" if arch == "amd64" else "arm64-v8a"
+    bin_dir = root / 'bin'
+    bin_dir.mkdir(exist_ok=True)
+    os.environ['PATH'] = str(bin_dir) + os.pathsep + os.environ.get('PATH', '')
+    dl_urls = {
+        "backpack": f"https://github.com/AminMGMT/BackPack/releases/download/v1.8.5/backpack_linux_{arch}.tar.gz",
+        "sing-box": f"https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-linux-{arch}.tar.gz",
+        "xray": f"https://github.com/XTLS/Xray-core/releases/download/v25.1.30/Xray-linux-{xarch}.zip",
+        "kariz": f"https://github.com/Erfan-XRay/Kariz/releases/download/v2.8.5/kariz-v2.8.5-{'x86_64' if arch == 'amd64' else 'aarch64'}-linux.tar.gz",
+        "gost": f"https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_{arch}.tar.gz",
+        "gost-dtls": f"https://github.com/go-gost/gost/releases/download/v3.2.6/gost_3.2.6_linux_{arch}.tar.gz",
+        "rathole": f"https://github.com/rathole-org/rathole/releases/download/v0.5.0/rathole-{'x86_64-unknown-linux-gnu' if arch == 'amd64' else 'aarch64-unknown-linux-musl'}.zip",
+        "backhaul": f"https://github.com/Musixal/Backhaul/releases/download/v0.6.5/backhaul_linux_{arch}.tar.gz",
+    }
+    def fetch_file(url, dst):
+
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "tuntunnel"})
+            with urllib.request.urlopen(req, timeout=120) as resp: dst.write_bytes(resp.read())
+            return dst.exists() and dst.stat().st_size > 1000
+        except Exception: return False
+    for name in names:
+        if name == 'tuntunnel-core':
+            if find_tool(name): continue
+            asset = f'tuntunnel-core-linux-{arch}'
+            payload = root / asset
+            try:
+                # ponytail: fallback to v2.7.1 when current @TT_VERSION@ tag is not yet published on GitHub
+                last_err = RuntimeError('tuntunnel-core release asset unavailable')
+                fetched = False
+                for ver in ('v@TT_VERSION@', 'v2.7.1'):
+                    base = f'https://github.com/mahdiweb3/tuntunnel/releases/download/{ver}/'
+                    try:
+                        if not fetch_file(base + asset, payload):
+                            continue
+                        with urllib.request.urlopen(base + 'SHA256SUMS', timeout=20) as resp:
+                            sums_text = resp.read(1024 * 1024).decode()
+                        data = payload.read_bytes()
+                        digest = hashlib.sha256(data).hexdigest()
+                        if not any(line.split() in ([digest, asset], [digest, '*' + asset]) for line in sums_text.splitlines()):
+                            raise RuntimeError('tuntunnel-core SHA-256 checksum mismatch')
+                        fetched = True
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        payload.unlink(missing_ok=True)
+                if not fetched:
+                    raise last_err
+                dest = bin_dir / name
+                installed_files.add(str(dest))
+                payload.chmod(0o755)
+                payload.replace(dest)
+            finally:
+                payload.unlink(missing_ok=True)
+            continue
+        if name not in dl_urls: raise ValueError('Unknown engine: ' + name)
+        if find_tool(name): continue
+        dest = bin_dir / name
+        archive = root / (name + ('.zip' if dl_urls[name].endswith('.zip') else '.tgz'))
+        member_name = 'gost' if name == 'gost-dtls' else name
+        try:
+            if not fetch_file(dl_urls[name], archive): raise RuntimeError('download failed')
+            if archive.suffix == '.zip':
+                with zipfile.ZipFile(archive) as z:
+                    members = [n for n in z.namelist() if pathlib.PurePosixPath(n).name == member_name]
+                    if len(members) != 1: raise RuntimeError('engine absent from archive')
+                    data = z.read(members[0])
+            else:
+                with tarfile.open(archive, 'r:gz') as t:
+                    members = [n for n in t.getmembers() if n.isfile() and pathlib.PurePosixPath(n.name).name == member_name]
+                    if len(members) != 1: raise RuntimeError('engine absent from archive')
+                    data = t.extractfile(members[0]).read()
+            if not data.startswith(b'\x7fELF'): raise RuntimeError('engine is not an ELF binary')
+            installed_files.add(str(dest))
+            dest.write_bytes(data); dest.chmod(0o755)
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            raise RuntimeError(name + ' unavailable: ' + str(exc)) from exc
+        finally: archive.unlink(missing_ok=True)
+    return {n: find_tool(n) for n in names}
+
+ui_lock = threading.Lock()
+
+
+def dispatch(op, k):
+    global meter
+    if op == "root": return str(root)
+    if op == "run": return run(**k)
+    if op == "which": return {x: find_tool(x) for x in k.get("names", [])}
+    if op == "identity": return os.geteuid()
+    if op == "machine": return platform.machine().lower()
+    if op == "install_deps": return install_deps(k.get('names', []))
+    if op == "install_engines": return install_engines(k.get("names", []))
+    if op == "get_binary":
+        p = find_tool(k["name"])
+        return base64.b64encode(zlib.compress(pathlib.Path(p).read_bytes(), 6)).decode() if p and os.path.exists(p) else None
+    if op == "put_binary":
+        name = k['name']
+        if name not in (*ENGINE_TOOLS, 'tuntunnel-core', 'gost-dtls'): raise ValueError('unknown engine')
+        existing = find_tool(name)
+        if existing: return existing
+        data = zlib.decompress(base64.b64decode(k['b64']))
+        if not data.startswith(b'\x7fELF'): raise ValueError('engine is not an ELF binary')
+        bd = root / 'bin'; bd.mkdir(exist_ok=True)
+        os.environ['PATH'] = str(bd) + os.pathsep + os.environ.get('PATH', '')
+        dst = bd / name; installed_files.add(str(dst))
+        dst.write_bytes(data); dst.chmod(0o755); return str(dst)
+    if op == "ui_update":
+        with ui_lock:
+            if sys.stderr.isatty(): sys.stderr.write('\r\033[K')
+            if k.get('line'): print(k['line'], file=sys.stderr, flush=True)
+            if sys.stderr.isatty() and k.get('live'):
+                width = shutil.get_terminal_size((80, 24)).columns
+                print(k['live'][:max(1, width-1)], end='', file=sys.stderr, flush=True)
+        return True
+    if op == "ui_done":
+        with ui_lock:
+            print('\n' + k['text'], file=sys.stderr, flush=True)
+        return True
+    if op == "cleanup_installed":
+        removed = []
+        for fp in sorted(list(installed_files)):
+            try:
+                if os.path.exists(fp):
+                    os.remove(fp)
+                    removed.append(os.path.basename(fp))
+                installed_files.discard(fp)
+            except OSError: pass
+        return removed
+    if op == "inventory":
+        tools = {x: find_tool(x) for x in ["ip", "iperf3", "openssl", "tuntunnel-core", "gost-dtls", *ENGINE_TOOLS]}
+        versions = {}
+        for x in ["iperf3"]:
+            if tools[x]:
+                r=run([tools[x], "-v" if x=="backpack" else "--version" if x=="iperf3" else "version"])
+                versions[x]=(r["stdout"] or r["stderr"]).splitlines()[:2]
+        addrs=run(["ip","-j","-d","address","show"])
+        links=run(["ip","-j","-d","link","show"])
+        routes={f:json.loads(run(["ip","-j",f,"route","show","table","all"])["stdout"]) for f in ["-4","-6"]}
+        namespaces=run(["ip","netns","list"])
+        return dict(addresses=json.loads(addrs["stdout"]), links=json.loads(links["stdout"]),
+                    routes=routes, namespaces=namespaces["stdout"].splitlines(), tools=tools,
+                    versions=versions, uid=os.geteuid())
+    if op == "write":
+        p=root/k["name"]
+        if p.parent!=root: raise ValueError("invalid filename")
+        p.write_bytes(base64.b64decode(k["data"])); p.chmod(0o600)
+        return str(p)
+    if op == "read": return (root/k["name"]).read_text()[-12000:]
+    if op == "pkcs12":
+        p=root/k['name']
+        if p.parent != root: raise ValueError('invalid filename')
+        r=run(['openssl','pkcs12','-export','-inkey',k['key'],'-in',k['cert'],
+               '-out',str(p),'-passout','pass:'+k['password']])
+        if r['code']: raise RuntimeError(r['stderr'])
+        p.chmod(0o600)
+        return str(p)
+    if op == "port":
+        family=socket.AF_INET6 if ":" in k["ip"] else socket.AF_INET
+        # Reserve TCP and UDP on same candidate, avoiding occupied ports of either kind.
+        for _ in range(30):
+            tcp=socket.socket(family); udp=socket.socket(family, socket.SOCK_DGRAM)
+            try:
+                tcp.bind((k["ip"],0)); port=tcp.getsockname()[1]; udp.bind((k["ip"],port)); return port
+            except OSError: pass
+            finally: tcp.close(); udp.close()
+        raise RuntimeError("no free port")
+    if op == "route":
+        f="-6" if ":" in k["dest"] else "-4"
+        return run(["ip","-j",f,"route","get",k["dest"],"from",k["source"]])
+    if op == "default_source":
+        f=socket.AF_INET6 if ":" in k["dest"] else socket.AF_INET
+        with socket.socket(f, socket.SOCK_DGRAM) as s:
+            s.connect((k["dest"],9))
+            return s.getsockname()[0]
+    if op == "resources_start":
+        mid = k.get('id', 'default')
+        names = k['names']; baseline, rss = usage(names)
+        m = dict(stop=threading.Event(), baseline=baseline, cpu=baseline, rss=rss)
+        meters[mid] = m
+        def sample(cur=m, ns=names):
+            while not cur['stop'].wait(.1):
+                cpu, rss = usage(ns)
+                cur['cpu'] = max(cur['cpu'], cpu)
+                cur['rss'] = max(cur['rss'], rss)
+        m['thread'] = threading.Thread(target=sample, daemon=True); m['thread'].start()
+        return True
+    if op == "resources_end":
+        mid = k.get('id', 'default')
+        m = meters.pop(mid, None)
+        if not m: return dict(cpu_seconds=0, rss_peak_bytes=0)
+        m['stop'].set(); m['thread'].join(timeout=2)
+        return dict(cpu_seconds=max(0, m['cpu']-m['baseline']), rss_peak_bytes=m['rss'])
+    if op == "echo":
+        code = """import socket,socketserver,sys
+class Server(socketserver.ThreadingTCPServer):
+    address_family=socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+    allow_reuse_address=True
+    daemon_threads=True
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(5)
+        data=b""
+        while len(data)<32:
+            chunk=self.request.recv(32-len(data))
+            if not chunk: return
+            data+=chunk
+        self.request.sendall(data)
+with Server((sys.argv[1],int(sys.argv[2])),Echo) as server: server.serve_forever()
+"""
+        return dispatch("start", dict(name=k.get('name', 'latency'), argv=[sys.executable,"-c",code,
+                        k["ip"],str(k["port"])], wait_port=k["port"]))
+    if op == "start":
+        name=k["name"]
+        if name in children: stop(name)
+        with open(root/(name+".log"),"wb") as log:
+            p=subprocess.Popen(k["argv"],stdout=log,stderr=log,start_new_session=True,cwd=root)
+        children[name]=p
+        if k.get("wait_port"):
+            deadline=time.monotonic()+5
+            tables=[pathlib.Path("/proc/net/tcp"),pathlib.Path("/proc/net/tcp6")]
+            while time.monotonic()<deadline:
+                if p.poll() is not None: raise RuntimeError(name+" exited before listening")
+                if any(int(row.split()[1].split(":")[1],16)==k["wait_port"] and row.split()[3]=="0A"
+                       for table in tables if table.exists() for row in table.read_text().splitlines()[1:]):
+                    return p.pid
+                time.sleep(0.02)
+            raise RuntimeError(name+" listen timeout")
+        return p.pid
+    if op == "stop": stop(k["name"]); return True
+    if op == "status":
+        return {n:p.poll() for n,p in children.items()}
+    if op == "wait":
+        p=children[k["name"]]
+        return p.wait(timeout=k.get("timeout",60))
+    if op == "latency":
+        good=[]; failures=0
+        f=socket.AF_INET6 if ":" in k["ip"] else socket.AF_INET
+        for _ in range(k.get("count",7)):
+            s=socket.socket(f);s.settimeout(k.get("timeout",3))
+            t=time.monotonic()
+            try:
+                s.connect((k["ip"],k["port"]))
+                # Fresh random echo proves bytes reached remote endpoint, not local accept().
+                payload=secrets.token_bytes(32); s.sendall(payload); reply=b""
+                while len(reply)<len(payload):
+                    chunk=s.recv(len(payload)-len(reply))
+                    if not chunk: raise OSError("remote echo closed")
+                    reply+=chunk
+                if reply!=payload: raise OSError("wrong remote echo")
+                good.append((time.monotonic()-t)*1000)
+            except OSError: failures+=1
+            finally: s.close()
+            time.sleep(0.1)
+        return dict(ms=good, failures=failures)
+    if op == "measure_start":
+        # Return before iperf ends so other profiles and progress RPCs can run.
+        name=k['name']; done=threading.Event()
+        job=dict(done=done, loaded_ms=[], loaded_failures=0,
+                 started=time.monotonic(), timeout=k['timeout'])
+        dispatch('start', dict(name=name, argv=k['argv']))
+        measurements[name]=job
+        def probe():
+            while not done.is_set():
+                r=dispatch('latency', dict(ip=k['ip'], port=k['echo_port'], count=1, timeout=2))
+                # ponytail: a probe cut off by iperf ending is not a loaded-echo failure
+                if done.is_set(): break
+                job['loaded_ms'].extend(r['ms']); job['loaded_failures']+=r['failures']
+                done.wait(.1)
+        job['thread']=threading.Thread(target=probe, daemon=True); job['thread'].start()
+        return job['started']
+    if op == "measure_poll":
+        name=k['name']; job=measurements[name]; code=children[name].poll(); ended=time.monotonic()
+        if code is None and ended-job['started'] < job['timeout']: return None
+        job['done'].set(); stop(name)
+        job['thread'].join(timeout=2.5)
+        return dict(code=code, stdout=(root/(name+'.log')).read_text(errors='replace'),
+                    loaded_ms=job['loaded_ms'], loaded_failures=job['loaded_failures'],
+                    started=job['started'], ended=ended)
+    if op == "finish": return True
+    raise ValueError("unknown operation")
+
+requests = queue.Queue()
+def read_requests():
+    try:
+        for line in sys.stdin: requests.put(line)
+    finally: os.kill(os.getpid(), signal.SIGTERM)
+threading.Thread(target=read_requests, daemon=True).start()
+while True:
+    line = requests.get()
+    try:
+        req=json.loads(line); result=dispatch(req["op"],req.get("args",{}))
+        print(json.dumps(dict(ok=True,result=result)),flush=True)
+        if req["op"]=="finish": break
+    except Exception as e:
+        print(json.dumps(dict(ok=False,error=str(e))),flush=True)
+'''.replace('@TT_VERSION@', TT_VERSION)
+
+
+class PairHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            self.request.settimeout(15)
+            tls = self.server.context.wrap_socket(self.request, server_side=True)
+            tls.settimeout(15)
+            reader, writer = tls.makefile('rb'), tls.makefile('wb')
+            auth = json.loads(reader.readline(1024))
+            try: supplied = bytes.fromhex(auth.get('token', ''))
+            except (TypeError, ValueError): supplied = b''
+            with self.server.pair_lock:
+                accepted = (not self.server.consumed and
+                            secrets.compare_digest(supplied, self.server.token))
+                if accepted: self.server.consumed = True
+            if not accepted:
+                writer.write(json.dumps(dict(ok=False, error='invalid pairing key')).encode() + b'\n'); writer.flush()
+                return
+            writer.write(json.dumps(dict(ok=True, result=True)).encode() + b'\n'); writer.flush()
+            tls.settimeout(None)
+            proc = subprocess.Popen([sys.executable, '-u', '-c', AGENT], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, bufsize=0)
+            with self.server.pair_lock: self.server.agent_procs.add(proc)
+            def forward():
+                try:
+                    for line in reader:
+                        proc.stdin.write(line); proc.stdin.flush()
+                        if json.loads(line).get('op') == 'finish': return
+                except (OSError, ValueError): pass
+                finally:
+                    if proc.poll() is None: proc.terminate()
+            threading.Thread(target=forward, daemon=True).start()
+            try:
+                while reply := proc.stdout.readline():
+                    writer.write(reply); writer.flush()
+            finally:
+                if proc.poll() is None: proc.terminate()
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                with self.server.pair_lock: self.server.agent_procs.discard(proc)
+                proc.stdin.close(); proc.stdout.close()
+                try: tls.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+                reader.close(); writer.close(); tls.close()
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+        except (OSError, ValueError, json.JSONDecodeError, ssl.SSLError):
+            return
+
+
+class PairServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, bind, port):
+        self.pair_lock = threading.Lock()
+        self.agent_procs = set()
+        self.consumed = False
+        self.temp = tempfile.TemporaryDirectory(prefix='tunnel-bench-pair-')
+        root = pathlib.Path(self.temp.name)
+        cert, key = root/'cert.pem', root/'key.pem'
+        try:
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                            '-keyout', str(key), '-out', str(cert), '-days', '1',
+                            '-subj', '/CN=tunnel-bench-pair'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+            self.token = secrets.token_bytes(32)
+            self.code = base64.urlsafe_b64encode(self.token + hashlib.sha256(der).digest()).decode().rstrip('=')
+            self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.context.minimum_version = ssl.TLSVersion.TLSv1_2
+            self.context.load_cert_chain(str(cert), str(key))
+            super().__init__((bind, port), PairHandler)
+        except BaseException:
+            self.temp.cleanup()
+            raise
+
+    def close(self):
+        with self.pair_lock:
+            for proc in list(self.agent_procs):
+                if proc.poll() is None: proc.terminate()
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+        self.server_close()
+        self.temp.cleanup()
+
+
+def run_pair_server(bind='0.0.0.0', port=47321):
+    server = PairServer(bind, port)
+    host, actual_port = server.server_address[:2]
+    print(f'\n{B_LINE}')
+    print(f'  {B_TITLE}◆ Iran Pairing Listener Ready{B_RST}')
+    print(B_LINE)
+    print(f'  {B_INFO}Listen Address :{B_RST} \033[1;97m{host}:{actual_port}{B_RST}')
+    print(f'  {B_INFO}One-Use Key    :{B_RST} \033[1;38;5;48m{server.code}{B_RST}')
+    print(B_LINE)
+    print(f'  {B_WARN}• Keep running and paste the key on the Foreign server. Press Ctrl+C to stop.{B_RST}')
+    try: server.serve_forever(poll_interval=.25)
+    except KeyboardInterrupt: pass
+    finally: server.close()
+    return 0
+
+
+class PairedNode:
+    def __init__(self, host, port, code, overrides=None):
+        try: raw = base64.urlsafe_b64decode(code + '=' * (-len(code) % 4))
+        except Exception as exc: raise ValueError('invalid pairing key format') from exc
+        if len(raw) != 64: raise ValueError('invalid pairing key length')
+        self.token, self.pin = raw[:32], raw[32:]
+        self.target, self.overrides = 'Iran (paired TLS agent)', overrides or {}
+        self.lock = threading.Lock()
+        sock = socket.create_connection((host, port), timeout=12)
+        context = ssl.create_default_context(); context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        self.sock = context.wrap_socket(sock, server_hostname='tunnel-bench-pair')
+        self.sock.settimeout(15)
+        cert = self.sock.getpeercert(binary_form=True)
+        if not secrets.compare_digest(hashlib.sha256(cert).digest(), self.pin):
+            self.sock.close(); raise RuntimeError('pairing certificate pin mismatch')
+        self.reader, self.writer = self.sock.makefile('rb'), self.sock.makefile('wb')
+        reply = self._exchange(dict(op='pair', token=self.token.hex()))
+        if not reply.get('ok'):
+            self.reader.close(); self.writer.close(); self.sock.close()
+            raise RuntimeError(reply.get('error', 'pairing rejected'))
+        self.sock.settimeout(None)
+        try: self.root = self.call('root')
+        except BaseException:
+            self.close()
+            raise
+
+    def _exchange(self, request):
+        with self.lock:
+            self.writer.write(json.dumps(request).encode() + b'\n'); self.writer.flush()
+            line = self.reader.readline(16 * 1024 * 1024)
+            if not line: raise RuntimeError('paired Iran agent disconnected')
+            return json.loads(line)
+
+    def call(self, op, **kwargs):
+        data = self._exchange(dict(op=op, args=kwargs))
+        if not data.get('ok'): raise RuntimeError(f'{self.target}: {data.get("error", "agent error")}')
+        return data['result']
+
+    def inventory(self):
+        inv = self.call('inventory')
+        for tool, path in self.overrides.items():
+            if path:
+                result = self.call('run', argv=[path, '-v' if tool == 'backpack' else 'version'])
+                if result['code']: raise RuntimeError(f'{self.target}: invalid {tool} executable')
+                inv['tools'][tool] = path
+                inv['versions'][tool] = result['stdout'].splitlines()[:2]
+        self.inv = inv
+        return inv
+
+    def write(self, name, content):
+        return self.call('write', name=name, data=base64.b64encode(content.encode()).decode())
+
+    def close(self):
+        if not hasattr(self, 'sock') or self.sock.fileno() < 0: return
+        try: self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        self.reader.close(); self.writer.close(); self.sock.close()
+
+
+class Node:
+    def __init__(self, target, overrides=None):
+        if target != 'local' and (target.startswith('-') or '\n' in target or any(c.isspace() for c in target)):
+            raise ValueError('Use local or an SSH alias/user@host, without shell arguments')
+        self.target = target
+        self.overrides = overrides or {}
+        self.lock = threading.Lock()
+        agent = 'python3 -u -c ' + shlex.quote(AGENT)
+        argv = [sys.executable, '-u', '-c', AGENT] if target == 'local' else [
+            'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+            '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', target, agent]
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        try: self.root = self.call('root')
+        except BaseException:
+            self.close()
+            raise
+
+    def call(self, op, **kwargs):
+        with self.lock:
+            self.proc.stdin.write(json.dumps(dict(op=op, args=kwargs)) + '\n')
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f'{self.target}: agent disconnected; check SSH and python3')
+        data = json.loads(line)
+        if not data['ok']:
+            raise RuntimeError(f'{self.target}: {data["error"]}')
+        return data['result']
+
+    def write(self, name, content):
+        return self.call('write', name=name, data=base64.b64encode(content.encode()).decode())
+
+    def inventory(self):
+        inv = self.call('inventory')
+        for tool, path in self.overrides.items():
+            if path:
+                result = self.call('run', argv=[path, '-v' if tool == 'backpack' else 'version'])
+                if result['code']:
+                    raise RuntimeError(f'{self.target}: invalid {tool} executable')
+                inv['tools'][tool] = path
+                inv['versions'][tool] = result['stdout'].splitlines()[:2]
+        self.inv = inv
+        return inv
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.proc.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            self.proc.stdout.close()
+
+
+def show_networks(label, inv, candidates_only=False):
+    rows = addresses(inv['addresses'])
+    if candidates_only:
+        rows = network_candidates(rows) or [r for r in rows if usable(r)]
+    print(f'\n{B_LINE}')
+    print(f'  {B_TITLE}◆ {label} Networks{B_RST}')
+    print(B_LINE)
+    for i, row in enumerate(rows, 1):
+        print(f'  {B_TITLE}[{i:2}]{B_RST} {B_ACCENT}•{B_RST} \033[1;97m{row["interface"]:<14}{B_RST} '
+              f'{B_INFO}{row["ip"]}/{row["prefix"]:<18}{B_RST} {row["kind"]} MTU={row["mtu"]} {row["state"]}')
+    print(f'  {B_INFO}Tools:{B_RST} ' + ', '.join(k + '=' + (f'{B_OK}yes{B_RST}' if v else f'{B_WARN}missing{B_RST}') for k, v in inv['tools'].items()))
+    print(B_LINE)
+    return rows
+
+
+def choose(rows, label, explicit=None):
+    while True:
+        value = explicit if explicit else input(f'  {B_TITLE}{label} network/IP [1]:{B_RST} ').strip() or '1'
+        row = next((r for r in rows if r['ip'] == value), None)
+        if row is None and value.isdecimal() and 1 <= int(value) <= len(rows):
+            row = rows[int(value)-1]
+        if row and usable(row):
+            return row
+        if explicit:
+            raise ValueError(f'{label}: selected IP absent, DOWN, or tentative: {explicit}')
+        print(f'  {B_ERR}Invalid choice. Select an active local IP.{B_RST}')
+
+
+def checked(node, argv, timeout=30):
+    result = node.call('run', argv=argv, timeout=timeout)
+    if result['code']:
+        raise RuntimeError((result['stderr'] or result['stdout'] or 'command failed')[-1800:])
+    return result['stdout']
+
+
+def command(engine, binary, path):
+    if str(path).endswith('.sh') or engine == 'gost':
+        return ['bash', path]
+    if engine == 'tuntunnel-core':
+        return [binary, '-config', path]
+    if engine in ('backpack', 'backhaul'):
+        return [binary, '-c', path]
+    if engine == 'rathole':
+        return [binary, path]
+    return [binary, 'run', '-c', path]
+
+
+def percentile(xs, quantile):
+    ordered = sorted(xs)
+    return ordered[max(0, math.ceil(len(ordered) * quantile) - 1)]
+
+
+def check_path(a, b, ar, br):
+    if ar['family'] != br['family']:
+        raise ValueError('IP families must match: IPv4 with IPv4 or IPv6 with IPv6')
+    for node, src, dst in [(a, ar, br), (b, br, ar)]:
+        route = node.call('route', source=src['ip'], dest=dst['ip'])
+        if route['code']:
+            raise ValueError('No route from chosen source: ' + route['stderr'].strip())
+        routes = json.loads(route['stdout'])
+        if not routes or routes[0].get('dev') != src['interface']:
+            raise ValueError(f'{node.target}: chosen source routes through another interface; '
+                             'use correct routed address/interface; script will not alter routing')
+        print(f'Route {node.target}: {src["ip"]} dev={routes[0]["dev"]} to={dst["ip"]}')
+
+
+GLOBAL_ALLOC_PORTS = set()
+GLOBAL_ALLOC_LOCK = threading.Lock()
+IPIP_LOCK = threading.Lock()
+
+
+def profile_engines(p):
+    if p['engine'] == 'native':
+        return []
+    engines = ['gost-dtls' if p['engine'] == 'gost' and p['transport'] == 'relay+dtls' else p['engine']]
+    if p.get('outer_tls'):
+        engines.append('sing-box')
+    if p.get('direction') == 'direct' and p['engine'] in ('backhaul', 'backpack', 'rathole'):
+        engines.append('tuntunnel-core')
+    return engines
+
+
+def carrier_reverse(p):
+    return p.get('direction') == 'reverse' or (
+        p['engine'] in ('backpack', 'rathole', 'backhaul') and p.get('direction') != 'direct')
+
+
+def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=False):
+    def step(msg, **kwargs):
+        if step_cb:
+            try: step_cb(msg, **kwargs)
+            except TypeError: step_cb(msg)
+    result = dict(profile=p['id'], engine=p['engine'], crypto=p['crypto'], url=p['url'],
+                  status='failed', runs=[], udp_runs=[], latency_ms=[], loaded_latency_ms=[],
+                  latency_failures=0, loaded_failures=0, objective=opts.objective)
+    # Both orientations can be live at once; don't share process or config names.
+    if swapped:
+        p = dict(p, id=p['id'] + '-peer-swap')
+    if p.get('unsupported'):
+        result.update(status='unsupported', reason=p.get('unsupported'))
+        return result
+    if p['engine'] == 'tuntunnel-core' and opts.udp:
+        result.update(status='unsupported', reason='tuntunnel-core supports TCP mappings only')
+        return result
+    if p['engine'] == 'native':
+        if a.target == b.target or ar['ip'] == br['ip']:
+            result.update(status='unsupported', reason='IPIP requires two distinct IPv4 endpoints')
+            return result
+    engines = profile_engines(p)
+    wrapped = p.get('direction') == 'direct' and p['engine'] in ('backhaul', 'backpack', 'rathole')
+    if wrapped:
+        if opts.udp:
+            result.update(status='unsupported', reason='tuntunnel-core supports TCP mappings only')
+            return result
+    missing = [n.target+':'+e for n in (a, b) for e in engines if not n.inv['tools'].get(e)]
+    if missing:
+        result.update(status='skipped', reason='missing tools: '+', '.join(missing))
+        return result
+    if p.get('transport') == 'pck' and any(n.inv['uid'] != 0 for n in (a, b)):
+        result.update(status='skipped', reason='FakeTCP requires root privileges')
+        return result
+    if p.get('raw') and any(n.inv['uid'] != 0 for n in (a, b)):
+        result.update(status='skipped', reason='Raw sockets require root privileges')
+        return result
+    if p.get('raw') and ar['family'] != 'inet':
+        result.update(status='unsupported', reason='Selected raw carrier requires IPv4')
+        return result
+    reverse = carrier_reverse(p)
+    data_reverse = reverse != swapped
+    result['carrier_direction'] = 'symmetric' if p['engine'] == 'native' else 'reverse' if data_reverse else 'direct'
+    server, client = (a, b) if reverse else (b, a)
+    sr, cr = (ar, br) if reverse else (br, ar)
+    loop = '::1' if ':' in ar['ip'] and p['engine'] != 'backhaul' else '127.0.0.1'
+    def free(node, ip):
+        with GLOBAL_ALLOC_LOCK:
+            for _ in range(100):
+                port = node.call('port', ip=ip)
+                key = (node.target, ip, port)
+                key_any = (node.target, '0.0.0.0', port)
+                if key not in GLOBAL_ALLOC_PORTS and key_any not in GLOBAL_ALLOC_PORTS:
+                    GLOBAL_ALLOC_PORTS.add(key)
+                    GLOBAL_ALLOC_PORTS.add(key_any)
+                    return port
+            raise RuntimeError('cannot allocate distinct test ports')
+    tunnel = free(server, sr['ip'])
+    entry, backend = free(a, loop), free(b, loop)
+    echo_entry, echo_backend = free(a, loop), free(b, loop)
+    token = secrets.token_hex(32)
+    if p['engine'] == 'xray':
+        import uuid
+        token = str(uuid.uuid4())
+    cert, key, ca = f"{server.root}/{p['id']}-cert.pem", f"{server.root}/{p['id']}-key.pem", f"{client.root}/{p['id']}-ca.pem"
+    started, metered = [], []
+    def launch(node, role, config, engine):
+        pname = f"{p['id']}-{role}"
+        suffix = '.sh' if engine in ('gost', 'gost-dtls') else ('.toml' if engine in ('backpack', 'backhaul', 'kariz', 'rathole') else '.json')
+        if engine in ('gost', 'gost-dtls'):
+            config = config.replace('/usr/local/bin/gost', shlex.quote(node.inv['tools'][engine]))
+        path = node.write(pname + suffix,
+                          config if isinstance(config, str) else json.dumps(config))
+        binary = node.inv['tools'][engine]
+        if engine in ('sing-box', 'kariz'):
+            checked(node, [binary, 'check', '-c', path])
+        elif engine == 'xray':
+            checked(node, [binary, 'run', '-test', '-c', path])
+        elif engine in ('gost', 'gost-dtls'):
+            checked(node, ['bash', '-n', path])
+        elif engine == 'tuntunnel-core':
+            checked(node, [binary, '-check', path])
+        started.append((node, pname))
+        node.call('start', name=pname, argv=command(engine, binary, path))
+    iperf_name = f"{p['id']}-iperf"
+    def restart_backend():
+        b.call('stop', name=iperf_name)
+        b.call('start', name=iperf_name, argv=[b.inv['tools']['iperf3'], '-s', '-B', loop,
+                                              '-p', str(backend)], wait_port=backend)
+    def measure(trial, udp=False, gaming=False):
+        # ponytail: a cold mux/WS session can yield 0 bytes in the first window; retry once after a pause
+        rows = measure_once(trial, udp, gaming)
+        if any(r['status'] != 'ok' for r in rows):
+            time.sleep(2)
+            again = measure_once(trial, udp, gaming)
+            if all(r['status'] == 'ok' for r in again): rows = again
+        return rows
+    def measure_once(trial, udp=False, gaming=False):
+        step(f'Round {trial+1}/{opts.rounds}: {"UDP" if udp else "TCP"} both ways')
+        argv = [a.inv['tools']['iperf3'], '-c', loop, '-p', str(entry), '-J',
+                '-t', str(opts.seconds), '-P', str(1 if gaming else opts.streams),
+                '-O', str(opts.omit), '--connect-timeout', '5000', '--get-server-output', '--bidir']
+        if udp: argv += ['-u', '-b', '128K' if gaming else opts.udp_rate,
+                         '-l', '96' if gaming else '1000']
+        name = f"{p['id']}-speed"
+        rows = [dict(direction=d, round=trial+1) for d in ('up', 'down')]
+        try:
+            restart_backend()
+            a.call('measure_start', name=name, argv=argv, timeout=opts.seconds+opts.omit+25,
+                   ip=loop, echo_port=echo_entry)
+            while (raw := a.call('measure_poll', name=name)) is None:
+                time.sleep(.15)
+            result['loaded_latency_ms'].extend(raw['loaded_ms'])
+            result['loaded_failures'] += raw['loaded_failures']
+            if raw['code'] is None: raise RuntimeError('iperf3 timed out')
+            if raw['code']: raise RuntimeError(raw['stdout'] or 'iperf3 exited with an error')
+            doc = json.loads(raw['stdout'])
+        except (ValueError, RuntimeError, OSError) as exc:
+            for row in rows:
+                row.update(status='failed', error=str(exc).replace(token, '[REDACTED]')[-1200:])
+            return rows
+        for row in rows:
+            row.update(started=raw['started'], ended=raw['ended'])
+            try:
+                row.update(iperf_result(doc, reverse=(row['direction'] == 'down') != swapped), status='ok')
+            except ValueError as exc:
+                row.update(status='failed', error=str(exc).replace(token, '[REDACTED]')[-1200:])
+        return rows
+    created_interfaces = []
+    mtu = min(1200, ar.get('mtu', 1500)-100, br.get('mtu', 1500)-100)
+    try:
+        if p['engine'] == 'native' and p.get('transport') == 'ipip':
+            step('Setting up IPIP tunnel')
+            name = 'tb' + secrets.token_hex(4)
+            net = int(ipaddress.IPv4Address('198.18.0.0')) + 4 * secrets.randbelow(1 << 15)
+            left, right = (str(ipaddress.IPv4Address(net + i)) for i in (1, 2))
+            mtu = min(ar['mtu'], br['mtu']) - 20
+            for node, src, dst, addr, peer in ((a, ar, br, left, right), (b, br, ar, right, left)):
+                checked(node, ['ip', 'link', 'add', 'name', name, 'type', 'ipip',
+                               'local', src['ip'], 'remote', dst['ip'], 'dev', src['interface']], timeout=5)
+                created_interfaces.append((node, name))
+                checked(node, ['ip', 'addr', 'add', addr, 'peer', peer, 'dev', name], timeout=5)
+                checked(node, ['ip', 'link', 'set', 'dev', name, 'mtu', str(mtu), 'up'], timeout=5)
+
+            loop = right
+            entry = backend = free(b, loop)
+            echo_entry = echo_backend = free(b, loop)
+            echo_name = f"{p['id']}-latency"
+            started.append((b, echo_name))
+            b.call('echo', name=echo_name, ip=loop, port=echo_backend)
+        else:
+            step('Starting tunnel & TLS')
+            shared = getattr(opts, '_shared_cert', None)
+            if shared:
+                cert_pem, key_pem = shared
+                server.write(f"{p['id']}-cert.pem", cert_pem)
+                server.write(f"{p['id']}-key.pem", key_pem)
+            else:
+                checked(server, ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                                 '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=tunnel-bench.local',
+                                 '-addext', 'subjectAltName=DNS:tunnel-bench.local'], timeout=30)
+                cert_pem = server.call('read', name=f"{p['id']}-cert.pem")
+            client.write(f"{p['id']}-ca.pem", cert_pem)
+            if p['engine'] == 'rathole' and p['transport'] == 'tls':
+                server.call('pkcs12', name=f"{p['id']}-key.pem.p12", key=key, cert=cert, password=token)
+            bp_ip, bp_client_ip, bp_port = sr['ip'], cr['ip'], tunnel
+            if p.get('outer_tls'):
+                inner, bridge = free(server, loop), free(client, loop)
+                adapter = dict(engine='sing-box', transport=None)
+                ss, cs = configs(adapter, sr['ip'], cr['ip'], tunnel, bridge, inner, token,
+                                 cert, key, cert_pem, ca, objective=opts.objective)
+                launch(server, 'tls-server', ss, 'sing-box')
+                launch(client, 'tls-client', cs, 'sing-box')
+                bp_ip, bp_client_ip, bp_port = loop, loop, inner
+            mtu = min(1200, ar['mtu']-100, br['mtu']-100)
+            if mtu < 576: raise ValueError('selected interface MTU too small')
+            profile = dict(p, camouflage=getattr(opts, 'camouflage', 'www.microsoft.com:443'))
+            if p['engine'] == 'gost' and p['transport'] == 'relay+dtls':
+                profile['reliable_ports'] = (free(client, loop), free(server, loop))
+            if wrapped:
+                relay, bridge_dst = free(server, loop), free(client, loop)
+                profile = dict(profile, direction='reverse')
+            else:
+                relay, bridge_dst = entry, backend
+            sc, cc = configs(profile, bp_ip, bp_client_ip, bp_port, relay, bridge_dst, token, cert, key,
+                             cert_pem, ca, opts.streams, opts.pool, opts.objective, mtu,
+                             'tuntunnel-core' not in engines and (opts.udp or opts.objective == 'gaming'),
+                             None if wrapped else echo_entry, None if wrapped else echo_backend)
+            if p.get('outer_tls'):
+                cc = cc.replace(endpoint(loop, inner), endpoint(loop, bridge))
+            echo_name = f"{p['id']}-latency"
+            started.append((b, echo_name))
+            b.call('echo', name=echo_name, ip=loop, port=echo_backend)
+            launch(server, 'server', sc, engines[0])
+            launch(client, 'client', cc, engines[0])
+            if wrapped:
+                auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
+                core = dict(mode='reverse', token=auth, maps=[
+                    dict(entry=endpoint(loop, src), target=endpoint(loop, dst))
+                    for src, dst in ((entry, backend), (echo_entry, echo_backend))])
+                launch(client, 'core-listener', dict(core, listen=endpoint(loop, bridge_dst), connect=False), 'tuntunnel-core')
+                launch(server, 'core-dialer', dict(core, peer=endpoint(loop, relay), connect=True), 'tuntunnel-core')
+        step('Waiting handshake')
+        deadline = time.monotonic()+opts.start_timeout
+        while time.monotonic() < deadline:
+            for node, name in started:
+                if node.call('status').get(name) is not None:
+                    raise RuntimeError(name+' exited: '+node.call('read', name=name+'.log')[-1500:])
+            probe = a.call('latency', ip=loop, port=echo_entry, count=1, timeout=2)
+            if probe['ms']:
+                break
+            time.sleep(.15)
+        else: raise RuntimeError('no end-to-end echo before start timeout')
+        if probe_only:
+            result.update(status='ok', latency_ms=probe['ms'])
+            return result
+        step('Probing RTT')
+        probes = a.call('latency', ip=loop, port=echo_entry, count=4, timeout=4)
+        result['latency_ms'] = probes['ms']
+        result['latency_failures'] = probes['failures']
+        for node in (a, b):
+            names = [name for n, name in started if n is node and not name.endswith('-latency')]
+            node.call('resources_start', id=p['id'], names=names)
+            metered.append(node)
+        started.append((b, iperf_name))
+        started.append((a, f"{p['id']}-speed"))
+        for trial in range(opts.rounds):
+            result['runs'].extend(measure(trial, opts.udp))
+            if opts.objective == 'gaming' and 'tuntunnel-core' not in engines:
+                result['udp_runs'].extend(measure(trial, udp=True, gaming=True))
+        resources = [node.call('resources_end', id=p['id']) for node in metered]
+        metered.clear()
+        split = summarize_directions(result['runs'], result['udp_runs'],
+                                     result['latency_ms'], result['loaded_latency_ms'], opts.rounds)
+        result['direct'] = split['direct']
+        result['reverse'] = split['reverse']
+        summary = split['summary']
+        if summary:
+            transferred = sum(r.get('bytes_received', 0) for r in result['runs']+result['udp_runs'])
+            summary.update(rss_peak_mib=sum(r['rss_peak_bytes'] for r in resources)/2**20,
+                           cpu_seconds=sum(r['cpu_seconds'] for r in resources),
+                           cpu_seconds_per_gib=sum(r['cpu_seconds'] for r in resources)/(transferred/2**30)
+                           if transferred else None)
+            udp = result['udp_runs']
+            result['gaming_udp_ok'] = bool(udp) and all(r['status'] == 'ok' and
+                r.get('loss_percent') is not None and r.get('jitter_ms') is not None for r in udp)
+            if result['gaming_udp_ok']:
+                summary.update(udp_loss_percent=max(r['loss_percent'] for r in udp),
+                               udp_jitter_ms=max(r['jitter_ms'] for r in udp))
+            result['summary'] = summary
+            result['status'] = 'ok' if (split['status'] == 'ok' and summary['stability'] == 1
+                and not result['latency_failures'] and not result['loaded_failures']
+                and (opts.objective != 'gaming' or result['gaming_udp_ok'])) else 'partial'
+            if result['status'] == 'partial':
+                result['reason'] = split['reason'] or 'incomplete transfer, idle/loaded echo failure, or missing gaming UDP metrics'
+        else:
+            result['status'] = 'failed'
+            result['reason'] = split['reason'] or 'missing successful transfer in one/both directions'
+        result['parameters'] = dict(OBJECTIVES[opts.objective], streams=opts.streams,
+                                    seconds=opts.seconds, rounds=opts.rounds, pool=opts.pool, mtu=mtu)
+        result['mode'] = 'UDP application' if opts.udp else 'TCP application'
+        result['ports'] = dict(tunnel=tunnel, entry=entry, backend=backend,
+                               echo_entry=echo_entry, echo_backend=echo_backend)
+    except (ValueError, RuntimeError, OSError) as e:
+        result['reason'] = str(e).replace(token, '[REDACTED]')[-2500:]
+    finally:
+        for node in metered:
+            try: node.call('resources_end', id=p['id'])
+            except (RuntimeError, OSError): pass
+        for node, name in reversed(started):
+            try: node.call('stop', name=name)
+            except (RuntimeError, OSError): pass
+        try: b.call('stop', name=f"{p['id']}-iperf")
+        except (RuntimeError, OSError): pass
+        for node, ifname in created_interfaces:
+            try: node.call('run', argv=['ip', 'link', 'del', 'dev', ifname], timeout=5)
+            except Exception: pass
+    return result
+
+
+def progress_bar(done, total, width=20):
+    total = max(1, total)
+    filled = int(round(width * done / total))
+    pct = int(round(100 * done / total))
+    return f'[{"#" * filled}{"." * (width - filled)}] {pct:3d}%'
+
+
+SCRIPT_GUIDE = {
+    'gost': {
+        'short': 'GOST v3',
+        'direct_script': 'GOST (Direct: Iran=-F -> Abroad=-L)',
+        'reverse_script': 'GOST (Reverse: Iran=-L ?bind=true <- Abroad=-F rtcp://)',
+        'install_cmd': 'https://github.com/go-gost/gost',
+    },
+    'rathole': {
+        'short': 'Rathole (Rust)',
+        'direct_script': 'Rathole Direct (Iran=client -> Abroad=server)',
+        'reverse_script': 'Rathole Reverse (Iran=server <- Abroad=client)',
+        'install_cmd': 'https://github.com/rathole-org/rathole',
+    },
+    'backhaul': {
+        'short': 'Backhaul (Musixal)',
+        'direct_script': 'Backhaul Direct (Iran=client -> Abroad=server)',
+        'reverse_script': 'Backhaul Reverse (Iran=server <- Abroad=client)',
+        'install_cmd': 'https://github.com/Musixal/Backhaul',
+    },
+    'backpack': {
+        'short': 'BackPack / Backhaul',
+        'direct_script': 'BackPack (Direct: Iran=client -> Abroad=server) / Backhaul',
+        'reverse_script': 'BackPack (Reverse: Iran=server <- Abroad=client) / Backhaul',
+        'install_cmd': 'bash <(curl -fsSL https://raw.githubusercontent.com/AminMGMT/BackPack/main/install.sh)',
+    },
+    'sing-box': {
+        'short': 'sing-box / 3x-ui',
+        'direct_script': 'sing-box / 3x-ui (Direct: Iran=outbound -> Abroad=inbound)',
+        'reverse_script': 'BackPack or FRP+sing-box (Reverse: Iran=server <- Abroad=client)',
+        'install_cmd': 'bash <(curl -fsSL https://sing-box.app/install.sh)  # or 3x-ui / BackPack',
+    },
+    'xray': {
+        'short': '3x-ui / Xray-core',
+        'direct_script': '3x-ui / Xray (Direct: Iran=outbound -> Abroad=inbound)',
+        'reverse_script': '3x-ui / Xray Reverse (Iran=Bridge <- Abroad=Portal) or BackPack',
+        'install_cmd': 'bash <(curl -Ls https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh)',
+    },
+    'kariz': {
+        'short': 'Kariz Panel',
+        'direct_script': 'Kariz (Direct: Entry -> Exit)',
+        'reverse_script': 'Kariz (Reverse: Entry <- Exit)',
+        'install_cmd': 'bash <(curl -fsSL https://raw.githubusercontent.com/Erfan-XRay/Kariz/main/scripts/kariz.sh)',
+    },
+    'pango': {
+        'short': 'Pango / Pangolin',
+        'direct_script': 'Pangolin (Direct Tunnel)',
+        'reverse_script': 'Pangolin (Reverse Tunnel / Newt Client)',
+        'install_cmd': 'bash <(curl -fsSL https://install.pangolin.network)  # or docker run fosrl/pangolin',
+    },
+    'native': {
+        'short': 'Linux Native Kernel',
+        'direct_script': 'ip tunnel add ... mode ipip / gre (Kernel Native)',
+        'reverse_script': 'ip tunnel add ... mode ipip / gre (Kernel Native)',
+        'install_cmd': 'apt-get install -y iproute2 iptables',
+    },
+
+    'tuntunnel-core': {
+        'short': 'TunTunnel Core',
+        'direct_script': 'TunTunnel Core (Direct: IR->AB)',
+        'reverse_script': 'TunTunnel Core (Reverse: AB->IR)',
+        'install_cmd': 'Built-in tuntunnel-core',
+    },
+}
+
+
+def tunnel_scripts(profile_id, engine=None):
+    if not engine:
+        engine = next((p['engine'] for p in PROFILES if p['id'] == profile_id), 'backpack')
+    if profile_id.startswith('kariz-'):
+        return dict(SCRIPT_GUIDE['kariz'])
+    if profile_id.startswith('pango-'):
+        return dict(SCRIPT_GUIDE['pango'])
+
+    if profile_id.startswith('native-'):
+        return dict(SCRIPT_GUIDE['native'])
+
+    info = dict(SCRIPT_GUIDE.get(engine, SCRIPT_GUIDE['backpack']))
+    if profile_id in ('bp-tcpmux-tls', 'bp-wsmux-tls', 'bp-wssmux', 'kcp-aes'):
+        info['short'] = 'BackPack / Backhaul'
+    elif profile_id in ('tuic-udp', 'hysteria2-udp', 'quic-tls'):
+        info['short'] = 'sing-box / Hysteria2'
+    return info
+
+
+def print_results(report):
+    # BackPack Connection Test style: only held transports, download/upload with max, then best card.
+    results = report.get('results', [])
+    ranking = report.get('ranking', [])
+    rank_idx = {pid: i for i, pid in enumerate(ranking)}
+    held = sorted((r for r in results if r.get('status') in ('ok', 'partial')),
+                  key=lambda r: rank_idx.get(r.get('profile'), 999))
+    dropped = [r for r in results if r not in held]
+    mb = lambda v: '-' if not isinstance(v, (int, float)) or v <= 0 else f'{v:.1f}' if v < 10 else f'{v:.0f}'
+    rule = '=' * 100
+    print('\n' + rule)
+    print(f' TUNTUNNEL CONNECTION TEST  |  {len(held)} held of {len(results)} tested')
+    print(rule)
+    print(f' {"#":>2}  {"TRANSPORT":<24} {"STATUS":<9} {"DOWNLOAD":>9} {"MAX":>6} {"UPLOAD":>9} {"MAX":>6} {"RTT":>8} {"LOSS":>5}')
+    print(' ' + '-' * 98)
+    for i, r in enumerate(held, 1):
+        s_ = r.get('summary') or {}
+        d, v = r.get('direct') or {}, r.get('reverse') or {}
+        rtt = s_.get('rtt_p50_ms')
+        loss = s_.get('udp_loss_percent')
+        word = 'Held' if r['status'] == 'ok' else 'Unstable'
+        print(f' {i:>2}  {r["profile"][:24]:<24} {word:<9} {mb(v.get("mbps")):>9} {mb(v.get("peak_mbps")):>6} '
+              f'{mb(d.get("mbps")):>9} {mb(d.get("peak_mbps")):>6} {(f"{rtt:.1f}ms" if rtt else "-"):>8} {(f"{loss:.1f}%" if loss is not None else "-"):>5}')
+    if not held:
+        print('  Nothing held on this path.')
+    print(' ' + '-' * 98)
+    print(' Mb/s. DOWNLOAD = Abroad -> Iran, UPLOAD = Iran -> Abroad, MAX = best second.')
+    if held and ranking:
+        w = next((r for r in held if r['profile'] == ranking[0]), held[0])
+        s_ = w.get('summary') or {}
+        d, v = w.get('direct') or {}, w.get('reverse') or {}
+        g = tunnel_scripts(w['profile'], w.get('engine'))
+        print('\n' + rule)
+        print(f' BEST FOR THIS PATH: {w["profile"]}  [{w.get("engine", "-")}]')
+        print(rule)
+        print(f'  Download       {mb(v.get("mbps"))} Mb/s   (max {mb(v.get("peak_mbps"))})')
+        print(f'  Upload         {mb(d.get("mbps"))} Mb/s   (max {mb(d.get("peak_mbps"))})')
+        print(f'  Round trip     {s_.get("rtt_p50_ms", 0):.1f} ms   p95 {s_.get("rtt_p95_ms", 0):.1f} ms   stability {s_.get("stability", 0) * 100:.0f}%')
+        print(f'  Build it with  {g["direct_script"] if w.get("direction") != "reverse" else g["reverse_script"]}')
+        if len(ranking) > 1:
+            print(f'  Runner-ups     {", ".join(ranking[1:4])}')
+        print(rule)
+
+
+def save_report(path, report):
+    # Temp configs/tokens stay on hosts and are removed on EOF; report contains no secrets.
+    path = pathlib.Path(path).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    temporary.replace(path)
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--role', choices=('iran', 'abroad'), help='Host role; omit for interactive choice')
+    parser.add_argument('--iran-host', help='Iran server public IP/DNS (abroad role only; no SSH)')
+    parser.add_argument('--pair-key', help='One-use pairing key from Iran server (prompted if omitted)')
+    parser.add_argument('--pair-bind', default='0.0.0.0', help='Iran listener bind address')
+    parser.add_argument('--pair-port', type=int, default=47321, help='one-use pairing port; allow TCP from abroad host')
+    parser.add_argument('--a-ip', help='Explicit selected source IP on Iran')
+    parser.add_argument('--b-ip', help='Explicit selected source IP on abroad server')
+    parser.add_argument('--inventory', action='store_true', help='List networks only; no traffic/processes')
+    parser.add_argument('--list', action='store_true', help='List encrypted transport+crypto+tool matrix')
+    parser.add_argument('--concurrency', type=int, default=0, help='Parallel test workers (default: 0 = up to 8)')
+    parser.add_argument('--profiles', help='Comma-separated IDs; default all (missing tools recorded skipped)')
+    parser.add_argument('--camouflage', default='microsoft.com:443', help='TLS1.3 host:port for ShadowTLS/REALITY (HTTP/2 for gRPC/XHTTP)')
+    parser.add_argument('--objective', choices=OBJECTIVES, help='Usage profile; interactive selector after network selection')
+    parser.add_argument('--seconds', type=int, help='Override selected usage profile duration')
+    parser.add_argument('--rounds', type=int, help='Override selected usage profile trial count')
+    parser.add_argument('--streams', type=int, help='Override selected usage profile parallel streams')
+    parser.add_argument('--pool', type=int, default=48, help='BackPack connection_pool')
+    parser.add_argument('--omit', type=int, default=1, help='iperf warmup seconds')
+    parser.add_argument('--start-timeout', type=int, default=12)
+    parser.add_argument('--allow-raw', action='store_true', default=True, help='Opt in to IPv4 ICMP raw sockets; root required. (Default: True)')
+    parser.add_argument('--udp', action='store_true', help='Measure UDP app payload (not merely UDP carrier); TCP ranking is separate')
+    parser.add_argument('--udp-rate', default='20M', help='iperf3 offered UDP rate PER STREAM')
+    parser.add_argument('--yes', action='store_true', help='Confirm ephemeral benchmark; requires explicit IPs')
+    parser.add_argument('--output', default='tunnel-bench-results.json')
+    for side in ('a', 'b'):
+        for tool in ('backpack', 'sing-box', 'xray'):
+            parser.add_argument(f'--{side}-{tool}', help=f'Existing {tool} executable path on {side.upper()}')
+    opts = parser.parse_args()
+    if opts.list:
+        for p in PROFILES:
+            sc = tunnel_scripts(p['id'], p['engine'])
+            print(f'{p["id"]:20} {p["crypto"]}\n  {p["engine"]}: {p["url"]}\n  Direct : {sc["direct_script"]}\n  Reverse: {sc["reverse_script"]}\n  Install: {sc["install_cmd"]}')
+        return 0
+    if not sys.stdin.isatty() and os.environ.get('TE_SUBPROCESS') != '1':
+        try:
+            sys.stdin = open('/dev/tty', 'r')
+        except OSError:
+            pass
+    if opts.role is None:
+        print(f'\n{B_LINE}')
+        print(f'  {B_TITLE}◆ Find Best Tunnel Method (Auto-Benchmark All Transports){B_RST}')
+        print(B_LINE)
+        print(f'  {B_TITLE}[1]{B_RST} {B_ACCENT}•{B_RST} \033[1;97mIran Server{B_RST}     {B_INFO}(Generate pairing key & wait for Foreign){B_RST}')
+        print(f'  {B_TITLE}[2]{B_RST} {B_ACCENT}•{B_RST} \033[1;97mForeign Server{B_RST}  {B_INFO}(Connect to Iran & benchmark all cores){B_RST}')
+        print(f'\n  {B_ERR}[0]{B_RST} {B_ACCENT}•{B_RST} \033[38;5;252mBack{B_RST}')
+        print(B_LINE)
+        while True:
+            try:
+                role = input(f'  {B_TITLE}Select an option [1/2/0]:{B_RST} ').strip().lower()
+            except EOFError:
+                return 0
+            if role in ('0', 'b', 'back', 'exit', 'q', 'quit'):
+                return 0
+            if role in ('1', 'iran'):
+                opts.role = 'iran'; break
+            if role in ('2', 'abroad', 'foreign'):
+                opts.role = 'abroad'; break
+            print(f'  {B_ERR}Invalid value: choose 1 (Iran), 2 (Abroad), or 0 (Back).{B_RST}')
+    if not 1 <= opts.pair_port <= 65535:
+        parser.error('--pair-port must be between 1 and 65535')
+    if opts.role == 'iran':
+        if opts.a_ip or opts.b_ip or opts.yes or opts.inventory:
+            parser.error('Iran role only starts the one-use paired agent; choose networks on abroad server')
+        return run_pair_server(opts.pair_bind, opts.pair_port)
+    iran_host = opts.iran_host or input(f'  {B_TITLE}Iran server IP/DNS (0 to go back):{B_RST} ').strip()
+    if iran_host.lower() in ('0', 'b', 'back'):
+        return 0
+    if not iran_host or any(c.isspace() for c in iran_host):
+        parser.error('valid --iran-host is required')
+    pair_key = (opts.pair_key or input(f'  {B_TITLE}One-use key from Iran (0 to go back):{B_RST} ')).strip()
+    if pair_key.lower() in ('0', 'b', 'back'):
+        return 0
+    if not (all(value is None or 1 <= value <= maximum for value, maximum in
+                [(opts.seconds, 600), (opts.rounds, 20), (opts.streams, 128)])
+            and 1 <= opts.pool <= 256 and 0 <= opts.omit <= 30 and 1 <= opts.start_timeout <= 120):
+        parser.error('invalid duration/rounds/streams/pool/omit/start-timeout')
+    if opts.yes and (not opts.a_ip or not opts.b_ip):
+        parser.error('--yes requires --a-ip and --b-ip; never auto-select a network')
+    if opts.yes and not opts.objective and not opts.inventory:
+        parser.error('--yes requires --objective; never auto-select a usage profile')
+    import re
+    if not re.fullmatch(r'[1-9][0-9]*(?:\.[0-9]+)?[KMG]?', opts.udp_rate):
+        parser.error('invalid --udp-rate')
+    selected = set(opts.profiles.split(',')) if opts.profiles else {p['id'] for p in PROFILES}
+    unknown = selected - {p['id'] for p in PROFILES}
+    if unknown:
+        parser.error('unknown profiles: ' + ', '.join(sorted(unknown)))
+    nodes = []
+    try:
+        a = PairedNode(iran_host, opts.pair_port, pair_key,
+                       {t: getattr(opts, 'a_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
+        nodes.append(a)
+        b = Node('local', {t: getattr(opts, 'b_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
+        nodes.append(b)
+        if not opts.inventory:
+            if not confirm_and_install_test_cores([('Foreign Server (Local)', b), (f'Iran Server ({iran_host})', a)], selected=selected, auto_yes=opts.yes):
+                return 0
+        ai = a.inventory()
+        bi = b.inventory()
+        if opts.inventory:
+            show_networks('Iran', ai)
+            show_networks('Abroad', bi)
+            return 0
+        for node in (a, b):
+            binary = node.inv['tools'].get('iperf3')
+            if not binary or '--bidir' not in checked(node, [binary, '--help'], timeout=5):
+                raise RuntimeError(f'{node.target}: iperf3 with --bidir is required')
+        ar_all = [r for r in addresses(ai['addresses']) if usable(r)]
+        br_all = [r for r in addresses(bi['addresses']) if usable(r)]
+        if opts.a_ip and opts.b_ip:
+            show_networks('Iran', ai)
+            show_networks('Abroad', bi)
+            aa = choose(ar_all, 'Iran', opts.a_ip)
+            bb = choose(br_all, 'Abroad', opts.b_ip)
+        else:
+            shown = show_networks('Abroad', bi, candidates_only=True)
+            bb = choose(shown, 'Abroad', opts.b_ip)
+            aa, bb = match_iran_network(a, bb, ar_all)
+        check_path(a, b, aa, bb)
+        print('\nSelected path:', aa['ip'], '<->', bb['ip'])
+        opts.objective = opts.objective or choose_objective()
+        tuning = OBJECTIVES[opts.objective]
+        for name in ('seconds', 'rounds', 'streams'):
+            if getattr(opts, name) is None:
+                setattr(opts, name, tuning[name])
+        print(f'Profile: {tuning["name"]} | {opts.rounds} rounds | {opts.seconds}s both directions at once | {opts.streams} streams')
+        print('Temporary test. No existing service, firewall, or sysctl changes.')
+        if not opts.yes and input('Start benchmark? [y/N] ').strip().lower() not in ('y', 'yes'):
+            return 0
+        report = dict(schema=2, created_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                      objective=opts.objective,
+                      a=dict(host='Iran (paired agent)', chosen=aa, inventory=ai),
+                      b=dict(host='Abroad (local)', chosen=bb, inventory=bi),
+                      settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'udp', 'udp_rate']},
+                      results=[], ranking=[], notes=[
+                          'up=Iran to Abroad (Direct); down=Abroad to Iran (Reverse); received application goodput',
+                          'connection keys refer to which host initiates the carrier; IPIP uses the sending host',
+                          'speed uses simultaneous flows on the first reachable orientation; parallel profiles share bandwidth',
+                          'rtt=TCP connect plus verified random echo from remote backend, not ICMP ping',
+                          'rank only complete bidirectional profiles using selected objective'])
+        run_list = [p for p in PROFILES if p['id'] in selected]
+        total = len(run_list)
+        try:
+            b_root = b.call('root', timeout=5)
+            checked(b, ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                        '-keyout', f'{b_root}/shared-key.pem', '-out', f'{b_root}/shared-cert.pem',
+                        '-days', '1', '-subj', '/CN=tunnel-bench.local',
+                        '-addext', 'subjectAltName=DNS:tunnel-bench.local'], timeout=15)
+            opts._shared_cert = (b.call('read', name='shared-cert.pem'), b.call('read', name='shared-key.pem'))
+        except Exception:
+            pass
+        import concurrent.futures
+        concurrency = min(total, opts.concurrency or 8)
+        if concurrency < 1:
+            parser.error('--concurrency must be nonnegative and at least one profile must be selected')
+        lock = threading.Lock()
+        started = time.monotonic()
+        def ui(line=None, live=None):
+            with lock:
+                tty = sys.stderr.isatty()
+                if tty: sys.stderr.write('\r\033[K')
+                if line: print(line, file=sys.stderr, flush=True)
+                if live and tty:
+                    width = shutil.get_terminal_size((80, 24)).columns
+                    print(live[:max(1, width-1)], end='', file=sys.stderr, flush=True)
+                for n_ in (a, b):
+                    try: n_.call('ui_update', line=line, live=live)
+                    except (RuntimeError, OSError, NameError): pass
+
+        def run(p, swapped, probe_only=False):
+            src, dst, src_ip, dst_ip = (b, a, bb, aa) if swapped else (a, b, aa, bb)
+            try:
+                # ponytail: Linux IPIP cannot open two links with the same outer endpoints.
+                if p['engine'] == 'native':
+                    with IPIP_LOCK:
+                        return run_profile(p, src, dst, src_ip, dst_ip, opts, probe_only=probe_only, swapped=swapped)
+                return run_profile(p, src, dst, src_ip, dst_ip, opts, probe_only=probe_only, swapped=swapped)
+            except (RuntimeError, ValueError, OSError) as exc:
+                return dict(profile=p['id'], engine=p['engine'], status='failed', reason=str(exc))
+
+        def phase(executor, tasks, name, worker):
+            futures = {executor.submit(worker, *task): task for task in tasks}
+            try:
+                for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
+                    p, swapped = futures[future]
+                    progress = f'{name} {progress_bar(done, len(tasks), 10)} {done}/{len(tasks)}'
+                    yield p, swapped, future.result(), progress
+            except BaseException:
+                for future in futures: future.cancel()
+                for node in reversed(nodes):
+                    try: node.close()
+                    except Exception: pass
+                raise
+
+        def direction(p, swapped):
+            return 'reverse' if carrier_reverse(p) != swapped else 'direct'
+
+        ui(f'TunTunnel benchmark | Profiles: {total} | workers: {concurrency}')
+        ui('1/2 Connection screening | Direct: IR initiates; Reverse: AB initiates')
+        checks = {p['id']: {} for p in run_list}
+        eligible = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+            # ponytail: probe both orientations, clean them up, then reopen only the preferred survivor.
+            # This keeps open test processes bounded by workers, not catalog size.
+            tasks = [(p, swapped) for p in run_list for swapped in (False, True)]
+            for p, swapped, r, progress in phase(executor, tasks, '1/2 Connection',
+                                                   lambda p, swapped: run(p, swapped, probe_only=True)):
+                way = direction(p, swapped)
+                check = {k: r[k] for k in ('status', 'reason', 'latency_ms') if k in r}
+                checks[p['id']][way] = check
+                reason = (check.get('reason') or '').splitlines()
+                detail = f' | {reason[0][:95]}' if reason else ''
+                ui(f'{progress} | {p["id"]} | {way.upper()}: OK' if check['status'] == 'ok' else None, progress)
+
+            # ponytail: a both-way failure under shared load may be load, not the transport; recheck alone before filtering.
+            for p in run_list:
+                if all(c['status'] == 'failed' for c in checks[p['id']].values()):
+                    ui(f'1/2 Recheck | {p["id"]} | both ways failed under load, retrying alone')
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as solo:
+                        for _, swapped, r, _ in phase(solo, [(p, False), (p, True)], '1/2 Recheck',
+                                                      lambda p, swapped: run(p, swapped, probe_only=True)):
+                            checks[p['id']][direction(p, swapped)] = {k: r[k] for k in ('status', 'reason', 'latency_ms') if k in r}
+            for p in run_list:
+                connection = checks[p['id']]
+                preferred = next((s for s in (False, True) if connection[direction(p, s)]['status'] == 'ok'), None)
+                if preferred is not None:
+                    eligible.append((p, preferred))
+                    continue
+                statuses = {c['status'] for c in connection.values()}
+                status = 'filtered' if statuses == {'failed'} else 'unsupported' if statuses == {'unsupported'} else 'skipped'
+                reason = '; '.join(f'{way}: {check.get("reason", check["status"])}' for way, check in sorted(connection.items()))
+                report['results'].append(dict(profile=p['id'], engine=p['engine'], status=status,
+                                              connection=connection, reason=reason, runs=[], udp_runs=[]))
+
+            gone = [r['profile'] for r in report['results']]
+            ui(f'1/2 Connection done | {len(eligible)} of {total} held')
+            ui(f'2/2 Speed | {len(eligible)}/{total} eligible | download + upload, both directions | held transports only')
+            for p, swapped, r, progress in phase(executor, eligible, '2/2 Speed', run):
+                r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped))
+                report['results'].append(r)
+                up, down = (r.get(way, {}).get('mbps') for way in ('direct', 'reverse'))
+                direct = '-' if up is None else f'{up:.2f} Mbps'
+                reverse = '-' if down is None else f'{down:.2f} Mbps'
+                ui(f'{progress} | {p["id"]} | {r["status"].upper()} | Direct {direct} | Reverse {reverse}', progress)
+
+            # ponytail: shared-load zero throughput is not a transport verdict; retry once alone.
+            # Solo recheck passed 6/7 of the failures seen at 8 workers.
+            for attempt in range(3):
+              retry = [(p, s) for p, s in eligible
+                     if next(r for r in report['results'] if r['profile'] == p['id'])['status'] != 'ok']
+              if retry:
+                ui(f'2/2 Speed retry | {len(retry)} not ok under shared load | one at a time')
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as solo:
+                    for p, swapped, r, progress in phase(solo, retry, '2/2 Retry', run):
+                        r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped), retried_solo=True)
+                        old = next(i for i, x in enumerate(report['results']) if x['profile'] == p['id'])
+                        report['results'][old] = r
+                        ui(f'{progress} | {p["id"]} | {r["status"].upper()}', progress)
+
+        key = lambda row: rank_key(row, opts.objective)
+        report['ranking'] = [row['profile'] for row in sorted(report['results'], key=key, reverse=True) if key(row)[0]]
+        report['duration_seconds'] = round(time.monotonic() - started, 2)
+        path = save_report(opts.output, report)
+        ui(f'Finished | elapsed {report["duration_seconds"]:.1f}s')
+        print_results(report)
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            print_results(report)
+        for n_ in (a, b):
+            try: n_.call('ui_done', text=buf.getvalue(), timeout=3)
+            except Exception: pass
+        print('Saved JSON report:', path)
+        return 0 if report['ranking'] else 2
+    finally:
+        for node in reversed(nodes):
+            try: node.close()
+            except Exception as exc: print(f'Cleanup failed for {node.target}: {exc}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    def cancel(*_): raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, cancel)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print('\nStopped. Temporary processes and files cleaned up.', file=sys.stderr)
+        sys.exit(130)
+    except (RuntimeError, ValueError, OSError) as exc:
+        print('Error: ' + str(exc), file=sys.stderr)
+        sys.exit(1)
