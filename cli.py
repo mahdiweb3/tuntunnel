@@ -39,7 +39,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '2.8.2'
+VERSION = '2.8.3'
 
 BANNER = (
     f'{B_DEEP}    ______            ______                      __{C_RST}\n'
@@ -1744,11 +1744,8 @@ BENCH_ZLIB_B64 = 'eNrsve1y40aSKPpfT4HhnBkQFkmRVEvdzTY9pz9kW9tqtVaSZzxDMxggCUmwSA
 
 
 def find_best_tunnel_wizard():
-    here = Path(os.environ.get('TE_SOURCE', str(SELF))).resolve().parent
-    candidates = (here / 'tunnel_bench.py', SELF.parent / 'tunnel_bench.py', Path('/root/tunnel-bench/tunnel_bench.py'))
-    bench_py = next((p for p in candidates if p.exists()), None)
-    src = bench_py.read_text() if bench_py else zlib.decompress(base64.b64decode(BENCH_ZLIB_B64)).decode()
-    ns = {'__name__': '__bench__', '__file__': str(bench_py or SELF)}
+    src = zlib.decompress(base64.b64decode(BENCH_ZLIB_B64)).decode()
+    ns = {'__name__': '__bench__', '__file__': str(SELF)}
     exec(compile(src, 'tunnel_bench.py', 'exec'), ns)
     old_argv, old_subprocess = sys.argv[:], os.environ.get('TE_SUBPROCESS')
     os.environ['TE_SUBPROCESS'] = '1'
@@ -2447,15 +2444,24 @@ def uninstall():
     return True
 
 
-def update():
+def release_version(value):
+    if not re.fullmatch(r'v?(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}', value):
+        raise ValueError('Enter a version such as 2.8.1 or v2.8.1.')
+    return value if value.startswith('v') else 'v' + value
+
+
+def update(tag=None):
     root_required()
-    repo = 'https://api.github.com/repos/mahdiweb3/tuntunnel/releases/latest'
-    with urllib.request.urlopen(repo, timeout=30) as response:
-        tag = json.load(response)['tag_name']
-    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
-        raise RuntimeError('Invalid release version.')
-    if tuple(map(int, tag[1:].split('.'))) <= tuple(map(int, VERSION.split('.'))):
-        print(f'TunTunnel v{VERSION} is already up to date (latest release: {tag}).')
+    latest = tag is None
+    if latest:
+        repo = 'https://api.github.com/repos/mahdiweb3/tuntunnel/releases/latest'
+        with urllib.request.urlopen(repo, timeout=30) as response:
+            tag = json.load(response)['tag_name']
+    tag = release_version(tag)
+    selected = tuple(map(int, tag[1:].split('.')))
+    current = tuple(map(int, VERSION.split('.')))
+    if selected == current or (latest and selected < current):
+        print(f'TunTunnel v{VERSION} is already up to date (selected release: {tag}).')
         return False
     asset = f'tuntunnel-{tag}.zip'
     base = f'https://github.com/mahdiweb3/tuntunnel/releases/download/{tag}'
@@ -2518,8 +2524,33 @@ def update():
             finally:
                 pending.unlink(missing_ok=True)
     print(f'Updated to {tag}. Backup: {backup}')
-    print('Configuration preserved; running tunnels were not restarted. Run tuntunnel again.')
+    print('Configuration preserved; running tunnels were not restarted.')
     return True
+
+
+def update_menu():
+    while True:
+        try:
+            mode = choose('Update TunTunnel', [('latest', 'Latest version'), ('manual', 'Manual version')])
+        except (Back, KeyboardInterrupt):
+            return
+        try:
+            tag = prompt('Version (e.g. 2.8.1)', validator=release_version) if mode == 'manual' else None
+        except (Back, KeyboardInterrupt):
+            continue
+        try:
+            if update(tag):
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os.execlp('bash', 'bash', str(SELF))
+        except (OSError, RuntimeError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                print(f'Release files not found for {tag or "latest"}.', file=sys.stderr)
+            else:
+                print(f'Update failed: {exc}', file=sys.stderr)
+        except KeyboardInterrupt:
+            print('Update cancelled.', file=sys.stderr)
+        return
 
 
 def wizard():
@@ -2549,8 +2580,7 @@ def wizard():
         elif choice == 'manage':
             manage_tunnels_wizard()
         elif choice == 'update':
-            if update():
-                return
+            update_menu()
         elif choice == 'uninstall':
             if uninstall():
                 return
@@ -2702,7 +2732,11 @@ def main():
     elif args.command == 'uninstall':
         uninstall()
     elif args.command == 'update':
-        update()
+        if sys.stdin.isatty():
+            update_menu()
+            wizard()
+        else:
+            update()
     elif args.command:
         manage(args.command, getattr(args, 'name', None))
     else:

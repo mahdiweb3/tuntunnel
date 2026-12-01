@@ -38,7 +38,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '2.8.2'
+TT_VERSION = '2.8.3'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -826,7 +826,39 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
 
 
 # ponytail: one persistent stdio agent per host; EOF kills only its own child groups/files.
+BOARD_UI = r"""
+def draw_bench_board(out, shown, line=None, live=None, rows=None):
+    import os
+    tty = out.isatty() and os.environ.get('TERM') != 'dumb'
+    if tty and shown:
+        out.write(f'\r\033[{shown}A\033[J')
+    if line:
+        print(line, file=out)
+    visible = []
+    if tty:
+        try:
+            width, height = os.get_terminal_size(out.fileno())
+        except OSError:
+            width, height = 80, 24
+        visible = [live] if live else []
+        if rows and height >= 7:
+            header, *body = rows
+            limit = height - 6
+            visible += [header, *body[:limit]]
+            if len(body) > limit:
+                visible.append(f'  Showing {limit}/{len(body)} rows · full results below after the test')
+        for item in visible:
+            print(item[:max(1, width - 1)], file=out)
+    out.flush()
+    return len(visible)
+"""
+_board_ui = {}
+exec(BOARD_UI, _board_ui)
+draw_bench_board = _board_ui['draw_bench_board']
+
+
 AGENT = r'''
+# @BOARD_UI@
 import atexit, base64, hashlib, json, os, pathlib, platform, secrets, shutil, signal, socket, statistics
 import subprocess, sys, tarfile, tempfile, time, threading, urllib.request, zipfile, zlib, queue
 signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1038,6 +1070,7 @@ def install_engines(names):
     return {n: find_tool(n) for n in names}
 
 ui_lock = threading.Lock()
+ui_shown = 0
 
 
 def dispatch(op, k):
@@ -1064,16 +1097,13 @@ def dispatch(op, k):
         dst = bd / name; installed_files.add(str(dst))
         dst.write_bytes(data); dst.chmod(0o755); return str(dst)
     if op == "ui_update":
+        global ui_shown
         with ui_lock:
-            if sys.stderr.isatty(): sys.stderr.write('\r\033[K')
-            if k.get('line'): print(k['line'], file=sys.stderr, flush=True)
-            if sys.stderr.isatty() and k.get('live'):
-                width = shutil.get_terminal_size((80, 24)).columns
-                print(k['live'][:max(1, width-1)], end='', file=sys.stderr, flush=True)
+            ui_shown = draw_bench_board(sys.stderr, ui_shown, k.get('line'), k.get('live'), k.get('rows'))
         return True
     if op == "ui_done":
         with ui_lock:
-            print('\n' + k['text'], file=sys.stderr, flush=True)
+            ui_shown = draw_bench_board(sys.stderr, ui_shown, k['text'])
         return True
     if op == "cleanup_installed":
         removed = []
@@ -1252,7 +1282,7 @@ while True:
         if req["op"]=="finish": break
     except Exception as e:
         print(json.dumps(dict(ok=False,error=str(e))),flush=True)
-'''.replace('@TT_VERSION@', TT_VERSION)
+'''.replace('# @BOARD_UI@', BOARD_UI).replace('@TT_VERSION@', TT_VERSION)
 
 
 class PairHandler(socketserver.StreamRequestHandler):
@@ -1940,26 +1970,36 @@ def print_results(report):
     rank_idx = {pid: i for i, pid in enumerate(ranking)}
     held = sorted((r for r in results if r.get('status') in ('ok', 'partial')),
                   key=lambda r: rank_idx.get(r.get('profile'), 999))
-    dropped = [r for r in results if r not in held]
-    mb = lambda v: '-' if not isinstance(v, (int, float)) or v <= 0 else f'{v:.1f}' if v < 10 else f'{v:.0f}'
-    rule = '=' * 100
-    print('\n' + rule)
-    print(f' TUNTUNNEL CONNECTION TEST  |  {len(held)} held of {len(results)} tested')
-    print(rule)
-    print(f' {"#":>2}  {"TRANSPORT":<24} {"STATUS":<9} {"DOWNLOAD":>9} {"MAX":>6} {"UPLOAD":>9} {"MAX":>6} {"RTT":>8} {"LOSS":>5}')
-    print(' ' + '-' * 98)
-    for i, r in enumerate(held, 1):
-        s_ = r.get('summary') or {}
+    mb = lambda v: '-' if not isinstance(v, (int, float)) or v <= 0 else f'{v:.1f}'
+    rule = '─' * 67
+    print(f'\nTUNTUNNEL CONNECTION TEST — {len(held)} held of {len(results)} tested')
+    print(rule + '\n')
+    print(f'{"RESULT":<7} {"KIND":<9} {"NAME":<22} {"STATUS":<8} {"FLOW":<4} TESTING')
+    for r in held:
+        kind = r.get('speed_orientation', '-').title()
+        ok = r['status'] == 'ok'
+        print(f'{"●" if ok else "◐":<7} {kind:<9} {r["profile"]:<22} '
+              f'{"OK" if ok else "UNSTABLE":<8} {"2/2" if ok else "1/2":<4} {"▰▰▰▰▰▰▰▰" if ok else "▰▰▰▰▱▱▱▱"}')
+    print('\n' + rule + '\n\nWorks Steadily:\n')
+    if not any(r['status'] == 'ok' for r in held):
+        print('  Nothing carried traffic steadily between these two servers.')
+    for r in held:
+        if r['status'] != 'ok':
+            continue
         d, v = r.get('direct') or {}, r.get('reverse') or {}
-        rtt = s_.get('rtt_p50_ms')
-        loss = s_.get('udp_loss_percent')
-        word = 'Held' if r['status'] == 'ok' else 'Unstable'
-        print(f' {i:>2}  {r["profile"][:24]:<24} {word:<9} {mb(v.get("mbps")):>9} {mb(v.get("peak_mbps")):>6} '
-              f'{mb(d.get("mbps")):>9} {mb(d.get("peak_mbps")):>6} {(f"{rtt:.1f}ms" if rtt else "-"):>8} {(f"{loss:.1f}%" if loss is not None else "-"):>5}')
-    if not held:
-        print('  Nothing held on this path.')
-    print(' ' + '-' * 98)
-    print(' Mb/s. DOWNLOAD = Abroad -> Iran, UPLOAD = Iran -> Abroad, MAX = best second.')
+        rtt = (r.get('summary') or {}).get('rtt_p50_ms')
+        delay = f'{rtt:.1f}ms' if isinstance(rtt, (int, float)) else '-'
+        print(f'● {r["profile"]:<24} {delay}')
+        print(f'  max ↓ {mb(v.get("peak_mbps"))} / ↑ {mb(d.get("peak_mbps"))} · '
+              f'avg ↓ {mb(v.get("mbps"))} / ↑ {mb(d.get("mbps"))} Mb/s')
+    unstable = [r for r in held if r['status'] == 'partial']
+    if unstable:
+        print('\nUnstable:')
+        for r in unstable:
+            d, v = r.get('direct') or {}, r.get('reverse') or {}
+            print(f'◐ {r["profile"]:<24} avg ↓ {mb(v.get("mbps"))} / ↑ {mb(d.get("mbps"))} Mb/s')
+    if held:
+        print('  ↓ Abroad to Iran · ↑ Iran to Abroad')
     if held and ranking:
         w = next((r for r in held if r['profile'] == ranking[0]), held[0])
         s_ = w.get('summary') or {}
@@ -2145,19 +2185,30 @@ def main():
         concurrency = min(total, opts.concurrency or 8)
         if concurrency < 1:
             parser.error('--concurrency must be nonnegative and at least one profile must be selected')
-        lock = threading.Lock()
         started = time.monotonic()
-        def ui(line=None, live=None):
-            with lock:
-                tty = sys.stderr.isatty()
-                if tty: sys.stderr.write('\r\033[K')
-                if line: print(line, file=sys.stderr, flush=True)
-                if live and tty:
-                    width = shutil.get_terminal_size((80, 24)).columns
-                    print(live[:max(1, width-1)], end='', file=sys.stderr, flush=True)
-                for n_ in (a, b):
-                    try: n_.call('ui_update', line=line, live=live)
-                    except (RuntimeError, OSError, NameError): pass
+        shown = 0
+        def ui(line=None, live=None, rows=None):
+            nonlocal shown
+            shown = draw_bench_board(sys.stderr, shown, line, live, rows)
+            for node in (a, b):
+                try: node.call('ui_update', line=line, live=live, rows=rows)
+                except (RuntimeError, OSError, NameError): pass
+
+        def speed_board(progress, tasks, results):
+            order = {'SPEED': 0, 'QUEUED': 1, 'OK': 2, 'UNSTABLE': 3, 'DOWN': 4}
+            rows = []
+            for profile, swapped in eligible:
+                pid = profile['id']
+                row = results.get(pid)
+                status = {'ok': 'OK', 'partial': 'UNSTABLE'}.get(row['status'], 'DOWN') if row else tasks.get(pid, 'QUEUED')
+                got = sum(((row.get(side) or {}).get('mbps') or 0) > 0
+                          for side in ('direct', 'reverse')) if row else 0
+                mark = {'OK': '●', 'UNSTABLE': '◐', 'DOWN': '×', 'SPEED': '◉', 'QUEUED': '○'}[status]
+                bar = '▰' * (got * 4) + '▱' * (8 - got * 4)
+                kind = direction(profile, swapped).title()
+                rows.append((order[status], f'{mark:<7} {kind:<9} {pid:<22} {status:<8} {got}/2  {bar}'))
+            header = f'{"RESULT":<7} {"KIND":<9} {"NAME":<22} {"STATUS":<8} {"FLOW":<4} TESTING'
+            ui(live=progress, rows=[header, *(row for _, row in sorted(rows))] if rows else None)
 
         def run(p, swapped, probe_only=False):
             src, dst, src_ip, dst_ip = (b, a, bb, aa) if swapped else (a, b, aa, bb)
@@ -2170,13 +2221,23 @@ def main():
             except (RuntimeError, ValueError, OSError) as exc:
                 return dict(profile=p['id'], engine=p['engine'], status='failed', reason=str(exc))
 
-        def phase(executor, tasks, name, worker):
+        def phase(executor, tasks, name, worker, board=None):
             futures = {executor.submit(worker, *task): task for task in tasks}
+            def redraw(done):
+                progress = f'{name} {progress_bar(done, len(tasks), 10)} {done}/{len(tasks)}'
+                if board:
+                    board(progress, {p['id']: 'SPEED' if f.running() else 'QUEUED'
+                                     for f, (p, _) in futures.items()}, speed_results)
+                return progress
             try:
+                if board and tasks:
+                    redraw(0)
                 for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
                     p, swapped = futures[future]
                     progress = f'{name} {progress_bar(done, len(tasks), 10)} {done}/{len(tasks)}'
                     yield p, swapped, future.result(), progress
+                    if board:
+                        redraw(done)
             except BaseException:
                 for future in futures: future.cancel()
                 for node in reversed(nodes):
@@ -2226,10 +2287,11 @@ def main():
 
             ui(f'1/2 Connection done | {len(eligible)} of {total} held')
             ui(f'2/2 Speed | {len(eligible)}/{total} eligible | download + upload, both directions | held transports only')
-            for p, swapped, r, progress in phase(executor, eligible, '2/2 Speed', run):
+            speed_results = {}
+            for p, swapped, r, _ in phase(executor, eligible, '2/2 Speed', run, speed_board):
                 r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped))
                 report['results'].append(r)
-                ui(live=progress)
+                speed_results[p['id']] = r
 
             # ponytail: shared-load zero throughput is not a transport verdict; retry once alone.
             # Solo recheck passed 6/7 of the failures seen at 8 workers.
@@ -2238,11 +2300,13 @@ def main():
                      if next(r for r in report['results'] if r['profile'] == p['id'])['status'] != 'ok']
               if retry:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as solo:
-                    for p, swapped, r, progress in phase(solo, retry, '2/2 Retry', run):
+                    for p, _ in retry:
+                        speed_results.pop(p['id'], None)
+                    for p, swapped, r, _ in phase(solo, retry, '2/2 Retry', run, speed_board):
                         r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped), retried_solo=True)
                         old = next(i for i, x in enumerate(report['results']) if x['profile'] == p['id'])
                         report['results'][old] = r
-                        ui(live=progress)
+                        speed_results[p['id']] = r
 
         key = lambda row: rank_key(row, opts.objective)
         report['ranking'] = [row['profile'] for row in sorted(report['results'], key=key, reverse=True) if key(row)[0]]

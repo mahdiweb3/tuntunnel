@@ -14,7 +14,9 @@ for f in sys.argv[1:] or ['cli.py','bench.py','bundle_runner.py']:
 # regression: v2.8.0 shipped an AGENT string without `import hashlib`; the string is only compiled on remote hosts.
 s = open('bench.py').read()
 a = s.index("AGENT = r'''") + 12
-t = ast.parse(s[a:s.index("'''", a)].replace('@TT_VERSION@', '0'))
+board = next(ast.literal_eval(n.value) for n in ast.parse(s).body
+             if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == 'BOARD_UI')
+t = ast.parse(s[a:s.index("'''", a)].replace('# @BOARD_UI@', board).replace('@TT_VERSION@', '0'))
 d = set(dir(builtins))
 for n in ast.walk(t):
     if isinstance(n, ast.Import): d |= {x.asname or x.name.split('.')[0] for x in n.names}

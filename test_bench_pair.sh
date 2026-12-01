@@ -26,7 +26,15 @@ for side in ir ab; do
     XDG_CONFIG_HOME="$scratch/$side" XDG_DATA_HOME="$scratch/$side" ip netns exec "tt-$side" \
         caddy run --config "$scratch/Caddyfile" --adapter caddyfile >"$scratch/cover-$side.log" 2>&1 &
 done
-ip netns exec tt-ir python3 -u bench.py --role iran --pair-bind 10.74.8.1 >"$scratch/iran.log" 2>&1 &
+run_bench() {
+    if [ "${TT_TEST_TTY:-0}" = 1 ]; then
+        cmd=$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$@")
+        TERM=xterm script -qec "stty rows 12 cols 65; exec $cmd" /dev/null
+    else
+        "$@"
+    fi
+}
+run_bench ip netns exec tt-ir python3 -u bench.py --role iran --pair-bind 10.74.8.1 >"$scratch/iran.log" 2>&1 &
 for i in 1 2 3 4 5 6 7 8 9 10; do
     key=$(python3 -c 'from pathlib import Path;import re,sys;s=re.sub(r"\x1b\[[0-9;]*m","",Path(sys.argv[1]).read_text());m=re.search(r"One-Use Key\s*:\s*(\S+)",s); print(m.group(1) if m else "")' "$scratch/iran.log")
     [ -z "$key" ] || break
@@ -43,12 +51,12 @@ case "${TT_TEST_BLOCK:-none}" in
         fi ;;
     *) exit 1 ;;
 esac
-ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip 10.74.8.1 --b-ip 10.74.8.2 --seconds 1 --omit 0 --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
+run_bench ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip 10.74.8.1 --b-ip 10.74.8.2 --seconds 1 --omit 0 --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
 python3 - "$scratch/iran.log" "$scratch/report.json" "${TT_TEST_BLOCK:-none}" <<'PY'
 from pathlib import Path
-import json, re, sys
+import json, os, re, sys
 
 report = json.loads(Path(sys.argv[2]).read_text())
 rows = report['results']
@@ -56,13 +64,16 @@ assert rows and all(set(r['connection']) == {'direct', 'reverse'} for r in rows)
 eligible = sum('speed_orientation' in r for r in rows)
 for side in ('iran', 'abroad'):
     log = Path(sys.argv[1]).with_name(side + '.log').read_text()
-    log = re.sub(r'\x1b\[[0-9;]*m', '', log)
-    phases = re.findall(r'^[12]/2 .*', log, re.M)
+    log = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', log).replace('\r', '')
+    phases = re.findall(r'^[12]/2 (?:Connection screening|Connection done|Speed \|).*', log, re.M)
     assert len(phases) == 3, (side, phases)
     assert phases[0].startswith('1/2 Connection screening')
     assert phases[1] == f'1/2 Connection done | {eligible} of {len(rows)} held'
     assert phases[2].startswith(f'2/2 Speed | {eligible}/{len(rows)} eligible')
-    assert log.count('TUNTUNNEL CONNECTION TEST') == 1, side
+    assert log.count('TUNTUNNEL CONNECTION TEST') == 1 and 'Works Steadily:' in log, side
+    if eligible and os.environ.get('TT_TEST_TTY') == '1':
+        assert re.search(r'\x1b\[\d+A', Path(sys.argv[1]).with_name(side + '.log').read_text()), side
+        assert log.count('RESULT  KIND') > 1 and re.search(r'\b(?:QUEUED|SPEED)\s+0/2', log), side
     assert '\nFinished | elapsed ' in log
     assert all(r['profile'] not in log for r in rows if r['status'] == 'filtered'), side
 print(f'Both UIs: one final table each, {len(rows)*2} connection checks, {eligible} speed results')
