@@ -38,7 +38,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '2.8.0'
+TT_VERSION = '2.8.1'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -827,7 +827,7 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
 
 # ponytail: one persistent stdio agent per host; EOF kills only its own child groups/files.
 AGENT = r'''
-import atexit, base64, json, os, pathlib, platform, secrets, shutil, signal, socket, statistics
+import atexit, base64, hashlib, json, os, pathlib, platform, secrets, shutil, signal, socket, statistics
 import subprocess, sys, tarfile, tempfile, time, threading, urllib.request, zipfile, zlib, queue
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
