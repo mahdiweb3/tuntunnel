@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v2.8.1 release notes](docs/v2.8.1.md)
+[English](README.md) | [فارسی](README.fa.md) | [v2.8.2 release notes](docs/v2.8.2.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -26,6 +26,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 | --- | --- |
 | Find Best Tunnel Method | Compare available tunnel transports between two servers. |
 | Install / Configure Tunnel | Create a tunnel or join using a setup link. |
+| Spoof Tunnel Test | Test whether IP spoofing is feasible on this path (`TCP` & `ICMP`) and recommend the best transport and IP list. |
 | Create Private Network | Create GRE, GRETAP, VXLAN, or IPIP networks; list and delete networks tracked by this script. |
 | Tunnel Management | View and manage configured tunnels. |
 | Update TunTunnel | Install the latest or a chosen release (`Latest version` / `Manual version`) after SHA256 and syntax checks; keep settings and running tunnels unchanged. |
@@ -142,6 +143,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 | **Xray** | `xray-wss`, `xray-grpc`, `mkcp-chacha`, `mkcp-aes` | Direct & Reverse | Standard Xray mKCP and WebSocket/gRPC streams. |
 | **GOST** | `gost-relay-tls`, `gost-relay-ws`, `gost-relay-wss`, `gost-reverse-tls`, `gost-reverse-ws`, `gost-reverse-wss`, `gost-reverse-grpc`, `gost-reverse-h2` | Direct & Reverse | Multi-hop proxy relay and reverse tunnels. Pinned to GOST v3.2.6 for dialer stability. |
 | **Pango** | `pango-tcp`, `pango-ws`, `pango-tls`, `pango-grpc` | Direct & Reverse | Pangolin-compatible stream tunnels over TLS 1.3, smux, and HTTPUpgrade. |
+| **Spoof (`spoof-wg`)** | `spoof-wg` (send/recv `tcp`/`udp`/`icmp` over WireGuard) | Direct | `ParsaKSH/spoof-tunnel` + auto WireGuard; includes feasibility tester (`spoof-test`) and editable spoof IP list (`spoof-ips`). Requires IPv4, root/`CAP_NET_RAW`, `wireguard-tools`. |
 
 > **Notes on Transports & v2.7.1 Fixes:**
 

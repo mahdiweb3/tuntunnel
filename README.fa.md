@@ -2,7 +2,7 @@
 
 # TunTunnel؛ راه‌اندازی تانل بین دو سرور لینوکس و مقایسه روش‌های اتصال
 
-[English](README.md) | **فارسی** | [یادداشت نسخه ۲.۸.۱](docs/v2.8.1.md)
+[English](README.md) | **فارسی** | [یادداشت نسخه ۲.۸.۲](docs/v2.8.2.md)
 
 وقتی اتصال بین دو سرور ناپایدار است، انتخاب یک پروتکل از روی اسم یا تجربه دیگران کافی نیست. TunTunnel ابزاری ترمینالی برای ساخت تانل، مدیریت شبکه خصوصی و مقایسه روش‌های اتصال روی مسیر واقعی شماست. می‌توانید چند روش را آزمایش کنید، نتیجه انتقال داده را ببینید و سپس اتصال موردنیازتان را بسازید.
 
@@ -36,6 +36,7 @@ TunTunnel تنظیمات اتصال و سرویس‌های موردنیاز را
 | --- | --- |
 | `Find Best Tunnel Method` | مقایسه روش‌های انتقال بین دو سرور با بنچمارک |
 | `Install / Configure Tunnel` | ساخت اتصال (با انتخاب پروتکل `tcp`/`both`/`udp` و گزینهٔ اختیاری Proxy Protocol `v2`/`v1`) یا پیوستن با لینک راه‌اندازی |
+| `Spoof Tunnel Test` | تست امکان‌پذیری اسپوف (`TCP` و `ICMP`) و پیشنهاد بهترین مسیر و لیست آی‌پی |
 | `Create Private Network` | ایجاد، نمایش و حذف شبکه‌های خصوصی GRE، GRETAP، VXLAN و IPIP |
 | `Tunnel Management` | بررسی وضعیت، لاگ و مدیریت سرویس‌های تانل |
 | `Update TunTunnel` | دریافت آخرین نسخه (`Latest version`) یا نسخهٔ دلخواه (`Manual version`) از گیت‌هاب، بررسی SHA256 و نصب با حفظ تنظیمات و تانل‌های فعال |
@@ -53,6 +54,7 @@ TunTunnel تنظیمات اتصال و سرویس‌های موردنیاز را
 | **Xray** | `xray-wss`، `xray-grpc`، `mkcp-chacha`، `mkcp-aes` | مستقیم و معکوس | ترانسپورت‌های استاندارد mKCP و استریم‌های وب‌سوکت/gRPC. |
 | **GOST** | `gost-relay-tls`، `gost-relay-ws`، `gost-relay-wss`، `gost-reverse-tls`، `gost-reverse-ws`، `gost-reverse-wss`، `gost-reverse-grpc`، `gost-reverse-h2` | مستقیم و معکوس | رله و ریورس پروکسی GOST نسخه v3.2.6 برای پایداری کانکشن‌ها. |
 | **Pango** | `pango-tcp`، `pango-ws`، `pango-tls`، `pango-grpc` | مستقیم و معکوس | ترانسپورت‌های سازگار با Pangolin روی بسترهای TLS 1.3، وب‌سوکت با smux و HTTPUpgrade. |
+| **Spoof (`spoof-wg`)** | `spoof-wg` (رفت‌وبرگشت `tcp`/`udp`/`icmp` روی WireGuard) | مستقیم | تانل اسپوف با `ParsaKSH/spoof-tunnel` و WireGuard خودکار، همراه با تست امکان‌پذیری (`spoof-test`) و ویرایشگر لیست آی‌پی (`spoof-ips`). نیاز به IPv4، دسترسی root و `wireguard-tools`. |
 
 > **نکات فنی ترانسپورت‌ها و اصلاحات نسخه ۲.۷.۱:**
 > - **حذف DTLS:** پروتکل DTLS در نسخه ۲.۷ به دلیل باگ‌های ریشه‌ای استک آپ‌استریم در مدیریت پکت حذف شده و با TLS/WSS/gRPC/QUIC جایگزین شده است.

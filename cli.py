@@ -39,8 +39,19 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '2.8.1'
+VERSION = '2.8.2'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
+SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
+DEFAULT_SPOOF_IPS = (
+    '178.22.122.100', '185.51.200.2', '213.176.96.1', '194.225.62.1',
+    '91.99.0.1', '2.144.0.2', '5.22.0.1', '31.7.6.1',
+    '85.185.244.1', '79.127.127.4', '185.143.234.1', '2.188.0.1',
+    '185.166.104.30', '2.189.68.126', '5.106.8.151', '5.106.10.204',
+    '5.106.11.218', '2.189.58.6', '2.189.58.5', '185.60.137.26',
+    '195.225.232.37', '89.45.51.168', '185.147.179.11', '195.225.232.6',
+    '185.143.232.10', '91.98.130.50', '217.218.155.155', '217.218.127.127',
+    '194.225.70.1',
+)
 
 BANNER = (
     f'{B_DEEP}    ______            ______                      __{C_RST}\n'
@@ -162,6 +173,7 @@ PROFILES = {
 
 
     'native-ipip': dict(engine='native', transport='ipip', direction='direct'),
+    'spoof-wg': dict(engine='spoof', transport='spoof-wg', raw=True, direction='direct'),
     **{'tt-' + t: dict(engine='tuntunnel-core', transport=t, direction='direct')
        for t in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux')},
     **{'tt-reverse-' + t: dict(engine='tuntunnel-core', transport=t, direction='reverse')
@@ -184,6 +196,7 @@ RELEASES = {
     'gost': ('go-gost/gost', 'v3.3.3'),
     'rathole': ('rathole-org/rathole', 'v0.5.0'),
     'backhaul': ('Musixal/Backhaul', 'v0.6.5'),
+    'spoof': ('ParsaKSH/spoof-tunnel', 'v3.1.0-beta.0'),
 }
 
 def run(argv, check=True, timeout=60):
@@ -245,12 +258,67 @@ def next_free_port(base, forbidden):
     return p
 
 
-def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', subnet='10.203.88.0/30', direction=None, adapter_port=None, link_id=None, vxlan_port=4789, proxy_protocol='off'):
+def parse_spoof_ips(raw):
+    items = []
+    if isinstance(raw, (list, tuple)):
+        tokens = [str(x).strip() for x in raw]
+    else:
+        text = str(raw or '').strip()
+        p = Path(text)
+        if text and '\n' not in text and ',' not in text and ' ' not in text and p.is_file():
+            text = p.read_text(encoding='utf-8', errors='ignore')
+        tokens = []
+        for line in text.splitlines():
+            line = line.split('#', 1)[0].strip()
+            if line:
+                tokens.extend(re.split(r'[,\s]+', line))
+    seen = set()
+    for tok in tokens:
+        if not tok:
+            continue
+        ip = ipaddress.ip_address(tok)
+        if ip.version != 4 or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f'Spoof IP must be unicast IPv4: {tok}')
+        s = str(ip)
+        if s not in seen:
+            seen.add(s)
+            items.append(s)
+    if not items:
+        raise ValueError('At least one valid IPv4 spoof IP is required.')
+    return items
+
+
+def wg_keys(secret):
+    out = {}
+    for side in ('iran', 'abroad'):
+        raw = bytearray(hashlib.sha256(f'wg-{side}:{secret}'.encode()).digest())
+        raw[0] &= 248
+        raw[31] &= 127
+        raw[31] |= 64
+        priv = bytes(raw)
+        out[f'{side}_priv'] = base64.b64encode(priv).decode()
+        out[f'{side}_pub'] = base64.b64encode(x25519_pub(priv)).decode()
+    return out
+
+
+def spoof_ports(d):
+    used = {int(d['port'])} | {int(m['entry']) for m in d['maps']} | {int(m['target']) for m in d['maps']}
+    recv_port = int(d.get('spoof_recv_port') or d.get('adapter_port') or next_free_port(5002, used))
+    used.add(recv_port)
+    local_wg_udp = next_free_port(51821, used)
+    used.add(local_wg_udp)
+    remote_wg_port = next_free_port(51820, used)
+    return recv_port, local_wg_udp, remote_wg_port
+
+
+def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', subnet='10.203.88.0/30', direction=None, adapter_port=None, link_id=None, vxlan_port=4789, proxy_protocol='off', spoof_ips=None, spoof_send='tcp', spoof_recv='udp', spoof_port=443):
     if profile not in PROFILES:
         raise ValueError('Unknown transport profile.')
     engine = PROFILES[profile]['engine']
     if engine == 'native' and carrier == 'none':
         carrier = 'ipip'
+    if engine == 'spoof':
+        carrier = 'wg'
     if direction is None:
         direction = profile_direction(profile)
     if direction not in ('direct', 'reverse'):
@@ -270,6 +338,11 @@ def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', sub
         vxlan_port=vxlan_port or 4789, pool=48, server_name='tunnel-extra.local', certificate='',
         proxy_protocol=proxy_protocol or 'off',
     )
+    if engine == 'spoof':
+        data['spoof_ips'] = parse_spoof_ips(spoof_ips or list(DEFAULT_SPOOF_IPS))
+        data['spoof_send'] = spoof_send or 'tcp'
+        data['spoof_recv'] = spoof_recv or 'udp'
+        data['spoof_port'] = port(spoof_port or 443, 'Spoof source port')
     validate(data)
     return data
 
@@ -305,13 +378,15 @@ def validate(d):
     port(d.get('vxlan_port', 4789), 'VXLAN port')
     if not 1 <= int(d.get('pool', 48)) <= 256:
         raise ValueError('Pool size must be between 1 and 256.')
-    if d.get('carrier') not in ('none', *CARRIERS):
+    if d.get('carrier') not in ('none', 'wg', *CARRIERS):
         raise ValueError('Carrier type is invalid.')
+    if d['carrier'] == 'wg' and PROFILES[d['profile']]['engine'] != 'spoof':
+        raise ValueError('WireGuard carrier is reserved for spoof-wg profiles.')
     if d['carrier'] != 'none':
         endpoints = [ipaddress.ip_address(d[k]) for k in ('iran_ip', 'abroad_ip')]
         if endpoints[0] == endpoints[1] or any(ip.version != 4 or ip.is_unspecified or ip.is_multicast for ip in endpoints):
             raise ValueError('Overlay requires two distinct unicast IPv4 endpoints.')
-        if d['carrier'] != 'ipip':
+        if d['carrier'] not in ('ipip', 'wg'):
             valid_link_id(d.get('link_id', 0))
         if 'mtu' in d and not 576 <= int(d['mtu']) <= 65535:
             raise ValueError('Overlay MTU must be between 576 and 65535.')
@@ -358,6 +433,15 @@ def validate(d):
         if any(ipaddress.ip_address(d.get(k, v)).version != 4 for k, v in
                (('entry_bind', '0.0.0.0'), ('target', '127.0.0.1'))):
             raise ValueError('native-ipip mappings require IPv4 addresses.')
+    if p['engine'] == 'spoof':
+        if direction_for(d) != 'direct':
+            raise ValueError('spoof-wg uses direct mode (Iran local -> Foreign remote).')
+        if d.get('carrier') != 'wg':
+            raise ValueError('spoof-wg requires carrier=wg.')
+        if d.get('spoof_send', 'tcp') not in SPOOF_TRANSPORTS or d.get('spoof_recv', 'udp') not in SPOOF_TRANSPORTS:
+            raise ValueError('Spoof send/recv transport must be tcp, udp, or icmp.')
+        port(d.get('spoof_port', 443), 'Spoof source port')
+        d['spoof_ips'] = parse_spoof_ips(d.get('spoof_ips') or list(DEFAULT_SPOOF_IPS))
     if p['engine'] == 'backhaul' and any(m['network'] != 'tcp' for m in d['maps']):
         raise ValueError('Backhaul profiles support TCP mappings only.')
     if p['engine'] == 'xray':
@@ -807,6 +891,34 @@ def make_config(d, role, directory):
             der = base64.b64decode(''.join(ln for ln in d['certificate'].splitlines() if not ln.startswith('-----')))
             cfg['pin'] = hashlib.sha256(der).hexdigest()
         return cfg
+    if p['engine'] == 'spoof':
+        is_iran = side_for(d, role) == 'iran'
+        recv_port, local_wg_udp, remote_wg_port = spoof_ports(d)
+        if is_iran:
+            ip_file = directory / 'spoof-ips.txt'
+            write(ip_file, '\n'.join(d['spoof_ips']) + '\n')
+            return dict(
+                mode='local',
+                listen=f'127.0.0.1:{local_wg_udp}',
+                remote=d['abroad_ip'],
+                remote_port=int(d['port']),
+                recv_port=recv_port,
+                spoof_ip_file=str(ip_file),
+                spoof_port=int(d.get('spoof_port', 443)),
+                send_transport=d.get('spoof_send', 'tcp'),
+                recv_transport=d.get('spoof_recv', 'udp'),
+            )
+        return dict(
+            mode='remote',
+            listen_port=int(d['port']),
+            forward=f'127.0.0.1:{remote_wg_port}',
+            client_ip=d['iran_ip'],
+            client_port=recv_port,
+            spoof_ip=d['abroad_ip'],
+            spoof_port=int(d['port']),
+            send_transport=d.get('spoof_recv', 'udp'),
+            recv_transport=d.get('spoof_send', 'tcp'),
+        )
     raise ValueError('No native configuration available for selected engine.')
 
 
@@ -873,6 +985,14 @@ def config_bundle(d, role, directory):
     engine = p['engine']
     if engine == 'native':
         return []
+    if engine == 'spoof':
+        items = [dict(engine='spoof', name='spoof.json', config=make_config(d, role, directory))]
+        pp = d.get('proxy_protocol', 'off')
+        if pp != 'off' and side_for(d, role) == 'iran':
+            _, abroad_addr = addresses(d)
+            pp_maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(abroad_addr, m['target']), network=m['network']) for m in d['maps']]
+            items.append(dict(engine='tuntunnel-core', name='pp.json', config=dict(mode='pp', proxy_protocol=pp, maps=pp_maps)))
+        return items
     if engine in CORE_WRAPPED and direction_for(d) == 'direct':
         return core_wrapped_bundle(d, role, directory)
     pp = d.get('proxy_protocol', 'off')
@@ -937,6 +1057,8 @@ def config_bundle(d, role, directory):
 def device(d):
     if d['carrier'] == 'gretap':
         return 'gt-' + hashlib.sha256(d['name'].encode()).hexdigest()[:12]
+    if d['carrier'] == 'wg':
+        return f"wg-{d['name'][:11]}"
     return f"{d['carrier']}-{d['name'][:9]}"
 
 
@@ -952,6 +1074,20 @@ def link_commands(d, role):
     iran_addr, abroad_addr = addresses(d)
     addr = iran_addr if is_iran else abroad_addr
     prefix = ipaddress.ip_network(d['subnet'], strict=False).prefixlen
+    if d['carrier'] == 'wg':
+        keys = wg_keys(d['secret'])
+        _, local_wg_udp, remote_wg_port = spoof_ports(d)
+        key_path = ROOT / 'tunnels' / d['name'] / 'wg.key'
+        if is_iran:
+            wg_cmd = ['wg', 'set', dev, 'private-key', str(key_path), 'peer', keys['abroad_pub'],
+                      'allowed-ips', f'{abroad_addr}/32', 'endpoint', f'127.0.0.1:{local_wg_udp}',
+                      'persistent-keepalive', '25']
+        else:
+            wg_cmd = ['wg', 'set', dev, 'listen-port', str(remote_wg_port), 'private-key', str(key_path),
+                      'peer', keys['iran_pub'], 'allowed-ips', f'{iran_addr}/32']
+        return [['ip', 'link', 'add', dev, 'type', 'wireguard'], wg_cmd,
+                ['ip', 'addr', 'replace', f'{addr}/{prefix}', 'dev', dev],
+                ['ip', 'link', 'set', dev, 'mtu', str(int(d.get('mtu', 1280))), 'up']]
     if d['carrier'] == 'gre':
         create_cmd = ['ip', 'tunnel', 'add', dev, 'mode', 'gre', 'local', local, 'remote', remote, 'ttl', '255', 'key', str(d['link_id'])]
         mtu = 1472
@@ -983,32 +1119,42 @@ def _native_nat_cleanup(name, ipt):
 
 
 def link_action(d, role, up=True):
-    native = PROFILES.get(d.get('profile'), {}).get('engine') == 'native'
+    eng = PROFILES.get(d.get('profile'), {}).get('engine')
+    nat_eng = eng in ('native', 'spoof')
     if up:
         validate(d)
-    if up and native:
+    if up and eng == 'spoof' and not shutil.which('wg'):
+        raise RuntimeError('spoof-wg requires wireguard-tools (install: apt install -y wireguard-tools).')
+    if up and nat_eng:
         if not shutil.which('iptables'):
-            raise RuntimeError('native-ipip port mappings require iptables.')
+            raise RuntimeError(f"{d.get('profile')} port mappings require iptables.")
         if Path('/proc/sys/net/ipv4/ip_forward').read_text().strip() != '1':
-            raise RuntimeError('native-ipip port mappings require net.ipv4.ip_forward=1.')
+            raise RuntimeError(f"{d.get('profile')} port mappings require net.ipv4.ip_forward=1.")
     try:
         _link_action(d, role, up)
     except Exception:
-        if up and native:
+        if up and nat_eng:
             _link_action(d, role, False)
         raise
 
 
 def _link_action(d, role, up):
     dev = device(d)
+    eng = PROFILES.get(d.get('profile'), {}).get('engine')
+    nat_eng = eng in ('native', 'spoof')
     ipt = shutil.which('iptables')
     if ipt:
         run([ipt, '-t', 'mangle', '-D', 'POSTROUTING', '-p', 'tcp',
              '--tcp-flags', 'SYN,RST', 'SYN', '-o', dev, '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
-        if PROFILES.get(d.get('profile'), {}).get('engine') == 'native':
+        if nat_eng:
             chain, tag = _native_nat_cleanup(d['name'], ipt)
     run(['ip', 'link', 'del', dev], check=False)
     if up:
+        if d['carrier'] == 'wg':
+            keys = wg_keys(d['secret'])
+            is_iran = side_for(d, role) == 'iran'
+            key_path = ROOT / 'tunnels' / d['name'] / 'wg.key'
+            write(key_path, (keys['iran_priv'] if is_iran else keys['abroad_priv']) + '\n', 0o600)
         create_cmd, *configure = link_commands(d, role)
         run(create_cmd)
         try:
@@ -1020,17 +1166,18 @@ def _link_action(d, role, up):
         if ipt:
             run([ipt, '-t', 'mangle', '-A', 'POSTROUTING', '-p', 'tcp',
                  '--tcp-flags', 'SYN,RST', 'SYN', '-o', dev, '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
-            if PROFILES.get(d.get('profile'), {}).get('engine') == 'native':
+            if nat_eng:
                 iran_addr, abroad_addr = addresses(d)
                 is_iran = side_for(d, role) == 'iran'
                 peer_addr = abroad_addr if is_iran else iran_addr
+                skip_iran_dnat = eng == 'spoof' and d.get('proxy_protocol', 'off') != 'off'
                 if not is_iran and ipaddress.ip_address(d['target']).is_loopback:
                     run(['sysctl', '-qw', f'net.ipv4.conf.{dev}.route_localnet=1'])
                 run([ipt, '-t', 'nat', '-N', chain])
                 backend_rules = set()
                 for m in d['maps']:
                     for proto in (('tcp', 'udp') if m['network'] == 'both' else (m['network'],)):
-                        if is_iran:
+                        if is_iran and not skip_iran_dnat:
                             pre = [ipt, '-t', 'nat', '-A', 'PREROUTING', '-p', proto, '--dport', str(m['entry']),
                                    '-m', 'addrtype', '--dst-type', 'LOCAL', '-m', 'comment', '--comment', tag, '-j', chain]
                             if d.get('entry_bind', '0.0.0.0') != '0.0.0.0':
@@ -1041,7 +1188,7 @@ def _link_action(d, role, up):
                             run([ipt, '-t', 'nat', '-A', 'POSTROUTING', '-o', dev, '-p', proto,
                                  '-d', peer_addr, '--dport', str(m['target']),
                                  '-m', 'comment', '--comment', tag, '-j', 'MASQUERADE'])
-                        elif (proto, m['target']) not in backend_rules:
+                        elif not is_iran and (proto, m['target']) not in backend_rules:
                             backend_rules.add((proto, m['target']))
                             run([ipt, '-t', 'nat', '-A', 'PREROUTING', '-i', dev, '-s', iran_addr, '-d', abroad_addr, '-p', proto, '--dport', str(m['target']),
                                  '-m', 'comment', '--comment', tag, '-j', chain])
@@ -1153,6 +1300,8 @@ def download_engine(engine, pin=None):
     elif engine == 'rathole':
         cpu = 'x86_64-unknown-linux-gnu' if arch == 'amd64' else 'aarch64-unknown-linux-musl'
         asset, member = f'rathole-{cpu}.zip', 'rathole'
+    elif engine == 'spoof':
+        asset, member = f'spoof-linux-{arch}', 'spoof'
 
     base = f'https://github.com/{repo}/releases/download/{tag}'
     BIN.mkdir(parents=True, exist_ok=True)
@@ -1217,6 +1366,8 @@ def engine_argv(engine, binary, config, check=False):
         raise RuntimeError(f'{engine} has no native config-check command; use an isolated startup/transfer test.')
     if engine == 'sing-box':
         return [binary, 'check' if check else 'run', '-c', config]
+    if engine == 'spoof':
+        return [binary, 'run', '-c', config]
     if engine == 'xray':
         return [binary, 'run', '-test', '-config', config] if check else [binary, 'run', '-config', config]
     if engine == 'backpack':
@@ -1560,6 +1711,8 @@ def show(d, role):
     print(f"\nTunnel: {d['name']} | Profile: {d['profile']} ({PROFILES[d['profile']]['engine']}) | Direction: {direction} | Role: {role}")
     pp_txt = f" | Proxy Protocol: {d['proxy_protocol']}" if d.get('proxy_protocol', 'off') != 'off' else ''
     print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']}{pp_txt}")
+    if PROFILES[d['profile']]['engine'] == 'spoof':
+        print(f"Spoof: send={d.get('spoof_send', 'tcp')} recv={d.get('spoof_recv', 'udp')} src_port={d.get('spoof_port', 443)} | IPs: {len(d.get('spoof_ips', []))}")
     for m in d['maps']:
         print(f"Forward: {d['entry_bind']}:{m['entry']} -> {d['target']}:{m['target']} ({m['network']})")
     print(f'Service: {unit_name(d["name"])} (active)')
@@ -1585,10 +1738,15 @@ def create(args):
     eff_dir = direction or profile_direction(args.profile)
     net = 'tcp' if (eng == 'backhaul' or (eng in CORE_WRAPPED and eff_dir == 'direct')) else args.network
     maps = parse_maps(args.maps, net)
-    carrier = 'ipip' if eng == 'native' and args.carrier == 'none' else args.carrier
+    carrier = 'wg' if eng == 'spoof' else ('ipip' if eng == 'native' and args.carrier == 'none' else args.carrier)
+    spoof_raw = getattr(args, 'spoof_ip_file', None) or getattr(args, 'spoof_ips', None)
     data = new_pair(args.name, args.profile, args.iran_ip, args.abroad_ip, args.tunnel_port, maps,
                     carrier=carrier, subnet=args.subnet, direction=direction,
-                    proxy_protocol=getattr(args, 'proxy_protocol', 'off') or 'off')
+                    proxy_protocol=getattr(args, 'proxy_protocol', 'off') or 'off',
+                    spoof_ips=parse_spoof_ips(spoof_raw) if (eng == 'spoof' and spoof_raw) else None,
+                    spoof_send=getattr(args, 'spoof_send', None) or 'tcp',
+                    spoof_recv=getattr(args, 'spoof_recv', None) or 'udp',
+                    spoof_port=getattr(args, 'spoof_port', None) or 443)
     for field in ('entry_bind', 'target', 'server_name', 'camouflage', 'cdn', 'pool', 'mtu', 'link_id', 'vxlan_port',
                   'adapter_port', 'iran_private', 'abroad_private', 'proxy_protocol'):
         value = getattr(args, field, None)
@@ -1791,6 +1949,264 @@ def find_best_tunnel_wizard():
             os.environ['TE_SUBPROCESS'] = old_subprocess
 
 
+def parse_spoof_tester_output(text):
+    rows = []
+    for line in (text or '').splitlines():
+        m = re.match(r'^\s*(\d+\.\d+\.\d+\.\d+)\s+(\d+)/(\d+)\s+([0-9.]+)%\s*$', line)
+        if m:
+            rows.append(dict(ip=m.group(1), recv=int(m.group(2)), sent=int(m.group(3)), loss=float(m.group(4))))
+    rows.sort(key=lambda r: (r['loss'], -r['recv'], r['ip']))
+    return rows
+
+
+def recommend_spoof_route(results_by_proto):
+    best_proto = None
+    best_score = (-1, -1, -1.0)
+    for proto in ('tcp', 'icmp'):
+        rows = results_by_proto.get(proto) or []
+        if not rows:
+            continue
+        zero_loss = sum(1 for r in rows if r['loss'] == 0.0)
+        avg_loss = sum(r['loss'] for r in rows) / len(rows)
+        # Prefer more 0%-loss IPs, then total passing IPs, then lower avg loss, then tcp over icmp.
+        score = (zero_loss, len(rows), -avg_loss, 1 if proto == 'tcp' else 0)
+        if score > best_score:
+            best_score = score
+            best_proto = proto
+    if not best_proto:
+        return dict(feasible=False, best_send=None, best_recv=None, best_ips=[],
+                    summary='NOT FEASIBLE: 0 spoofed IPs passed on TCP or ICMP (ISP/host likely enforces BCP38/uRPF egress filtering).')
+    rows = results_by_proto[best_proto]
+    zero_ips = [r['ip'] for r in rows if r['loss'] == 0.0]
+    best_ips = zero_ips or [r['ip'] for r in rows]
+    return dict(
+        feasible=True,
+        best_send=best_proto,
+        best_recv='udp',
+        best_ips=best_ips,
+        summary=f"FEASIBLE: best route send={best_proto}, recv=udp | {len(rows)} IPs passed ({len(zero_ips)} with 0% loss).",
+    )
+
+
+def _spoof_last_test_path():
+    return ROOT / 'spoof-last-test.json'
+
+
+def _recv_line(conn, timeout=30):
+    conn.settimeout(timeout)
+    buf = b''
+    while not buf.endswith(b'\n') and len(buf) < 1048576:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return json.loads(buf.decode('utf-8')) if buf else {}
+
+
+def run_spoof_test(role, peer_ip=None, dst_port=8090, control_port=18090, token=None, ips=None, packet_count=10, max_loss=20.0, timeout=10):
+    root_required()
+    spoof_bin = str(download_engine('spoof'))
+    if role == 'receiver':
+        tok = token or secrets.token_urlsafe(12)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('0.0.0.0', int(control_port)))
+        srv.listen(1)
+        srv.settimeout(180)
+        print(f'\n{B_LINE}\n  {B_BRIGHT}Spoof Feasibility Test — Foreign Server (Receiver){C_RST}\n{B_LINE}')
+        print(f'  Listening for Iran sender on TCP :{control_port} (waiting up to 180s)...')
+        print(f'  Run on Iran server:\n    tuntunnel spoof-test --role sender --peer-ip <THIS_SERVER_IP> --port {dst_port} --control-port {control_port} --token {tok}\n')
+        try:
+            conn, addr = srv.accept()
+        finally:
+            srv.close()
+        with conn:
+            req = _recv_line(conn, 30)
+            if req.get('token') != tok:
+                conn.sendall((json.dumps({'error': 'invalid token'}) + '\n').encode())
+                raise RuntimeError('Spoof test token mismatch.')
+            cand_ips = parse_spoof_ips(req.get('ips') or list(DEFAULT_SPOOF_IPS))
+            p_port = int(req.get('dst_port', dst_port))
+            p_cnt = int(req.get('packet_count', packet_count))
+            p_loss = float(req.get('max_loss', max_loss))
+            p_to = int(req.get('timeout', timeout))
+            results = {}
+            with tempfile.TemporaryDirectory(prefix='te-spooftest-') as tmp:
+                src_file = Path(tmp) / 'sources.txt'
+                src_file.write_text('\n'.join(cand_ips) + '\n')
+                for proto in ('tcp', 'icmp'):
+                    print(f'  Testing {proto.upper()} ({len(cand_ips)} IPs, {p_cnt} pkt/IP)...')
+                    cmd = [spoof_bin, 'tester', '--mode', 'receiver', '--protocol', proto,
+                           '--src-list', str(src_file), '--packet-count', str(p_cnt),
+                           '--max-loss', str(p_loss), '--timeout', str(p_to)]
+                    if proto == 'tcp':
+                        cmd += ['--dst-port', str(p_port)]
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    time.sleep(0.5)
+                    conn.sendall((json.dumps({'ready': proto}) + '\n').encode())
+                    out, _ = proc.communicate(timeout=p_to + 20)
+                    results[proto] = parse_spoof_tester_output(out)
+            rec = recommend_spoof_route(results)
+            conn.sendall((json.dumps({'results': results, 'recommendation': rec}) + '\n').encode())
+            _print_spoof_test_report(results, rec)
+            return rec
+    else:
+        if not peer_ip:
+            raise ValueError('Sender mode requires --peer-ip (Foreign server IPv4).')
+        valid_ipv4(peer_ip)
+        cand_ips = parse_spoof_ips(ips or list(DEFAULT_SPOOF_IPS))
+        print(f'\n{B_LINE}\n  {B_BRIGHT}Spoof Feasibility Test — Iran Server (Sender){C_RST}\n{B_LINE}')
+        print(f'  Connecting to Foreign receiver {peer_ip}:{control_port} with {len(cand_ips)} candidate IPs...')
+        with socket.create_connection((peer_ip, int(control_port)), timeout=20) as conn:
+            conn.sendall((json.dumps(dict(token=token or '', ips=cand_ips, dst_port=int(dst_port),
+                                          packet_count=int(packet_count), max_loss=float(max_loss),
+                                          timeout=int(timeout))) + '\n').encode())
+            with tempfile.TemporaryDirectory(prefix='te-spooftest-') as tmp:
+                src_file = Path(tmp) / 'sources.txt'
+                src_file.write_text('\n'.join(cand_ips) + '\n')
+                for proto in ('tcp', 'icmp'):
+                    msg = _recv_line(conn, int(timeout) + 30)
+                    if msg.get('error'):
+                        raise RuntimeError(msg['error'])
+                    print(f'  Sending spoofed {proto.upper()} probes ({len(cand_ips)} IPs)...')
+                    cmd = [spoof_bin, 'tester', '--mode', 'sender', '--protocol', proto,
+                           '--dst-ip', peer_ip, '--src-list', str(src_file),
+                           '--packet-count', str(packet_count), '--max-loss', str(max_loss)]
+                    if proto == 'tcp':
+                        cmd += ['--dst-port', str(dst_port)]
+                    subprocess.run(cmd, capture_output=True, text=True, timeout=int(timeout) + 30)
+            final = _recv_line(conn, int(timeout) + 30)
+        results = final.get('results', {})
+        rec = final.get('recommendation') or recommend_spoof_route(results)
+        try:
+            write(_spoof_last_test_path(), json.dumps(rec, indent=2))
+        except OSError:
+            pass
+        _print_spoof_test_report(results, rec)
+        return rec
+
+
+def _print_spoof_test_report(results, rec):
+    print(f'\n{B_LINE}\n  {B_BRIGHT}Spoof Feasibility & Best Route Report{C_RST}\n{B_LINE}')
+    for proto in ('tcp', 'icmp'):
+        rows = results.get(proto) or []
+        zero = sum(1 for r in rows if r['loss'] == 0.0)
+        print(f'  {proto.upper():4s}: {len(rows)} IPs passed ({zero} with 0% loss)')
+        for r in rows[:10]:
+            print(f"        {r['ip']:16s} {r['recv']}/{r['sent']}  loss={r['loss']:.1f}%")
+        if len(rows) > 10:
+            print(f'        ... +{len(rows) - 10} more')
+    color = C_GREEN if rec['feasible'] else C_RED
+    print(f"\n  {color}{rec['summary']}{C_RST}")
+    if rec['feasible']:
+        print(f"  Recommended route: send={rec['best_send']}, recv={rec['best_recv']}")
+        print(f"  Recommended IPs ({len(rec['best_ips'])}): {', '.join(rec['best_ips'][:10])}" + (' ...' if len(rec['best_ips']) > 10 else ''))
+    print(B_LINE)
+
+
+def spoof_test_wizard():
+    role = choose('Spoof Feasibility & Best Route/IP Test — Server Role', [
+        ('sender', 'Iran Server (Sender — tests candidate spoof IPs toward Foreign)'),
+        ('receiver', 'Foreign Server (Receiver — measures which spoofed IPs arrive)'),
+    ], default='1')
+    dst_port = prompt('Spoof test TCP port', '8090', validator=port)
+    control_port = prompt('Pairing control TCP port', '18090', validator=port)
+    if role == 'receiver':
+        run_spoof_test('receiver', dst_port=dst_port, control_port=control_port)
+        return
+    peer_ip = prompt('Foreign Server public IPv4', validator=valid_ipv4)
+    token = prompt('Pairing token (shown on Foreign server)')
+    src_choice = choose('Candidate Spoof IP List', [
+        ('default', f'Built-in curated Iranian pool ({len(DEFAULT_SPOOF_IPS)} IPs)'),
+        ('custom', 'Enter custom IPv4 list (comma/space separated) or file path'),
+    ], default='1')
+    ips = list(DEFAULT_SPOOF_IPS)
+    if src_choice == 'custom':
+        ips = prompt('IPs or file path', validator=parse_spoof_ips)
+    run_spoof_test('sender', peer_ip=peer_ip, dst_port=dst_port, control_port=control_port, token=token, ips=ips)
+
+
+def _save_spoof_ips(name, ips):
+    d = load(name)
+    if PROFILES.get(d.get('profile'), {}).get('engine') != 'spoof':
+        raise ValueError(f"Tunnel '{name}' is not a spoof-wg tunnel.")
+    d['spoof_ips'] = parse_spoof_ips(ips)
+    folder = ROOT / 'tunnels' / name
+    write(folder / 'spoof-ips.txt', '\n'.join(d['spoof_ips']) + '\n')
+    write(folder / 'pair.json', json.dumps(d, indent=2))
+    if os.geteuid() == 0 and shutil.which('systemctl'):
+        run(['systemctl', 'restart', unit_name(name)], check=False)
+    print(f"Saved {len(d['spoof_ips'])} spoof IPs for '{name}'.")
+    return d['spoof_ips']
+
+
+def spoof_ips_cmd(name, action='list', raw_ips=None):
+    d = load(name)
+    if PROFILES.get(d.get('profile'), {}).get('engine') != 'spoof':
+        raise ValueError(f"Tunnel '{name}' is not a spoof-wg tunnel.")
+    cur = list(d.get('spoof_ips') or DEFAULT_SPOOF_IPS)
+    if action == 'list':
+        print(f"Spoof IPs for '{name}' ({len(cur)}):")
+        for i, ip in enumerate(cur, 1):
+            print(f'  {i:2d}. {ip}')
+        return cur
+    if action == 'add':
+        added = parse_spoof_ips(raw_ips)
+        return _save_spoof_ips(name, cur + added)
+    if action == 'remove':
+        rem = set(parse_spoof_ips(raw_ips))
+        left = [ip for ip in cur if ip not in rem]
+        return _save_spoof_ips(name, left)
+    if action == 'set':
+        return _save_spoof_ips(name, parse_spoof_ips(raw_ips))
+    if action == 'reset':
+        return _save_spoof_ips(name, list(DEFAULT_SPOOF_IPS))
+    raise ValueError(f'Unknown spoof-ips action: {action}')
+
+
+def manage_spoof_ips_wizard(tname):
+    while True:
+        d = load(tname)
+        cur = list(d.get('spoof_ips') or DEFAULT_SPOOF_IPS)
+        try:
+            act = choose(f"Spoof IP List: {tname} ({len(cur)} IPs)", [
+                ('list', 'View Current IP List'),
+                ('add', 'Add IP(s)'),
+                ('remove', 'Remove IP(s)'),
+                ('set', 'Replace Full List (paste IPs or file path)'),
+                ('last', 'Apply Last Spoof Test Recommended IPs'),
+                ('reset', f'Reset to Default Pool ({len(DEFAULT_SPOOF_IPS)} IPs)'),
+            ])
+            if act == 'list':
+                spoof_ips_cmd(tname, 'list')
+            elif act == 'add':
+                ips = prompt('IPs to add (comma/space separated or file path)', validator=parse_spoof_ips)
+                spoof_ips_cmd(tname, 'add', ips)
+            elif act == 'remove':
+                spoof_ips_cmd(tname, 'list')
+                ips = prompt('IPs to remove (comma/space separated)', validator=parse_spoof_ips)
+                spoof_ips_cmd(tname, 'remove', ips)
+            elif act == 'set':
+                ips = prompt('New IP list (comma/space separated or file path)', validator=parse_spoof_ips)
+                spoof_ips_cmd(tname, 'set', ips)
+            elif act == 'last':
+                p = _spoof_last_test_path()
+                if not p.exists():
+                    print(f'  {C_RED}No saved spoof test result found. Run Spoof Feasibility Test first.{C_RST}')
+                else:
+                    rec = json.loads(p.read_text())
+                    if not rec.get('feasible') or not rec.get('best_ips'):
+                        print(f'  {C_RED}Last spoof test had no passing IPs.{C_RST}')
+                    else:
+                        _save_spoof_ips(tname, rec['best_ips'])
+            elif act == 'reset':
+                spoof_ips_cmd(tname, 'reset')
+        except Back:
+            return
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f'  {C_RED}Error: {exc}{C_RST}')
+
+
 def configure_tunnel_wizard():
     state = {}
     step = 0
@@ -1819,7 +2235,7 @@ def configure_tunnel_wizard():
                 step = 2
             elif step == 2:
                 opts = [(k, f"{k} ({v['engine']})") for k, v in CREATE_PROFILES.items()
-                        if state['direction'] != 'reverse' or v['engine'] != 'native']
+                        if state['direction'] != 'reverse' or v['engine'] not in ('native', 'spoof')]
                 res = choose('Select Transport Method (All Transports — or paste tuntunnel:// setup link)', opts, default=state.get('profile', '1'), allow_link=True)
                 if isinstance(res, tuple) and res[0] == '__link__':
                     join(argparse.Namespace(code=res[1], side='abroad', role='auto', name=None, dry_run=False, yes=False))
@@ -1862,8 +2278,15 @@ def configure_tunnel_wizard():
                 state['network'] = net
                 step = 9
             elif step == 9:
-                if PROFILES[state['profile']]['engine'] == 'native':
+                eng = PROFILES[state['profile']]['engine']
+                if eng == 'native':
                     state['carrier'] = 'ipip'
+                elif eng == 'spoof':
+                    if ':' in state['iran_ip'] or ':' in state['abroad_ip']:
+                        print(f'  {C_RED}spoof-wg requires IPv4 server addresses.{C_RST}')
+                        step = 5
+                        continue
+                    state['carrier'] = 'wg'
                 else:
                     carrier = choose('Private Overlay Carrier', [
                         ('none', 'None (Direct over server IPs)'),
@@ -1878,10 +2301,55 @@ def configure_tunnel_wizard():
                     state['carrier'] = carrier
                 step = 10
             elif step == 10:
-                subnet = state.get('subnet', '10.203.88.0/30')
+                profile = PROFILES[state['profile']]
+                subnet = state.get('subnet', '10.78.0.0/30' if profile['engine'] == 'spoof' else '10.203.88.0/30')
                 link_id = state.get('link_id', '100')
                 vxlan_port = state.get('vxlan_port', '4789')
-                if state['carrier'] != 'none':
+                spoof_ips, spoof_send, spoof_recv, spoof_port = None, 'tcp', 'udp', 443
+                if profile['engine'] == 'spoof':
+                    rec = None
+                    if prompt('Run Spoof Feasibility & Best IP/Route Test first? [Y/n]', 'y').lower() in ('y', 'yes'):
+                        tok = prompt('Foreign receiver pairing token (start `tuntunnel spoof-test --role receiver` on Foreign first)')
+                        cport = prompt('Pairing control TCP port', '18090', validator=port)
+                        cand_mode = choose('Candidate IP List for Test', [
+                            ('default', f'Built-in curated pool ({len(DEFAULT_SPOOF_IPS)} IPs)'),
+                            ('custom', 'Custom IP list (comma/space separated or file path)'),
+                        ], default='1')
+                        cand_ips = list(DEFAULT_SPOOF_IPS) if cand_mode == 'default' else prompt('IPs or file path', validator=parse_spoof_ips)
+                        rec = run_spoof_test('sender', peer_ip=state['abroad_ip'], dst_port=state['tunnel_port'],
+                                             control_port=cport, token=tok, ips=cand_ips)
+                        if not rec.get('feasible'):
+                            if prompt('Spoofing appears blocked on this path. Continue anyway? [y/N]', 'n').lower() not in ('y', 'yes'):
+                                return
+                    elif _spoof_last_test_path().exists():
+                        try:
+                            saved_rec = json.loads(_spoof_last_test_path().read_text())
+                            if saved_rec.get('feasible') and saved_rec.get('best_ips'):
+                                rec = saved_rec
+                        except Exception:
+                            pass
+                    def_send = (rec or {}).get('best_send') or state.get('spoof_send', 'tcp')
+                    def_recv = (rec or {}).get('best_recv') or state.get('spoof_recv', 'udp')
+                    spoof_send = choose('Spoof Send Transport (Iran -> Foreign)', [('tcp', 'TCP (recommended)'), ('icmp', 'ICMP'), ('udp', 'UDP')], default=def_send)
+                    spoof_recv = choose('Spoof Return Transport (Foreign -> Iran)', [('udp', 'UDP (recommended)'), ('tcp', 'TCP'), ('icmp', 'ICMP')], default=def_recv)
+                    ip_opts = []
+                    if rec and rec.get('best_ips'):
+                        ip_opts.append(('rec', f"Use tested recommended IPs ({len(rec['best_ips'])} IPs)"))
+                    ip_opts += [
+                        ('default', f'Use built-in curated pool ({len(DEFAULT_SPOOF_IPS)} IPs)'),
+                        ('custom', 'Enter custom IPv4 list (comma/space separated) or file path'),
+                    ]
+                    ip_mode = choose('Spoof IP List', ip_opts, default='1')
+                    if ip_mode == 'rec':
+                        spoof_ips = rec['best_ips']
+                    elif ip_mode == 'default':
+                        spoof_ips = list(DEFAULT_SPOOF_IPS)
+                    else:
+                        spoof_ips = prompt('Spoof IPs or file path', validator=parse_spoof_ips)
+                    spoof_port = prompt('Spoofed source port', state.get('spoof_port', '443'), validator=port)
+                    subnet = prompt('WireGuard private /30 subnet', subnet, validator=valid_subnet)
+                    state.update(subnet=subnet, spoof_send=spoof_send, spoof_recv=spoof_recv, spoof_port=spoof_port)
+                elif state['carrier'] != 'none':
                     subnet = prompt('Private /30 subnet', subnet, validator=valid_subnet)
                     state['subnet'] = subnet
                     if state['carrier'] != 'ipip':
@@ -1890,7 +2358,6 @@ def configure_tunnel_wizard():
                     if state['carrier'] == 'vxlan':
                         vxlan_port = prompt('VXLAN UDP port', vxlan_port, validator=port)
                         state['vxlan_port'] = vxlan_port
-                profile = PROFILES[state['profile']]
                 cdn = None
                 if state['carrier'] == 'none' and profile['engine'] == 'tuntunnel-core' and profile['transport'] in CORE_WS:
                     if prompt('Use a WebSocket CDN? [y/N]', 'y' if state.get('cdn') else 'n').lower() in ('y', 'yes'):
@@ -1909,7 +2376,9 @@ def configure_tunnel_wizard():
                     iran_ip=state['iran_ip'], abroad_ip=state['abroad_ip'], tunnel_port=state['tunnel_port'],
                     maps=state['raw_maps'], network=state['network'], target='127.0.0.1', entry_bind='0.0.0.0',
                     pool=48, carrier=state['carrier'], subnet=subnet, link_id=link_id, vxlan_port=vxlan_port, cdn=cdn,
-                    proxy_protocol=pp, side=state['side'], role='auto', dry_run=False, yes=False
+                    proxy_protocol=pp, spoof_ips=spoof_ips, spoof_ip_file=None,
+                    spoof_send=spoof_send, spoof_recv=spoof_recv, spoof_port=spoof_port,
+                    side=state['side'], role='auto', dry_run=False, yes=False
                 ))
                 return
         except Back:
@@ -2382,8 +2851,12 @@ def single_tunnel_menu(tname):
         try:
             d = load(tname)
             st = subprocess.run(['systemctl', 'is-active', unit_name(tname)], capture_output=True, text=True, check=False).stdout.strip() or 'inactive'
-            act = choose(f"Tunnel: {tname} [{d['profile']} | {d.get('direction','direct')} | {st}]", [
+            opts = [
                 ('edit', 'Edit (ports, transport, direction, IPs, pool)'),
+            ]
+            if PROFILES.get(d['profile'], {}).get('engine') == 'spoof':
+                opts.append(('spoof_ips', f"Manage Spoof IP List ({len(d.get('spoof_ips', []))} IPs — View/Add/Remove/Replace)"))
+            opts += [
                 ('start', 'Start service'),
                 ('stop', 'Stop service'),
                 ('restart', 'Restart service'),
@@ -2392,9 +2865,12 @@ def single_tunnel_menu(tname):
                 ('health', 'Health Check & Auto-Fix'),
                 ('test', 'Link Test (ICMP + TCP latency)'),
                 ('delete', 'Delete tunnel permanently'),
-            ])
+            ]
+            act = choose(f"Tunnel: {tname} [{d['profile']} | {d.get('direction','direct')} | {st}]", opts)
             if act == 'edit':
                 edit_tunnel(tname)
+            elif act == 'spoof_ips':
+                manage_spoof_ips_wizard(tname)
             elif act in ('start', 'stop', 'restart'):
                 manage(act, tname)
             elif act == 'logs':
@@ -2628,6 +3104,7 @@ def wizard():
             choice = choose('Main Menu', [
                 ('bench', f'Find Best Tunnel Method  {B_SOFT}(Auto-Benchmark All Transports){C_RST}'),
                 ('config', 'Install / Configure Tunnel'),
+                ('spoof_test', f'Spoof Tunnel Test  {B_SOFT}(Feasibility & Best Route/IP){C_RST}'),
                 ('network', f'Create Private Network  {B_SOFT}(GRE / GRETAP / VXLAN / IPIP){C_RST}'),
                 ('manage', f'Tunnel Management  {B_SOFT}({t_cnt} configured){C_RST}'),
                 ('update', 'Update TunTunnel'),
@@ -2643,6 +3120,8 @@ def wizard():
                 find_best_tunnel_wizard()
             elif choice == 'config':
                 configure_tunnel_wizard()
+            elif choice == 'spoof_test':
+                spoof_test_wizard()
             elif choice == 'network':
                 create_network_wizard()
             elif choice == 'manage':
@@ -2736,6 +3215,11 @@ def parser():
     c.add_argument('--link-id', type=int, default=100)
     c.add_argument('--vxlan-port', type=lambda v: port(v, 'VXLAN port'), default=4789)
     c.add_argument('--proxy-protocol', default='off', choices=['off', 'v1', 'v2'], help='Optional Proxy Protocol header (off, v1, v2)')
+    c.add_argument('--spoof-ips', help='Comma/space-separated IPv4 spoof list for spoof-wg')
+    c.add_argument('--spoof-ip-file', help='Path to file with one IPv4 per line for spoof-wg')
+    c.add_argument('--spoof-send', default='tcp', choices=list(SPOOF_TRANSPORTS))
+    c.add_argument('--spoof-recv', default='udp', choices=list(SPOOF_TRANSPORTS))
+    c.add_argument('--spoof-port', type=lambda v: port(v, 'Spoof source port'), default=443)
     c.add_argument('--dry-run', action='store_true')
     c.add_argument('-y', '--yes', action='store_true')
     j = sub.add_parser('join', help='Join peer server using tuntunnel:// or TE1 connection code')
@@ -2768,6 +3252,21 @@ def parser():
     ar = sub.add_parser('auto-refresh', help='Configure periodic restart timer')
     ar.add_argument('--hours', type=int)
     ar.add_argument('--off', action='store_true')
+    st = sub.add_parser('spoof-test', help='Test spoof feasibility and recommend best route and IPs')
+    st.add_argument('--role', choices=['sender', 'receiver'], required=True)
+    st.add_argument('--peer-ip', help='Foreign server IPv4 (sender mode)')
+    st.add_argument('--port', type=lambda v: port(v, 'Spoof test port'), default=8090)
+    st.add_argument('--control-port', type=lambda v: port(v, 'Control port'), default=18090)
+    st.add_argument('--token', help='Pairing token printed on receiver')
+    st.add_argument('--ips', help='Comma/space-separated IPv4 list')
+    st.add_argument('--ip-file', help='Path to IPv4 list file')
+    st.add_argument('--packet-count', type=int, default=10)
+    st.add_argument('--max-loss', type=float, default=20.0)
+    st.add_argument('--timeout', type=int, default=10)
+    si = sub.add_parser('spoof-ips', help='Manage spoof IP list for a spoof-wg tunnel')
+    si.add_argument('name')
+    si.add_argument('action', nargs='?', default='list', choices=['list', 'add', 'remove', 'set', 'reset'])
+    si.add_argument('ips', nargs='*')
     for name in ('list', 'restart-all', 'update'):
         sub.add_parser(name)
     for name in ('status', 'health', 'metrics'):
@@ -2795,6 +3294,12 @@ def main():
         edit_tunnel(args.name, args)
     elif args.command == 'auto-refresh':
         auto_refresh(hours=args.hours, off=args.off)
+    elif args.command == 'spoof-test':
+        run_spoof_test(args.role, peer_ip=args.peer_ip, dst_port=args.port, control_port=args.control_port,
+                       token=args.token, ips=args.ip_file or args.ips, packet_count=args.packet_count,
+                       max_loss=args.max_loss, timeout=args.timeout)
+    elif args.command == 'spoof-ips':
+        spoof_ips_cmd(args.name, args.action, ' '.join(args.ips) if args.ips else None)
     elif args.command in ('link-up', 'link-down'):
         root_required()
         data = load(args.name)
