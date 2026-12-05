@@ -40,8 +40,9 @@ type config struct {
 	Cert      string    `json:"cert,omitempty"` // secure transports, listening side
 	Key       string    `json:"key,omitempty"`
 	Pin       string    `json:"pin,omitempty"` // secure transports, dialing side: hex sha256 of server cert
-	Pool      int       `json:"pool,omitempty"`
-	Maps      []mapping `json:"maps"`
+	Pool          int       `json:"pool,omitempty"`
+	ProxyProtocol string    `json:"proxy_protocol,omitempty"`
+	Maps          []mapping `json:"maps"`
 }
 
 type bound struct {
@@ -58,16 +59,24 @@ const (
 )
 
 func (c config) validate() error {
-	if c.Mode != "direct" && c.Mode != "reverse" {
-		return errors.New("mode must be direct or reverse")
+	switch c.ProxyProtocol {
+	case "", "off", "v1", "v2":
+	default:
+		return fmt.Errorf("invalid proxy_protocol %q", c.ProxyProtocol)
 	}
-	if len(c.Token) < 16 {
+	if c.Mode != "direct" && c.Mode != "reverse" && c.Mode != "pp" {
+		return errors.New("mode must be direct, reverse, or pp")
+	}
+	if c.Mode == "pp" && c.ProxyProtocol != "v1" && c.ProxyProtocol != "v2" {
+		return errors.New("pp mode requires proxy_protocol v1 or v2")
+	}
+	if c.Mode != "pp" && len(c.Token) < 16 {
 		return errors.New("token must be at least 16 bytes")
 	}
 	if len(c.Maps) == 0 {
 		return errors.New("at least one mapping required")
 	}
-	if c.Connect && c.Peer == "" || !c.Connect && c.Listen == "" {
+	if c.Mode != "pp" && (c.Connect && c.Peer == "" || !c.Connect && c.Listen == "") {
 		return errors.New("client needs peer, server needs listen")
 	}
 	for _, m := range c.Maps {
@@ -351,12 +360,75 @@ func (n *node) openEntry(idx uint32) (net.Conn, error) {
 	}
 }
 
+func proxyHeader(proto string, src, dst net.Addr) ([]byte, error) {
+	sa, ok1 := src.(*net.TCPAddr)
+	da, ok2 := dst.(*net.TCPAddr)
+	if !ok1 || !ok2 {
+		return nil, errors.New("proxy protocol requires TCP addresses")
+	}
+	sip, dip := sa.IP, da.IP
+	if s4, d4 := sip.To4(), dip.To4(); s4 != nil && d4 != nil {
+		sip, dip = s4, d4
+	} else {
+		sip, dip = sip.To16(), dip.To16()
+	}
+	if proto == "v1" {
+		fam := "TCP6"
+		if len(sip) == 4 {
+			fam = "TCP4"
+		}
+		return []byte(fmt.Sprintf("PROXY %s %s %s %d %d\r\n", fam, sip, dip, sa.Port, da.Port)), nil
+	}
+	if proto != "v2" {
+		return nil, fmt.Errorf("unsupported proxy protocol %q", proto)
+	}
+	sig := []byte{0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21}
+	if len(sip) == 4 {
+		buf := make([]byte, 28)
+		copy(buf, sig)
+		buf[13] = 0x11
+		binary.BigEndian.PutUint16(buf[14:16], 12)
+		copy(buf[16:20], sip)
+		copy(buf[20:24], dip)
+		binary.BigEndian.PutUint16(buf[24:26], uint16(sa.Port))
+		binary.BigEndian.PutUint16(buf[26:28], uint16(da.Port))
+		return buf, nil
+	}
+	buf := make([]byte, 52)
+	copy(buf, sig)
+	buf[13] = 0x21
+	binary.BigEndian.PutUint16(buf[14:16], 36)
+	copy(buf[16:32], sip)
+	copy(buf[32:48], dip)
+	binary.BigEndian.PutUint16(buf[48:50], uint16(sa.Port))
+	binary.BigEndian.PutUint16(buf[50:52], uint16(da.Port))
+	return buf, nil
+}
+
 func (n *node) tcpEntry(idx uint32, c net.Conn) {
 	p, err := n.openEntry(idx)
 	if err != nil {
 		log.Printf("peer: %v", err)
 		c.Close()
 		return
+	}
+	if n.cfg.ProxyProtocol == "v1" || n.cfg.ProxyProtocol == "v2" {
+		hdr, err := proxyHeader(n.cfg.ProxyProtocol, c.RemoteAddr(), c.LocalAddr())
+		if err != nil {
+			log.Printf("proxy header: %v", err)
+			p.Close()
+			c.Close()
+			return
+		}
+		p.SetWriteDeadline(time.Now().Add(dialWait))
+		_, err = p.Write(hdr)
+		p.SetWriteDeadline(time.Time{})
+		if err != nil {
+			log.Printf("proxy header write: %v", err)
+			p.Close()
+			c.Close()
+			return
+		}
 	}
 	splice(c, p)
 }
@@ -428,12 +500,125 @@ func (n *node) pingLoop() {
 	}
 }
 
+func (n *node) ppEntry(target, proto string, c net.Conn) {
+	t, err := (&net.Dialer{Timeout: dialWait}).DialContext(n.ctx, "tcp", target)
+	if err != nil {
+		log.Printf("pp target: %v", err)
+		c.Close()
+		return
+	}
+	hdr, err := proxyHeader(proto, c.RemoteAddr(), c.LocalAddr())
+	if err != nil {
+		log.Printf("proxy header: %v", err)
+		t.Close()
+		c.Close()
+		return
+	}
+	t.SetWriteDeadline(time.Now().Add(dialWait))
+	_, err = t.Write(hdr)
+	t.SetWriteDeadline(time.Time{})
+	if err != nil {
+		log.Printf("proxy header write: %v", err)
+		t.Close()
+		c.Close()
+		return
+	}
+	splice(c, t)
+}
+
+func (n *node) ppUDP(l net.PacketConn, target string) {
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		var mu sync.Mutex
+		sessions := map[string]net.Conn{}
+		buf := make([]byte, 65535)
+		for {
+			size, src, err := l.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			key := src.String()
+			mu.Lock()
+			up := sessions[key]
+			if up == nil && len(sessions) < 128 {
+				if c, derr := (&net.Dialer{Timeout: dialWait}).DialContext(n.ctx, "udp", target); derr == nil {
+					up = c
+					sessions[key] = c
+					n.track(c)
+					n.wg.Add(1)
+					go func(c net.Conn, src net.Addr, key string) {
+						defer n.wg.Done()
+						defer func() { mu.Lock(); delete(sessions, key); mu.Unlock(); c.Close() }()
+						rbuf := make([]byte, 65535)
+						for {
+							c.SetReadDeadline(time.Now().Add(60 * time.Second))
+							rn, rerr := c.Read(rbuf)
+							if rerr != nil {
+								return
+							}
+							if _, werr := l.WriteTo(rbuf[:rn], src); werr != nil {
+								return
+							}
+						}
+					}(c, src, key)
+				}
+			}
+			mu.Unlock()
+			if up != nil {
+				up.SetWriteDeadline(time.Now().Add(dialWait))
+				up.Write(buf[:size])
+			}
+		}
+	}()
+}
+
 func run(ctx context.Context, cfg config, ready chan<- bound) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if cfg.Mode == "pp" {
+		n := &node{cfg: cfg, ctx: ctx}
+		var b bound
+		defer func() {
+			cancel()
+			n.mu.Lock()
+			for _, c := range n.closers {
+				c.Close()
+			}
+			n.mu.Unlock()
+			n.wg.Wait()
+		}()
+		for _, m := range cfg.Maps {
+			addr, target := m.Entry, m.Target
+			if m.Network != "udp" {
+				l, err := net.Listen("tcp", addr)
+				if err != nil {
+					return err
+				}
+				n.track(l)
+				addr = l.Addr().String()
+				n.serve(l, func(c net.Conn) { n.ppEntry(target, cfg.ProxyProtocol, c) })
+			}
+			if m.Network == "udp" || m.Network == "both" {
+				l, err := net.ListenPacket("udp", addr)
+				if err != nil {
+					return err
+				}
+				n.track(l)
+				addr = l.LocalAddr().String()
+				n.ppUDP(l, target)
+			}
+			b.Entries = append(b.Entries, addr)
+		}
+		if ready != nil {
+			ready <- b
+		}
+		<-ctx.Done()
+		return nil
+	}
 	car, err := newCarrier(cfg)
 	if err != nil {
 		return err
@@ -519,13 +704,14 @@ func main() {
 	check := flag.String("check", "", "validate config JSON and exit")
 	cdnSupport := flag.Bool("cdn-support", false, "check CDN support and exit")
 	udpSupport := flag.Bool("udp-support", false, "check UDP mapping support and exit")
+	ppSupport := flag.Bool("proxy-protocol-support", false, "check Proxy Protocol support and exit")
 	flag.Parse()
-	if *cdnSupport || *udpSupport {
+	if *cdnSupport || *udpSupport || *ppSupport {
 		return
 	}
 	if *check != "" {
 		cfg, err := load(*check)
-		if err == nil {
+		if err == nil && cfg.Mode != "pp" {
 			_, err = newCarrier(cfg)
 		}
 		if err != nil {

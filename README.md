@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v2.8.0 release notes](docs/v2.8.0.md)
+[English](README.md) | [فارسی](README.fa.md) | [v2.8.1 release notes](docs/v2.8.1.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -26,14 +26,14 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 | --- | --- |
 | Find Best Tunnel Method | Compare available tunnel transports between two servers. |
 | Install / Configure Tunnel | Create a tunnel or join using a setup link. |
-| Create Private Network | Create GRE, VXLAN, or IPIP networks; list and delete networks tracked by this script. |
+| Create Private Network | Create GRE, GRETAP, VXLAN, or IPIP networks; list and delete networks tracked by this script. |
 | Tunnel Management | View and manage configured tunnels. |
-| Update TunTunnel | Install the latest GitHub release after SHA256 and syntax checks; keep settings and running tunnels unchanged. |
+| Update TunTunnel | Install the latest or a chosen release (`Latest version` / `Manual version`) after SHA256 and syntax checks; keep settings and running tunnels unchanged. |
 | Uninstall | Confirm removal of TunTunnel from this host after a verified local backup. |
 
 ### Private network management (option 3)
 
-- Options 1–3 create GRE, VXLAN, or IPIP networks.
+- Options 1–4 create GRE, GRETAP, VXLAN, or IPIP networks (IPv4 endpoints required).
 - **List Networks** shows saved names, types, interfaces, subnets, and whether each interface is present on this host.
 - **Delete Network** asks for confirmation and removes only the selected local network. The peer host is unchanged. Networks used by configured tunnels cannot be deleted here.
 - Applied networks are tracked under `/etc/tunnel-extra/networks/`. Networks created before tracking was added are not included; unrelated interfaces are never imported automatically.
@@ -118,8 +118,8 @@ Review downloaded scripts before running them as root. Only use a repository and
 1. Install TunTunnel on both servers and open `tuntunnel` on the first server.
 2. Choose **Install / Configure Tunnel** and select the server location.
 3. Choose direct or reverse direction and a transport profile.
-4. Enter the tunnel name, both server IPs, the tunnel port, and mappings such as `443=443`.
-5. Choose no private carrier, or configure GRE, VXLAN, or IPIP and the requested network settings.
+4. Enter the tunnel name, both server IPs, the tunnel port, protocol (`tcp`, `both`, or `udp` where supported), and mappings such as `443=443`.
+5. Choose no private carrier, or configure GRE, GRETAP, VXLAN, or IPIP and the requested network settings. Optionally enable WebSocket CDN (`wss://host/path`) on native WS profiles or Proxy Protocol (`off`, `v2`, `v1`) to forward real client IPs to the backend.
 6. Review the generated configuration and confirm. Save the generated setup link securely.
 7. On the other server open **Install / Configure Tunnel**, select its location, and paste the setup link. Review and confirm.
 8. Open **Tunnel Management** on each server and check status and health. Test the mapped service end to end.
@@ -128,7 +128,7 @@ A setup link can contain sensitive connection material. Never publish it or shar
 
 ## Supported Transports & Engines
 
-New tunnels use the native `tt-*` profiles for `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux`. Equivalent Backhaul, BackPack and Kariz profiles are hidden from new-tunnel creation only; the benchmark still measures them and existing links still resolve. Run `tuntunnel create --help` for current creation choices. See [v2.8.2 release notes](docs/v2.8.2.md) for CDN setup and GRETAP.
+New tunnels use the native `tt-*` profiles for `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux` (carrying TCP, UDP, or both via `tuntunnel-core`, with optional `--cdn wss://HOST/PATH` for WebSocket). Equivalent Backhaul, BackPack and Kariz profiles are hidden from new-tunnel creation only; the benchmark still measures them and existing links still resolve. Optional **Proxy Protocol** (`--proxy-protocol off|v1|v2`) is available across all non-native tunnel transports. Run `tuntunnel create --help` for current creation choices. See [v2.8.1 release notes](docs/v2.8.1.md) for full details.
 
 TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups across all stable engines. Reverse-only engines (Backhaul, Rathole, BackPack) seamlessly run in Direct mode via the supervised `tuntunnel-core` stream bridge.
 

@@ -39,7 +39,8 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '2.8.0'
+VERSION = '2.8.1'
+PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 
 BANNER = (
     f'{B_DEEP}    ______            ______                      __{C_RST}\n'
@@ -244,7 +245,7 @@ def next_free_port(base, forbidden):
     return p
 
 
-def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', subnet='10.203.88.0/30', direction=None, adapter_port=None, link_id=None, vxlan_port=4789):
+def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', subnet='10.203.88.0/30', direction=None, adapter_port=None, link_id=None, vxlan_port=4789, proxy_protocol='off'):
     if profile not in PROFILES:
         raise ValueError('Unknown transport profile.')
     engine = PROFILES[profile]['engine']
@@ -267,6 +268,7 @@ def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', sub
         carrier=carrier, subnet=subnet,
         link_id=link_id or (int.from_bytes(hashlib.sha256(name.encode()).digest()[:3], 'big') % 16000000 + 100),
         vxlan_port=vxlan_port or 4789, pool=48, server_name='tunnel-extra.local', certificate='',
+        proxy_protocol=proxy_protocol or 'off',
     )
     validate(data)
     return data
@@ -365,6 +367,13 @@ def validate(d):
             raise ValueError('Xray secret must be a UUID.') from exc
     if d.get('adapter_port') == d['port'] or any(m['entry'] == d['port'] for m in d['maps']):
         raise ValueError('Tunnel, adapter and entry listeners must use distinct ports.')
+    pp = d.get('proxy_protocol', 'off')
+    if pp not in PROXY_PROTOCOLS:
+        raise ValueError('Proxy protocol must be off, v1, or v2.')
+    if pp != 'off' and p['engine'] == 'native':
+        raise ValueError('native-ipip is a kernel L3 tunnel and does not support Proxy Protocol.')
+    if pp != 'off' and all(m.get('network') == 'udp' for m in d['maps']):
+        raise ValueError('Proxy Protocol requires TCP mappings (select tcp or both).')
 
 
 def encode_code(d):
@@ -779,20 +788,21 @@ def make_config(d, role, directory):
                      network=m['network']) for m in d['maps']]
         tr = p['transport']
         pool = d.get('pool', 16) if 'mux' in tr else 0
+        pp_kw = {'proxy_protocol': d['proxy_protocol']} if d.get('proxy_protocol', 'off') != 'off' else {}
         if d.get('cdn'):
             ws_path = cdn_url(d['cdn']).path
             if role == 'server':
                 return dict(listen=endpoint('127.0.0.1', d['port']), connect=False, mode=direction,
                             transport='wsmux' if 'mux' in tr else 'ws', ws_path=ws_path,
-                            pool=pool, token=token, maps=maps)
+                            pool=pool, token=token, maps=maps, **pp_kw)
             return dict(peer=endpoint(remote, d['port']), connect=True, mode=direction, transport=tr,
-                        cdn=d['cdn'], ws_path=ws_path, pool=pool, token=token, maps=maps)
+                        cdn=d['cdn'], ws_path=ws_path, pool=pool, token=token, maps=maps, **pp_kw)
         if role == 'server':
-            cfg = dict(listen=endpoint(listen, d['port']), connect=False, mode=direction, transport=tr, pool=pool, token=token, maps=maps)
+            cfg = dict(listen=endpoint(listen, d['port']), connect=False, mode=direction, transport=tr, pool=pool, token=token, maps=maps, **pp_kw)
             if tr in ('wss', 'wssmux'):
                 cfg['cert'], cfg['key'] = cert, key
             return cfg
-        cfg = dict(peer=endpoint(remote, d['port']), connect=True, mode=direction, transport=tr, pool=pool, token=token, maps=maps)
+        cfg = dict(peer=endpoint(remote, d['port']), connect=True, mode=direction, transport=tr, pool=pool, token=token, maps=maps, **pp_kw)
         if tr in ('wss', 'wssmux'):
             der = base64.b64decode(''.join(ln for ln in d['certificate'].splitlines() if not ln.startswith('-----')))
             cfg['pin'] = hashlib.sha256(der).hexdigest()
@@ -849,10 +859,11 @@ def core_wrapped_bundle(d, role, directory):
     engine_item = dict(engine=PROFILES[d['profile']]['engine'], name=f'{role}.{suffix}', config=make_config(inner, role, directory))
     token = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + d['secret']).encode()).digest()).decode()
     maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(d['target'], m['target'])) for m in d['maps']]
+    pp_kw = {'proxy_protocol': d['proxy_protocol']} if d.get('proxy_protocol', 'off') != 'off' else {}
     if role == 'client':  # Iran: entries + core listener reached only through the engine
-        core = dict(listen=endpoint('127.0.0.1', cp), connect=False, mode='reverse', token=token, maps=maps)
+        core = dict(listen=endpoint('127.0.0.1', cp), connect=False, mode='reverse', token=token, maps=maps, **pp_kw)
     else:  # abroad: core dials the engine-exposed loopback port, serves targets
-        core = dict(peer=endpoint('127.0.0.1', ap), connect=True, mode='reverse', token=token, maps=maps)
+        core = dict(peer=endpoint('127.0.0.1', ap), connect=True, mode='reverse', token=token, maps=maps, **pp_kw)
     return [engine_item, dict(engine='tuntunnel-core', name='core.json', config=core)]
 
 
@@ -864,6 +875,21 @@ def config_bundle(d, role, directory):
         return []
     if engine in CORE_WRAPPED and direction_for(d) == 'direct':
         return core_wrapped_bundle(d, role, directory)
+    pp = d.get('proxy_protocol', 'off')
+    if pp != 'off' and engine != 'tuntunnel-core' and side_for(d, role) == 'iran':
+        forbidden = {d['port'], d.get('adapter_port', d['port'] + 1)} | {m['entry'] for m in d['maps']} | {m['target'] for m in d['maps']}
+        inner_maps, pp_maps = [], []
+        base = 21000
+        for m in d['maps']:
+            internal = next_free_port(base, forbidden)
+            forbidden.add(internal)
+            base = internal
+            inner_maps.append(dict(m, entry=internal))
+            pp_maps.append(dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint('127.0.0.1', internal), network=m['network']))
+        inner_d = dict(d, entry_bind='127.0.0.1', maps=inner_maps, proxy_protocol='off')
+        return config_bundle(inner_d, role, directory) + [
+            dict(engine='tuntunnel-core', name='pp.json', config=dict(mode='pp', proxy_protocol=pp, maps=pp_maps))
+        ]
     if not needs_adapter(d):
         suffix = 'toml' if engine in ('kariz', 'backhaul', 'rathole') else 'json'
         cfg = reliable_dtls_config(d, role, directory) if engine == 'gost' and p['transport'] == 'relay+dtls' else make_config(d, role, directory)
@@ -1026,16 +1052,17 @@ def _link_action(d, role, up):
                      '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
 
 
-def core_binary(require_cdn=False, require_udp=False):
+def core_binary(require_cdn=False, require_udp=False, require_pp=False):
     """tuntunnel-core: local build first, else the checksummed asset of this tuntunnel release."""
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
     if not arch:
         raise RuntimeError('Unsupported CPU architecture.')
-    flags = [flag for required, flag in ((require_cdn, '-cdn-support'), (require_udp, '-udp-support')) if required]
+    flags = [flag for required, flag in ((require_cdn, '-cdn-support'), (require_udp, '-udp-support'),
+                                         (require_pp, '-proxy-protocol-support')) if required]
     def supported(path):
         return path.is_file() and os.access(path, os.X_OK) and all(
             run([str(path), flag], check=False, timeout=5).returncode == 0 for flag in flags)
-    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '')
+    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '')
     target = BIN / f'tuntunnel-core-{VERSION}{suffix}'
     for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
                  _self_path().parent / '.tools' / 'tuntunnel-core', target):
@@ -1277,7 +1304,8 @@ def stage_bundle(d, role, directory):
     for item in config_bundle(d, role, directory):
         if item['engine'] == 'tuntunnel-core':
             binary = core_binary(require_cdn=bool(d.get('cdn')),
-                                 require_udp=any(m.get('network') in ('udp', 'both') for m in item['config']['maps']))
+                                 require_udp=any(m.get('network') in ('udp', 'both') for m in item['config']['maps']),
+                                 require_pp=item['config'].get('proxy_protocol', 'off') in ('v1', 'v2'))
         else:
             binary = download_engine(item['engine'], pin=item.get('pin'))
         primary = primary or binary
@@ -1530,7 +1558,8 @@ def show(d, role):
     peer_label = 'Kharej (Abroad Server)' if peer_side == 'abroad' else 'Iran Server'
     link = setup_link(d)
     print(f"\nTunnel: {d['name']} | Profile: {d['profile']} ({PROFILES[d['profile']]['engine']}) | Direction: {direction} | Role: {role}")
-    print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']}")
+    pp_txt = f" | Proxy Protocol: {d['proxy_protocol']}" if d.get('proxy_protocol', 'off') != 'off' else ''
+    print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']}{pp_txt}")
     for m in d['maps']:
         print(f"Forward: {d['entry_bind']}:{m['entry']} -> {d['target']}:{m['target']} ({m['network']})")
     print(f'Service: {unit_name(d["name"])} (active)')
@@ -1552,13 +1581,16 @@ def create(args):
     if args.iran_ip == args.abroad_ip and not ipaddress.ip_address(args.iran_ip).is_loopback:
         raise ValueError('Iran IP and Foreign IP must not be identical.')
     eng = CREATE_PROFILES[args.profile]['engine']
-    maps = parse_maps(args.maps, 'tcp' if eng == 'tuntunnel-core' else args.network)
     direction = getattr(args, 'direction', None)
+    eff_dir = direction or profile_direction(args.profile)
+    net = 'tcp' if (eng == 'backhaul' or (eng in CORE_WRAPPED and eff_dir == 'direct')) else args.network
+    maps = parse_maps(args.maps, net)
     carrier = 'ipip' if eng == 'native' and args.carrier == 'none' else args.carrier
     data = new_pair(args.name, args.profile, args.iran_ip, args.abroad_ip, args.tunnel_port, maps,
-                    carrier=carrier, subnet=args.subnet, direction=direction)
+                    carrier=carrier, subnet=args.subnet, direction=direction,
+                    proxy_protocol=getattr(args, 'proxy_protocol', 'off') or 'off')
     for field in ('entry_bind', 'target', 'server_name', 'camouflage', 'cdn', 'pool', 'mtu', 'link_id', 'vxlan_port',
-                  'adapter_port', 'iran_private', 'abroad_private'):
+                  'adapter_port', 'iran_private', 'abroad_private', 'proxy_protocol'):
         value = getattr(args, field, None)
         if value is not None:
             data[field] = value
@@ -1712,6 +1744,13 @@ def valid_ip(val):
     return str(ipaddress.ip_address(val.strip()))
 
 
+def valid_ipv4(val):
+    ip = ipaddress.ip_address(val.strip())
+    if ip.version != 4 or ip.is_unspecified or ip.is_multicast:
+        raise ValueError('A valid unicast IPv4 address is required.')
+    return str(ip)
+
+
 def valid_subnet(val):
     net = ipaddress.ip_network(val.strip(), strict=False)
     if net.version != 4 or net.prefixlen > 30 or not net.is_private:
@@ -1781,30 +1820,20 @@ def configure_tunnel_wizard():
             elif step == 2:
                 opts = [(k, f"{k} ({v['engine']})") for k, v in CREATE_PROFILES.items()
                         if state['direction'] != 'reverse' or v['engine'] != 'native']
-                res = choose('Select Transport Method (All Transports — or paste tuntunnel:// setup link)', opts, default='1', allow_link=True)
+                res = choose('Select Transport Method (All Transports — or paste tuntunnel:// setup link)', opts, default=state.get('profile', '1'), allow_link=True)
                 if isinstance(res, tuple) and res[0] == '__link__':
                     join(argparse.Namespace(code=res[1], side='abroad', role='auto', name=None, dry_run=False, yes=False))
                     return
                 state['profile'] = res
                 step = 4
-            elif step == 3:
-                res = choose('Abroad Server Setup', [
-                    ('join', 'Set up from a link (Paste tuntunnel:// or TE1: link)'),
-                    ('create', 'Manual configuration (Direction, transport, IPs, ports)'),
-                ], default='1', allow_link=True)
-                if isinstance(res, tuple) and res[0] == '__link__':
-                    join(argparse.Namespace(code=res[1], side='abroad', role='auto', name=None, dry_run=False, yes=False))
-                    return
-                state['mode'] = res
-                step = 4 if res == 'join' else 1
             elif step == 4:
                 if state['mode'] == 'join':
-                    code = prompt('Setup Link (tuntunnel://... or TE1:...)')
+                    code = prompt('Setup Link (tuntunnel://... or TE1:...)', validator=lambda v: v if decode_code(v) else v)
                     name = prompt('Local tunnel name (leave default to keep link name)', 'keep')
                     join(argparse.Namespace(code=code, side=state['side'], role='auto',
                                             name=None if name == 'keep' else name, dry_run=False, yes=False))
                     return
-                state['name'] = prompt('Tunnel name', 'main', validator=name_ok)
+                state['name'] = prompt('Tunnel name', state.get('name', 'main'), validator=name_ok)
                 step = 5
             elif step == 5:
                 state['iran_ip'] = prompt('Iran Server IP', state.get('iran_ip'), validator=valid_ip)
@@ -1822,50 +1851,69 @@ def configure_tunnel_wizard():
                 step = 8
             elif step == 8:
                 eng = PROFILES[state['profile']]['engine']
-                net_default = 'tcp' if (eng in ('backhaul', 'tuntunnel-core') or
-                                        eng in CORE_WRAPPED and state['direction'] == 'direct') else 'both'
-                raw_maps = prompt('Port mappings (entry=target, e.g. 443=443,2053=2053)', state.get('raw_maps', '443=443'))
-                parse_maps(raw_maps, net_default)
+                if eng == 'backhaul' or (eng in CORE_WRAPPED and state['direction'] == 'direct'):
+                    net = 'tcp'
+                else:
+                    net_default = state.get('network', 'tcp' if eng == 'tuntunnel-core' else 'both')
+                    net = choose('Forwarded Protocol', [('tcp', 'TCP only'), ('both', 'TCP + UDP'), ('udp', 'UDP only')], default=net_default)
+                raw_maps = prompt('Port mappings (entry=target, e.g. 443=443,2053=2053)', state.get('raw_maps', '443=443'),
+                                  validator=lambda v: v if parse_maps(v, net) else v)
                 state['raw_maps'] = raw_maps
-                state['network'] = net_default
+                state['network'] = net
                 step = 9
             elif step == 9:
                 if PROFILES[state['profile']]['engine'] == 'native':
                     state['carrier'] = 'ipip'
                 else:
-                    state['carrier'] = choose('Private Overlay Carrier', [
+                    carrier = choose('Private Overlay Carrier', [
                         ('none', 'None (Direct over server IPs)'),
                         ('gre', 'GRE Private Network'),
                         ('gretap', 'GRETAP Ethernet Network'),
                         ('vxlan', 'VXLAN Private Network'),
                         ('ipip', 'IPIP Private Network'),
-                    ], default='1')
+                    ], default=state.get('carrier', 'none'))
+                    if carrier != 'none' and (':' in state['iran_ip'] or ':' in state['abroad_ip']):
+                        print(f'  {C_RED}Overlay carriers require IPv4 server addresses.{C_RST}')
+                        continue
+                    state['carrier'] = carrier
                 step = 10
             elif step == 10:
-                subnet = '10.203.88.0/30'
-                link_id = 100
-                vxlan_port = 4789
+                subnet = state.get('subnet', '10.203.88.0/30')
+                link_id = state.get('link_id', '100')
+                vxlan_port = state.get('vxlan_port', '4789')
                 if state['carrier'] != 'none':
-                    subnet = prompt('Private /30 subnet', '10.203.88.0/30', validator=valid_subnet)
+                    subnet = prompt('Private /30 subnet', subnet, validator=valid_subnet)
+                    state['subnet'] = subnet
                     if state['carrier'] != 'ipip':
-                        link_id = prompt('GRE key / VXLAN VNI', '100', validator=valid_link_id)
+                        link_id = prompt('GRE key / VXLAN VNI', link_id, validator=valid_link_id)
+                        state['link_id'] = link_id
                     if state['carrier'] == 'vxlan':
-                        vxlan_port = prompt('VXLAN UDP port', '4789', validator=port)
+                        vxlan_port = prompt('VXLAN UDP port', vxlan_port, validator=port)
+                        state['vxlan_port'] = vxlan_port
                 profile = PROFILES[state['profile']]
                 cdn = None
                 if state['carrier'] == 'none' and profile['engine'] == 'tuntunnel-core' and profile['transport'] in CORE_WS:
-                    if prompt('Use a WebSocket CDN? [y/N]', 'n').lower() in ('y', 'yes'):
-                        cdn = prompt('CDN URL (wss://host/path)', validator=lambda value: cdn_url(value).geturl())
+                    if prompt('Use a WebSocket CDN? [y/N]', 'y' if state.get('cdn') else 'n').lower() in ('y', 'yes'):
+                        cdn = prompt('CDN URL (wss://host/path)', state.get('cdn'), validator=lambda value: cdn_url(value).geturl())
+                state['cdn'] = cdn
+                pp = 'off'
+                if profile['engine'] != 'native' and state['network'] != 'udp':
+                    pp = choose('Proxy Protocol (optional, forward real client IP to backend)', [
+                        ('off', 'Off (default)'),
+                        ('v2', 'Proxy Protocol v2 (binary header — Kariz/BackPack/HAProxy/Xray)'),
+                        ('v1', 'Proxy Protocol v1 (text header)'),
+                    ], default=state.get('proxy_protocol', 'off'))
+                state['proxy_protocol'] = pp
                 create(argparse.Namespace(
                     name=state['name'], profile=state['profile'], direction=state['direction'],
                     iran_ip=state['iran_ip'], abroad_ip=state['abroad_ip'], tunnel_port=state['tunnel_port'],
                     maps=state['raw_maps'], network=state['network'], target='127.0.0.1', entry_bind='0.0.0.0',
                     pool=48, carrier=state['carrier'], subnet=subnet, link_id=link_id, vxlan_port=vxlan_port, cdn=cdn,
-                    side=state['side'], role='auto', dry_run=False, yes=False
+                    proxy_protocol=pp, side=state['side'], role='auto', dry_run=False, yes=False
                 ))
                 return
         except Back:
-            step = {3: 0, 1: 0, 4: 0 if state.get('mode') == 'join' else 2}.get(step, step - 1)
+            step = {1: 0, 4: 0 if state.get('mode') == 'join' else 2}.get(step, step - 1)
 
 
 def saved_networks():
@@ -1923,31 +1971,38 @@ def create_network_wizard():
                     ('delete', 'Delete Network'),
                 ], default='1')
                 if state['carrier'] == 'list':
-                    list_networks()
+                    try:
+                        list_networks()
+                    except (RuntimeError, ValueError) as exc:
+                        print(f'  {C_RED}Error: {exc}{C_RST}')
                     continue
                 if state['carrier'] == 'delete':
-                    delete_network()
+                    try:
+                        delete_network()
+                    except (Back, RuntimeError, ValueError) as exc:
+                        if not isinstance(exc, Back):
+                            print(f'  {C_RED}Error: {exc}{C_RST}')
                     continue
                 step = 1
             elif step == 1:
                 state['side'] = choose('Current Server Location', [
                     ('iran', 'Iran Server (1st host in subnet)'),
                     ('abroad', 'Foreign Server (2nd host in subnet)'),
-                ], default='1')
+                ], default=state.get('side', '1'))
                 step = 2
             elif step == 2:
-                state['name'] = prompt('Network name', 'net1', validator=name_ok)
+                state['name'] = prompt('Network name', state.get('name', 'net1'), validator=name_ok)
                 step = 3
             elif step == 3:
-                state['iran_ip'] = prompt('Iran public IP', state.get('iran_ip'), validator=valid_ip)
+                state['iran_ip'] = prompt('Iran public IPv4', state.get('iran_ip'), validator=valid_ipv4)
                 step = 4
             elif step == 4:
                 def check_abroad(v):
-                    ip = valid_ip(v)
+                    ip = valid_ipv4(v)
                     if ip == state.get('iran_ip'):
                         raise ValueError('Foreign IP must differ from Iran IP.')
                     return ip
-                state['abroad_ip'] = prompt('Foreign public IP', state.get('abroad_ip'), validator=check_abroad)
+                state['abroad_ip'] = prompt('Foreign public IPv4', state.get('abroad_ip'), validator=check_abroad)
                 step = 5
             elif step == 5:
                 state['subnet'] = prompt('Private IPv4 /30 subnet', state.get('subnet', '10.203.88.0/30'), validator=valid_subnet)
@@ -1958,7 +2013,8 @@ def create_network_wizard():
             elif step == 7:
                 vxlan_port = 4789
                 if state['carrier'] == 'vxlan':
-                    vxlan_port = prompt('VXLAN UDP port', '4789', validator=port)
+                    vxlan_port = prompt('VXLAN UDP port', state.get('vxlan_port', '4789'), validator=port)
+                    state['vxlan_port'] = vxlan_port
                 data = new_pair(state['name'], 'tcp-tls', state['iran_ip'], state['abroad_ip'], 30443,
                                 [{'entry': 443, 'target': 443, 'network': 'tcp'}], carrier=state['carrier'],
                                 subnet=state['subnet'], link_id=state['link_id'], vxlan_port=vxlan_port)
@@ -1969,21 +2025,26 @@ def create_network_wizard():
                     print('  ' + ' '.join(c))
                 ans = prompt('Apply network interface on this host now? [y/N]', 'n')
                 if ans.lower() in ('y', 'yes'):
-                    root_required()
-                    record = ROOT / 'networks' / f"{data['name']}.json"
-                    if record.exists() or run(['ip', 'link', 'show', 'dev', device(data)], check=False).returncode == 0:
-                        raise RuntimeError('Network name or interface already exists. Choose another name.')
-                    saved = {key: data[key] for key in ('name', 'carrier', 'iran_ip', 'abroad_ip', 'subnet', 'link_id', 'vxlan_port')}
-                    link_action(data, role, up=True)
                     try:
-                        write(record, json.dumps(saved, indent=2))
-                    except OSError:
-                        link_action(data, role, up=False)
-                        raise
-                    print(f"Network {device(data)} is up with address {addresses(data)[0 if state['side']=='iran' else 1]}.")
+                        root_required()
+                        record = ROOT / 'networks' / f"{data['name']}.json"
+                        if record.exists() or run(['ip', 'link', 'show', 'dev', device(data)], check=False).returncode == 0:
+                            print(f'  {C_RED}Network name or interface already exists. Choose another name.{C_RST}')
+                            step = 2
+                            continue
+                        saved = {key: data[key] for key in ('name', 'carrier', 'iran_ip', 'abroad_ip', 'subnet', 'link_id', 'vxlan_port')}
+                        link_action(data, role, up=True)
+                        try:
+                            write(record, json.dumps(saved, indent=2))
+                        except OSError:
+                            link_action(data, role, up=False)
+                            raise
+                        print(f"Network {device(data)} is up with address {addresses(data)[0 if state['side']=='iran' else 1]}.")
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        print(f'  {C_RED}Error: {exc}{C_RST}')
                 return
         except Back:
-            step -= 1
+            step = 5 if (step == 7 and state.get('carrier') == 'ipip') else step - 1
 
 
 
@@ -2184,7 +2245,7 @@ def edit_tunnel(name, args=None):
     here_side = side_for(d, role)
     cur_maps = ','.join(f"{m['entry']}={m['target']}" for m in d['maps'])
     cur_net = d['maps'][0].get('network', 'both') if d.get('maps') else 'both'
-    if args is not None and any(getattr(args, k, None) is not None for k in ('profile', 'direction', 'tunnel_port', 'maps', 'network', 'pool', 'iran_ip', 'abroad_ip', 'target', 'entry_bind')):
+    if args is not None and any(getattr(args, k, None) is not None for k in ('profile', 'direction', 'tunnel_port', 'maps', 'network', 'pool', 'iran_ip', 'abroad_ip', 'target', 'entry_bind', 'proxy_protocol')):
         if getattr(args, 'profile', None):
             d['profile'] = args.profile
         if getattr(args, 'direction', None):
@@ -2195,7 +2256,6 @@ def edit_tunnel(name, args=None):
             d['abroad_ip'] = valid_ip(args.abroad_ip)
         if getattr(args, 'tunnel_port', None):
             d['port'] = port(args.tunnel_port, 'Tunnel port')
-            d['adapter_port'] = 65500 if d['port'] >= 65534 else d['port'] + 1
         if getattr(args, 'maps', None) or getattr(args, 'network', None):
             d['maps'] = parse_maps(getattr(args, 'maps', None) or cur_maps, getattr(args, 'network', None) or cur_net)
         if getattr(args, 'pool', None):
@@ -2204,6 +2264,11 @@ def edit_tunnel(name, args=None):
             d['target'] = valid_ip(args.target)
         if getattr(args, 'entry_bind', None):
             d['entry_bind'] = valid_ip(args.entry_bind)
+        if getattr(args, 'proxy_protocol', None) is not None:
+            d['proxy_protocol'] = args.proxy_protocol
+        used_ports = {d['port']} | {m['entry'] for m in d['maps']} | {m['target'] for m in d['maps']}
+        if d.get('adapter_port') in used_ports:
+            d['adapter_port'] = next_free_port(d['port'], used_ports)
     else:
         print(f"\n=== Edit Tunnel: {name} (Press Enter to keep current value, 0/b to cancel) ===")
         d['profile'] = choose('Select Transport Method', [(k, f"{k:18} ({v['engine']})") for k, v in PROFILES.items()], default=d['profile'])
@@ -2211,11 +2276,16 @@ def edit_tunnel(name, args=None):
         d['iran_ip'] = prompt('Iran Server IP', d['iran_ip'], validator=valid_ip)
         d['abroad_ip'] = prompt('Foreign Server IP', d['abroad_ip'], validator=valid_ip)
         d['port'] = prompt('Tunnel Port', str(d['port']), validator=lambda v: port(v, 'Tunnel port'))
-        d['adapter_port'] = 65500 if d['port'] >= 65534 else d['port'] + 1
         net = choose('Forwarded Protocol', [('both', 'TCP + UDP'), ('tcp', 'TCP only'), ('udp', 'UDP only')], default=cur_net)
         maps_raw = prompt('Port Mappings (entry=target,comma-separated)', cur_maps, validator=lambda v: v if parse_maps(v, net) else v)
         d['maps'] = parse_maps(maps_raw, net)
+        used_ports = {d['port']} | {m['entry'] for m in d['maps']} | {m['target'] for m in d['maps']}
+        d['adapter_port'] = next_free_port(d['port'], used_ports)
         d['pool'] = prompt('Connection Pool (1-256)', str(d.get('pool', 48)), validator=valid_pool)
+        if PROFILES[d['profile']]['engine'] != 'native' and net != 'udp':
+            d['proxy_protocol'] = choose('Proxy Protocol', [('off', 'Off'), ('v2', 'Proxy Protocol v2'), ('v1', 'Proxy Protocol v1')], default=d.get('proxy_protocol', 'off'))
+        else:
+            d['proxy_protocol'] = 'off'
     role = 'server' if side_for(d, 'server') == here_side else 'client'
     d['role'] = role
     validate(d)
@@ -2344,6 +2414,8 @@ def single_tunnel_menu(tname):
                     return
         except Back:
             return
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f'  {C_RED}Error: {exc}{C_RST}')
 
 
 def manage_tunnels_wizard():
@@ -2392,6 +2464,8 @@ def manage_tunnels_wizard():
                     auto_refresh(hours=hrs)
         except Back:
             continue
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f'  {C_RED}Error: {exc}{C_RST}')
 
 def uninstall():
     root_required()
@@ -2554,7 +2628,7 @@ def wizard():
             choice = choose('Main Menu', [
                 ('bench', f'Find Best Tunnel Method  {B_SOFT}(Auto-Benchmark All Transports){C_RST}'),
                 ('config', 'Install / Configure Tunnel'),
-                ('network', f'Create Private Network  {B_SOFT}(GRE / VXLAN / IPIP){C_RST}'),
+                ('network', f'Create Private Network  {B_SOFT}(GRE / GRETAP / VXLAN / IPIP){C_RST}'),
                 ('manage', f'Tunnel Management  {B_SOFT}({t_cnt} configured){C_RST}'),
                 ('update', 'Update TunTunnel'),
                 ('uninstall', 'Uninstall'),
@@ -2562,21 +2636,24 @@ def wizard():
         except Back:
             print(f'  {B_BRIGHT}Exiting TunTunnel.{C_RST}')
             return
-        if isinstance(choice, tuple) and choice[0] == '__link__':
-            join(argparse.Namespace(code=choice[1], side='abroad', role='auto', name=None, dry_run=False, yes=False))
-        elif choice == 'bench':
-            find_best_tunnel_wizard()
-        elif choice == 'config':
-            configure_tunnel_wizard()
-        elif choice == 'network':
-            create_network_wizard()
-        elif choice == 'manage':
-            manage_tunnels_wizard()
-        elif choice == 'update':
-            update_menu()
-        elif choice == 'uninstall':
-            if uninstall():
-                return
+        try:
+            if isinstance(choice, tuple) and choice[0] == '__link__':
+                join(argparse.Namespace(code=choice[1], side='abroad', role='auto', name=None, dry_run=False, yes=False))
+            elif choice == 'bench':
+                find_best_tunnel_wizard()
+            elif choice == 'config':
+                configure_tunnel_wizard()
+            elif choice == 'network':
+                create_network_wizard()
+            elif choice == 'manage':
+                manage_tunnels_wizard()
+            elif choice == 'update':
+                update_menu()
+            elif choice == 'uninstall':
+                if uninstall():
+                    return
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f'  {C_RED}Error: {exc}{C_RST}')
 
 
 def manage(action, name=None):
@@ -2658,6 +2735,7 @@ def parser():
     c.add_argument('--subnet', default='10.203.88.0/30')
     c.add_argument('--link-id', type=int, default=100)
     c.add_argument('--vxlan-port', type=lambda v: port(v, 'VXLAN port'), default=4789)
+    c.add_argument('--proxy-protocol', default='off', choices=['off', 'v1', 'v2'], help='Optional Proxy Protocol header (off, v1, v2)')
     c.add_argument('--dry-run', action='store_true')
     c.add_argument('-y', '--yes', action='store_true')
     j = sub.add_parser('join', help='Join peer server using tuntunnel:// or TE1 connection code')
@@ -2685,6 +2763,7 @@ def parser():
     ed.add_argument('--pool', type=int)
     ed.add_argument('--target')
     ed.add_argument('--entry-bind')
+    ed.add_argument('--proxy-protocol', choices=['off', 'v1', 'v2'])
     ed.add_argument('--dry-run', action='store_true')
     ar = sub.add_parser('auto-refresh', help='Configure periodic restart timer')
     ar.add_argument('--hours', type=int)
