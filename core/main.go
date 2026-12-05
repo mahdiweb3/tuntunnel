@@ -40,9 +40,16 @@ type config struct {
 	Cert      string    `json:"cert,omitempty"` // secure transports, listening side
 	Key       string    `json:"key,omitempty"`
 	Pin       string    `json:"pin,omitempty"` // secure transports, dialing side: hex sha256 of server cert
-	Pool          int       `json:"pool,omitempty"`
-	ProxyProtocol string    `json:"proxy_protocol,omitempty"`
-	Maps          []mapping `json:"maps"`
+	Pool           int       `json:"pool,omitempty"`
+	ProxyProtocol  string    `json:"proxy_protocol,omitempty"`
+	XHTTPPath      string    `json:"xhttp_path,omitempty"`
+	UploadTarget   string    `json:"upload_target,omitempty"`
+	DownloadListen string    `json:"download_listen,omitempty"`
+	LocalTarget    string    `json:"local_target,omitempty"`
+	MaxStreams     int       `json:"max_streams,omitempty"`
+	RotateMinSec   int       `json:"rotate_min_sec,omitempty"`
+	RotateMaxSec   int       `json:"rotate_max_sec,omitempty"`
+	Maps           []mapping `json:"maps"`
 }
 
 type bound struct {
@@ -59,6 +66,9 @@ const (
 )
 
 func (c config) validate() error {
+	if c.Mode == "split-xhttp-iran" || c.Mode == "split-xhttp-exit" {
+		return validateSplitXHTTP(c)
+	}
 	switch c.ProxyProtocol {
 	case "", "off", "v1", "v2":
 	default:
@@ -577,6 +587,9 @@ func run(ctx context.Context, cfg config, ready chan<- bound) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
+	if cfg.Mode == "split-xhttp-iran" || cfg.Mode == "split-xhttp-exit" {
+		return runSplitXHTTP(ctx, cfg, ready)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if cfg.Mode == "pp" {
@@ -705,13 +718,14 @@ func main() {
 	cdnSupport := flag.Bool("cdn-support", false, "check CDN support and exit")
 	udpSupport := flag.Bool("udp-support", false, "check UDP mapping support and exit")
 	ppSupport := flag.Bool("proxy-protocol-support", false, "check Proxy Protocol support and exit")
+	splitSupport := flag.Bool("split-xhttp-support", false, "check Split-XHTTP support and exit")
 	flag.Parse()
-	if *cdnSupport || *udpSupport || *ppSupport {
+	if *cdnSupport || *udpSupport || *ppSupport || *splitSupport {
 		return
 	}
 	if *check != "" {
 		cfg, err := load(*check)
-		if err == nil && cfg.Mode != "pp" {
+		if err == nil && cfg.Mode != "pp" && cfg.Mode != "split-xhttp-iran" && cfg.Mode != "split-xhttp-exit" {
 			_, err = newCarrier(cfg)
 		}
 		if err != nil {

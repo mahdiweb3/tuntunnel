@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v2.8.2 release notes](docs/v2.8.2.md)
+[English](README.md) | [فارسی](README.fa.md) | [v2.8.3 release notes](docs/v2.8.3.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -144,6 +144,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 | **GOST** | `gost-relay-tls`, `gost-relay-ws`, `gost-relay-wss`, `gost-reverse-tls`, `gost-reverse-ws`, `gost-reverse-wss`, `gost-reverse-grpc`, `gost-reverse-h2` | Direct & Reverse | Multi-hop proxy relay and reverse tunnels. Pinned to GOST v3.2.6 for dialer stability. |
 | **Pango** | `pango-tcp`, `pango-ws`, `pango-tls`, `pango-grpc` | Direct & Reverse | Pangolin-compatible stream tunnels over TLS 1.3, smux, and HTTPUpgrade. |
 | **Spoof (`spoof-wg`)** | `spoof-wg` (send/recv `tcp`/`udp`/`icmp` over WireGuard) | Direct | `ParsaKSH/spoof-tunnel` + auto WireGuard; includes feasibility tester (`spoof-test`) and editable spoof IP list (`spoof-ips`). Requires IPv4, root/`CAP_NET_RAW`, `wireguard-tools`. |
+| **Zero-DL Resilient Split-XHTTP (`split-xhttp`)** | `split-xhttp` (uplink: `reality` / `h2tls` / `carrier`; direct Foreign download) | Direct | Asymmetric XHTTP Split-Path relay: upload via Iran, download directly from Foreign (saves 85–95% Iran download traffic); anti-DPI `404` filter, jittered H2 rotation, `tuntunnel share` VLESS+XHTTP link generator. |
 
 > **Notes on Transports & v2.7.1 Fixes:**
 

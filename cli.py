@@ -19,7 +19,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import uuid
 import zipfile
 import zlib
@@ -39,9 +39,10 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '2.8.2'
+VERSION = '2.8.3'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
+SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
 DEFAULT_SPOOF_IPS = (
     '178.22.122.100', '185.51.200.2', '213.176.96.1', '194.225.62.1',
     '91.99.0.1', '2.144.0.2', '5.22.0.1', '31.7.6.1',
@@ -174,6 +175,7 @@ PROFILES = {
 
     'native-ipip': dict(engine='native', transport='ipip', direction='direct'),
     'spoof-wg': dict(engine='spoof', transport='spoof-wg', raw=True, direction='direct'),
+    'split-xhttp': dict(engine='split-xhttp', transport='split-xhttp', direction='direct', label='Zero-DL Resilient Split-XHTTP'),
     **{'tt-' + t: dict(engine='tuntunnel-core', transport=t, direction='direct')
        for t in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux')},
     **{'tt-reverse-' + t: dict(engine='tuntunnel-core', transport=t, direction='reverse')
@@ -311,7 +313,7 @@ def spoof_ports(d):
     return recv_port, local_wg_udp, remote_wg_port
 
 
-def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', subnet='10.203.88.0/30', direction=None, adapter_port=None, link_id=None, vxlan_port=4789, proxy_protocol='off', spoof_ips=None, spoof_send='tcp', spoof_recv='udp', spoof_port=443):
+def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', subnet='10.203.88.0/30', direction=None, adapter_port=None, link_id=None, vxlan_port=4789, proxy_protocol='off', spoof_ips=None, spoof_send='tcp', spoof_recv='udp', spoof_port=443, xhttp_path=None, download_address=None, download_tls_name=None, download_port=None, split_uplink=None):
     if profile not in PROFILES:
         raise ValueError('Unknown transport profile.')
     engine = PROFILES[profile]['engine']
@@ -326,7 +328,7 @@ def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', sub
     tp = port(tunnel_port, 'Tunnel port')
     used_ports = {tp} | {m['entry'] for m in maps} | {m['target'] for m in maps}
     ap = port(adapter_port, 'Adapter port') if adapter_port else next_free_port(tp, used_ports)
-    secret = str(uuid.uuid4()) if engine == 'xray' else secrets.token_urlsafe(24)
+    secret = str(uuid.uuid4()) if engine in ('xray', 'split-xhttp') else secrets.token_urlsafe(24)
     data = dict(
         version=1, name=name_ok(name), profile=profile, direction=direction,
         iran_ip=str(ipaddress.ip_address(iran.strip())),
@@ -343,6 +345,12 @@ def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', sub
         data['spoof_send'] = spoof_send or 'tcp'
         data['spoof_recv'] = spoof_recv or 'udp'
         data['spoof_port'] = port(spoof_port or 443, 'Spoof source port')
+    if engine == 'split-xhttp':
+        data['xhttp_path'] = xhttp_path or ('/s/' + secrets.token_hex(8))
+        data['download_address'] = (download_address or data['abroad_ip']).strip()
+        data['download_tls_name'] = (download_tls_name or '').strip()
+        data['download_port'] = port(download_port or maps[0]['entry'], 'Download port')
+        data['split_uplink'] = split_uplink or ('carrier' if carrier != 'none' else 'reality')
     validate(data)
     return data
 
@@ -442,6 +450,19 @@ def validate(d):
             raise ValueError('Spoof send/recv transport must be tcp, udp, or icmp.')
         port(d.get('spoof_port', 443), 'Spoof source port')
         d['spoof_ips'] = parse_spoof_ips(d.get('spoof_ips') or list(DEFAULT_SPOOF_IPS))
+    if p['engine'] == 'split-xhttp':
+        if direction_for(d) != 'direct':
+            raise ValueError('split-xhttp uses direct upload path (Iran -> Foreign) with direct Foreign download.')
+        xp = str(d.get('xhttp_path', ''))
+        if not re.fullmatch(r'/[A-Za-z0-9_./-]{3,64}', xp):
+            raise ValueError('xhttp_path must start with / and contain 3-64 safe path characters.')
+        if d.get('split_uplink', 'reality') not in SPLIT_UPLINKS:
+            raise ValueError('split_uplink must be reality, h2tls, or carrier.')
+        if d.get('split_uplink') == 'carrier' and d.get('carrier') == 'none':
+            raise ValueError('split_uplink=carrier requires a private carrier (gre, gretap, vxlan, or ipip).')
+        port(d.get('download_port', d['maps'][0]['entry']), 'Download port')
+        if not str(d.get('download_address', '')).strip():
+            raise ValueError('download_address is required for split-xhttp.')
     if p['engine'] == 'backhaul' and any(m['network'] != 'tcp' for m in d['maps']):
         raise ValueError('Backhaul profiles support TCP mappings only.')
     if p['engine'] == 'xray':
@@ -985,6 +1006,97 @@ def config_bundle(d, role, directory):
     engine = p['engine']
     if engine == 'native':
         return []
+    if engine == 'split-xhttp':
+        is_iran = side_for(d, role) == 'iran'
+        iran_addr, abroad_addr = addresses(d)
+        entry_port = d['maps'][0]['entry']
+        target_port = d['maps'][0]['target']
+        dl_port = int(d.get('download_port', entry_port))
+        ap = int(d['adapter_port'])
+        uplink = d.get('split_uplink', 'carrier' if d['carrier'] != 'none' else 'reality')
+        cert, key = str(directory / 'cert.pem'), str(directory / 'key.pem')
+        listen_bind = '::' if ':' in abroad_addr else '0.0.0.0'
+        pp = d.get('proxy_protocol', 'off')
+        if is_iran:
+            items = []
+            iran_listen_bind = d['entry_bind']
+            iran_listen_port = entry_port
+            if pp != 'off':
+                forbidden = {int(d['port']), ap, entry_port, target_port, dl_port}
+                iran_listen_port = next_free_port(21000, forbidden)
+                iran_listen_bind = '127.0.0.1'
+                items.append(dict(engine='tuntunnel-core', name='pp.json', config=dict(
+                    mode='pp', proxy_protocol=pp,
+                    maps=[dict(entry=endpoint(d['entry_bind'], entry_port),
+                               target=endpoint('127.0.0.1', iran_listen_port), network='tcp')],
+                )))
+            core_cfg = dict(
+                mode='split-xhttp-iran',
+                listen=endpoint(iran_listen_bind, iran_listen_port),
+                xhttp_path=d['xhttp_path'],
+                cert=cert, key=key,
+                max_streams=512, rotate_min_sec=90, rotate_max_sec=150,
+                maps=[],
+            )
+            if uplink == 'reality':
+                _, pub, sid = reality_keys(d['secret'])
+                cam_dest = camouflage(d)
+                cam_host = cam_dest.rsplit(':', 1)[0]
+                uid = str(uuid.uuid5(uuid.NAMESPACE_DNS, d['secret']))
+                xray_cfg = dict(
+                    log=dict(loglevel='warning'),
+                    inbounds=[dict(tag='in', listen='127.0.0.1', port=ap, protocol='dokodemo-door',
+                                   settings=dict(address='127.0.0.1', port=ap, network='tcp'))],
+                    outbounds=[dict(tag='out', protocol='vless',
+                                    settings=dict(vnext=[dict(address=abroad_addr, port=int(d['port']),
+                                                              users=[dict(id=uid, encryption='none')])]),
+                                    streamSettings=dict(network='tcp', security='reality',
+                                                        realitySettings=dict(fingerprint='chrome', serverName=cam_host,
+                                                                             publicKey=pub, shortId=sid)))],
+                )
+                core_cfg['upload_target'] = f'http://127.0.0.1:{ap}'
+                items.insert(0, dict(engine='xray', name='reality-in.json', config=xray_cfg))
+            elif uplink == 'carrier':
+                core_cfg['upload_target'] = f"http://{endpoint(abroad_addr, int(d['port']))}"
+            else:
+                core_cfg['upload_target'] = f"https://{endpoint(abroad_addr, int(d['port']))}"
+                if d.get('certificate'):
+                    der = base64.b64decode(''.join(ln for ln in d['certificate'].splitlines() if not ln.startswith('-----')))
+                    core_cfg['pin'] = hashlib.sha256(der).hexdigest()
+            items.append(dict(engine='tuntunnel-core', name='split-iran.json', config=core_cfg))
+            return items
+        items = []
+        exit_cfg = dict(
+            mode='split-xhttp-exit',
+            download_listen=endpoint(listen_bind, dl_port),
+            xhttp_path=d['xhttp_path'],
+            local_target=f"http://{endpoint(d['target'], target_port)}",
+            cert=cert, key=key,
+            max_streams=512,
+            maps=[],
+        )
+        if uplink == 'reality':
+            priv, _, sid = reality_keys(d['secret'])
+            cam_dest = camouflage(d)
+            cam_host = cam_dest.rsplit(':', 1)[0]
+            uid = str(uuid.uuid5(uuid.NAMESPACE_DNS, d['secret']))
+            xray_cfg = dict(
+                log=dict(loglevel='warning'),
+                inbounds=[dict(tag='in', listen=listen_bind, port=int(d['port']), protocol='vless',
+                               settings=dict(clients=[dict(id=uid)], decryption='none'),
+                               streamSettings=dict(network='tcp', security='reality',
+                                                   realitySettings=dict(dest=cam_dest, serverNames=[cam_host],
+                                                                        privateKey=priv, shortIds=[sid])))],
+                outbounds=[dict(tag='out', protocol='freedom')],
+            )
+            exit_cfg['listen'] = f'127.0.0.1:{ap}'
+            items.append(dict(engine='xray', name='reality-out.json', config=xray_cfg))
+        elif uplink == 'carrier':
+            exit_cfg['listen'] = endpoint(abroad_addr, int(d['port']))
+        else:
+            exit_cfg['listen'] = endpoint(listen_bind, int(d['port']))
+        items.append(dict(engine='tuntunnel-core', name='split-exit.json', config=exit_cfg))
+        return items
     if engine == 'spoof':
         items = [dict(engine='spoof', name='spoof.json', config=make_config(d, role, directory))]
         pp = d.get('proxy_protocol', 'off')
@@ -1199,17 +1311,18 @@ def _link_action(d, role, up):
                      '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
 
 
-def core_binary(require_cdn=False, require_udp=False, require_pp=False):
+def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_split_xhttp=False):
     """tuntunnel-core: local build first, else the checksummed asset of this tuntunnel release."""
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
     if not arch:
         raise RuntimeError('Unsupported CPU architecture.')
     flags = [flag for required, flag in ((require_cdn, '-cdn-support'), (require_udp, '-udp-support'),
-                                         (require_pp, '-proxy-protocol-support')) if required]
+                                         (require_pp, '-proxy-protocol-support'),
+                                         (require_split_xhttp, '-split-xhttp-support')) if required]
     def supported(path):
         return path.is_file() and os.access(path, os.X_OK) and all(
             run([str(path), flag], check=False, timeout=5).returncode == 0 for flag in flags)
-    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '')
+    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '')
     target = BIN / f'tuntunnel-core-{VERSION}{suffix}'
     for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
                  _self_path().parent / '.tools' / 'tuntunnel-core', target):
@@ -1455,8 +1568,9 @@ def stage_bundle(d, role, directory):
     for item in config_bundle(d, role, directory):
         if item['engine'] == 'tuntunnel-core':
             binary = core_binary(require_cdn=bool(d.get('cdn')),
-                                 require_udp=any(m.get('network') in ('udp', 'both') for m in item['config']['maps']),
-                                 require_pp=item['config'].get('proxy_protocol', 'off') in ('v1', 'v2'))
+                                 require_udp=any(m.get('network') in ('udp', 'both') for m in item['config'].get('maps', [])),
+                                 require_pp=item['config'].get('proxy_protocol', 'off') in ('v1', 'v2'),
+                                 require_split_xhttp=item['config'].get('mode') in ('split-xhttp-iran', 'split-xhttp-exit'))
         else:
             binary = download_engine(item['engine'], pin=item.get('pin'))
         primary = primary or binary
@@ -1642,6 +1756,7 @@ WantedBy=multi-user.target
                            (py_bin, folder / 'bundle_runner.py', folder / 'bundle.json'))
     else:
         command = ' '.join(shlex.quote(str(x)) for x in engine_argv(engine, binary, folder / f'{role}.json'))
+    hardening = 'ProtectSystem=strict\nProtectHome=yes\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n' if engine == 'split-xhttp' else ''
     service = UNITS / unit_name(d['name'])
     write(service, f'''[Unit]
 Description=Tunnel Extra {d['name']} ({d['profile']} {role})
@@ -1657,7 +1772,7 @@ RestartSec=2
 LimitNOFILE=1048576
 NoNewPrivileges=true
 PrivateTmp=true
-
+{hardening}
 [Install]
 WantedBy=multi-user.target
 ''', 0o644)
@@ -1713,6 +1828,9 @@ def show(d, role):
     print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']}{pp_txt}")
     if PROFILES[d['profile']]['engine'] == 'spoof':
         print(f"Spoof: send={d.get('spoof_send', 'tcp')} recv={d.get('spoof_recv', 'udp')} src_port={d.get('spoof_port', 443)} | IPs: {len(d.get('spoof_ips', []))}")
+    if PROFILES[d['profile']]['engine'] == 'split-xhttp':
+        print(f"Split-XHTTP: path={d.get('xhttp_path')} | uplink={d.get('split_uplink', 'reality')} | download={d.get('download_address')}:{d.get('download_port')} (SNI: {d.get('download_tls_name') or d.get('download_address')})")
+        print(f"Client link: tuntunnel share {d['name']} <CLIENT_UUID>")
     for m in d['maps']:
         print(f"Forward: {d['entry_bind']}:{m['entry']} -> {d['target']}:{m['target']} ({m['network']})")
     print(f'Service: {unit_name(d["name"])} (active)')
@@ -1730,13 +1848,47 @@ def confirm_install(yes):
         raise RuntimeError('Cancelled by user.')
 
 
+def share_split_xhttp(name, client_uuid):
+    try:
+        uid = str(uuid.UUID(str(client_uuid).strip()))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError('Client UUID must be a valid UUID (e.g. 550e8400-e29b-41d4-a716-446655440000).') from exc
+    d = load(name)
+    if PROFILES.get(d.get('profile'), {}).get('engine') != 'split-xhttp':
+        raise ValueError(f"Tunnel '{name}' is not a split-xhttp tunnel.")
+    entry_port = d['maps'][0]['entry']
+    dl_addr = d.get('download_address') or d['abroad_ip']
+    dl_port = int(d.get('download_port', entry_port))
+    dl_sni = d.get('download_tls_name') or dl_addr
+    xp = d['xhttp_path']
+    extra = json.dumps({
+        'downloadSettings': {
+            'address': dl_addr,
+            'port': dl_port,
+            'network': 'xhttp',
+            'security': 'tls',
+            'tlsSettings': {'serverName': dl_sni},
+            'xhttpSettings': {'path': xp, 'mode': 'stream-one'},
+        }
+    }, separators=(',', ':'))
+    host = f"[{d['iran_ip']}]" if ':' in d['iran_ip'] else d['iran_ip']
+    link = (f"vless://{uid}@{host}:{entry_port}?encryption=none&security=tls&type=xhttp"
+            f"&mode=stream-one&path={quote(xp, safe='')}&extra={quote(extra, safe='')}#{quote(name + '-split-xhttp')}")
+    print(link)
+    return link
+
+
 def create(args):
     if args.iran_ip == args.abroad_ip and not ipaddress.ip_address(args.iran_ip).is_loopback:
         raise ValueError('Iran IP and Foreign IP must not be identical.')
+    if getattr(args, 'mode', None) and not getattr(args, 'profile', None):
+        args.profile = args.mode
+    if not getattr(args, 'profile', None):
+        raise ValueError('--profile (or --mode) is required.')
     eng = CREATE_PROFILES[args.profile]['engine']
     direction = getattr(args, 'direction', None)
     eff_dir = direction or profile_direction(args.profile)
-    net = 'tcp' if (eng == 'backhaul' or (eng in CORE_WRAPPED and eff_dir == 'direct')) else args.network
+    net = 'tcp' if (eng in ('backhaul', 'split-xhttp') or (eng in CORE_WRAPPED and eff_dir == 'direct')) else args.network
     maps = parse_maps(args.maps, net)
     carrier = 'wg' if eng == 'spoof' else ('ipip' if eng == 'native' and args.carrier == 'none' else args.carrier)
     spoof_raw = getattr(args, 'spoof_ip_file', None) or getattr(args, 'spoof_ips', None)
@@ -1746,7 +1898,12 @@ def create(args):
                     spoof_ips=parse_spoof_ips(spoof_raw) if (eng == 'spoof' and spoof_raw) else None,
                     spoof_send=getattr(args, 'spoof_send', None) or 'tcp',
                     spoof_recv=getattr(args, 'spoof_recv', None) or 'udp',
-                    spoof_port=getattr(args, 'spoof_port', None) or 443)
+                    spoof_port=getattr(args, 'spoof_port', None) or 443,
+                    xhttp_path=getattr(args, 'xhttp_path', None),
+                    download_address=getattr(args, 'download_address', None),
+                    download_tls_name=getattr(args, 'download_tls_name', None),
+                    download_port=getattr(args, 'download_port', None),
+                    split_uplink=getattr(args, 'split_uplink', None))
     for field in ('entry_bind', 'target', 'server_name', 'camouflage', 'cdn', 'pool', 'mtu', 'link_id', 'vxlan_port',
                   'adapter_port', 'iran_private', 'abroad_private', 'proxy_protocol'):
         value = getattr(args, field, None)
@@ -2234,8 +2391,8 @@ def configure_tunnel_wizard():
                 state['direction'] = res
                 step = 2
             elif step == 2:
-                opts = [(k, f"{k} ({v['engine']})") for k, v in CREATE_PROFILES.items()
-                        if state['direction'] != 'reverse' or v['engine'] not in ('native', 'spoof')]
+                opts = [(k, f"{k} ({v.get('label', v['engine'])})") for k, v in CREATE_PROFILES.items()
+                        if state['direction'] != 'reverse' or v['engine'] not in ('native', 'spoof', 'split-xhttp')]
                 res = choose('Select Transport Method (All Transports — or paste tuntunnel:// setup link)', opts, default=state.get('profile', '1'), allow_link=True)
                 if isinstance(res, tuple) and res[0] == '__link__':
                     join(argparse.Namespace(code=res[1], side='abroad', role='auto', name=None, dry_run=False, yes=False))
@@ -2267,7 +2424,7 @@ def configure_tunnel_wizard():
                 step = 8
             elif step == 8:
                 eng = PROFILES[state['profile']]['engine']
-                if eng == 'backhaul' or (eng in CORE_WRAPPED and state['direction'] == 'direct'):
+                if eng in ('backhaul', 'split-xhttp') or (eng in CORE_WRAPPED and state['direction'] == 'direct'):
                     net = 'tcp'
                 else:
                     net_default = state.get('network', 'tcp' if eng == 'tuntunnel-core' else 'both')
@@ -2363,6 +2520,21 @@ def configure_tunnel_wizard():
                     if prompt('Use a WebSocket CDN? [y/N]', 'y' if state.get('cdn') else 'n').lower() in ('y', 'yes'):
                         cdn = prompt('CDN URL (wss://host/path)', state.get('cdn'), validator=lambda value: cdn_url(value).geturl())
                 state['cdn'] = cdn
+                xhttp_path = download_address = download_tls_name = download_port = split_uplink = None
+                if profile['engine'] == 'split-xhttp':
+                    if state['carrier'] != 'none':
+                        split_uplink = 'carrier'
+                    else:
+                        split_uplink = choose('Iran -> Foreign Uplink (Zero internal SNI)', [
+                            ('reality', 'XTLS-Reality + uTLS Chrome (default, strongest anti-DPI)'),
+                            ('h2tls', 'HTTP/2 TLS 1.3 pinned'),
+                        ], default=state.get('split_uplink', 'reality'))
+                    download_address = prompt('Direct download IP/domain (Foreign or CDN)', state.get('download_address', state['abroad_ip']))
+                    download_tls_name = prompt('Download TLS SNI (optional, Enter for same as address)', state.get('download_tls_name', download_address))
+                    first_entry = parse_maps(state['raw_maps'], state['network'])[0]['entry']
+                    download_port = prompt('Direct download port on Foreign', str(state.get('download_port', first_entry)), validator=port)
+                    state.update(split_uplink=split_uplink, download_address=download_address,
+                                 download_tls_name=download_tls_name, download_port=download_port)
                 pp = 'off'
                 if profile['engine'] != 'native' and state['network'] != 'udp':
                     pp = choose('Proxy Protocol (optional, forward real client IP to backend)', [
@@ -2378,6 +2550,8 @@ def configure_tunnel_wizard():
                     pool=48, carrier=state['carrier'], subnet=subnet, link_id=link_id, vxlan_port=vxlan_port, cdn=cdn,
                     proxy_protocol=pp, spoof_ips=spoof_ips, spoof_ip_file=None,
                     spoof_send=spoof_send, spoof_recv=spoof_recv, spoof_port=spoof_port,
+                    xhttp_path=xhttp_path, download_address=download_address,
+                    download_tls_name=download_tls_name, download_port=download_port, split_uplink=split_uplink,
                     side=state['side'], role='auto', dry_run=False, yes=False
                 ))
                 return
@@ -2856,6 +3030,8 @@ def single_tunnel_menu(tname):
             ]
             if PROFILES.get(d['profile'], {}).get('engine') == 'spoof':
                 opts.append(('spoof_ips', f"Manage Spoof IP List ({len(d.get('spoof_ips', []))} IPs — View/Add/Remove/Replace)"))
+            if PROFILES.get(d['profile'], {}).get('engine') == 'split-xhttp':
+                opts.append(('share', 'Share Client Link (VLESS + XHTTP downloadSettings)'))
             opts += [
                 ('start', 'Start service'),
                 ('stop', 'Stop service'),
@@ -2871,6 +3047,9 @@ def single_tunnel_menu(tname):
                 edit_tunnel(tname)
             elif act == 'spoof_ips':
                 manage_spoof_ips_wizard(tname)
+            elif act == 'share':
+                uid = prompt('Client UUID (from Xray / 3x-ui / Ovira)', str(uuid.uuid4()))
+                share_split_xhttp(tname, uid)
             elif act in ('start', 'stop', 'restart'):
                 manage(act, tname)
             elif act == 'logs':
@@ -3195,7 +3374,8 @@ def parser():
     sub.add_parser('uninstall', help='Back up and uninstall TunTunnel on this host')
     c = sub.add_parser('create', help='Create tunnel pair and connection code')
     c.add_argument('--name', default='main')
-    c.add_argument('--profile', required=True, choices=list(CREATE_PROFILES))
+    c.add_argument('--profile', choices=list(CREATE_PROFILES))
+    c.add_argument('--mode', choices=list(CREATE_PROFILES), help='Alias for --profile (e.g. --mode split-xhttp)')
     c.add_argument('--direction', default=None, choices=['direct', 'reverse'])
     c.add_argument('--side', default='iran', choices=['iran', 'abroad'])
     c.add_argument('--role', default='auto', choices=['auto', 'server', 'client'])
@@ -3220,6 +3400,11 @@ def parser():
     c.add_argument('--spoof-send', default='tcp', choices=list(SPOOF_TRANSPORTS))
     c.add_argument('--spoof-recv', default='udp', choices=list(SPOOF_TRANSPORTS))
     c.add_argument('--spoof-port', type=lambda v: port(v, 'Spoof source port'), default=443)
+    c.add_argument('--xhttp-path', help='Custom XHTTP path for split-xhttp (auto-generated if omitted)')
+    c.add_argument('--download-address', help='Direct download IP/domain for split-xhttp')
+    c.add_argument('--download-tls-name', help='Download TLS SNI/CDN hostname for split-xhttp')
+    c.add_argument('--download-port', type=lambda v: port(v, 'Download port'), help='Direct download port on Foreign for split-xhttp')
+    c.add_argument('--split-uplink', choices=list(SPLIT_UPLINKS), help='Uplink mode for split-xhttp: reality (default), h2tls, or carrier')
     c.add_argument('--dry-run', action='store_true')
     c.add_argument('-y', '--yes', action='store_true')
     j = sub.add_parser('join', help='Join peer server using tuntunnel:// or TE1 connection code')
@@ -3267,6 +3452,9 @@ def parser():
     si.add_argument('name')
     si.add_argument('action', nargs='?', default='list', choices=['list', 'add', 'remove', 'set', 'reset'])
     si.add_argument('ips', nargs='*')
+    sh = sub.add_parser('share', help='Print VLESS+XHTTP client link with downloadSettings for split-xhttp')
+    sh.add_argument('arg1', help='Tunnel name or client UUID (when only one split-xhttp tunnel exists)')
+    sh.add_argument('arg2', nargs='?', help='Client UUID')
     for name in ('list', 'restart-all', 'update'):
         sub.add_parser(name)
     for name in ('status', 'health', 'metrics'):
@@ -3300,6 +3488,14 @@ def main():
                        max_loss=args.max_loss, timeout=args.timeout)
     elif args.command == 'spoof-ips':
         spoof_ips_cmd(args.name, args.action, ' '.join(args.ips) if args.ips else None)
+    elif args.command == 'share':
+        if args.arg2:
+            share_split_xhttp(args.arg1, args.arg2)
+        else:
+            matches = [t['name'] for t in all_tunnels() if PROFILES.get(t.get('profile'), {}).get('engine') == 'split-xhttp']
+            if len(matches) != 1:
+                raise ValueError('Usage: tuntunnel share <tunnel_name> <client_uuid>')
+            share_split_xhttp(matches[0], args.arg1)
     elif args.command in ('link-up', 'link-down'):
         root_required()
         data = load(args.name)

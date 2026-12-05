@@ -115,6 +115,7 @@ PROFILES = [
 
     dict(id='reality-grpc', engine='xray', transport='reality-grpc', direction='direct', crypto='VLESS + REALITY over gRPC (Direct)', url=XR),
     dict(id='reality-xhttp', engine='xray', transport='reality-xhttp', direction='direct', crypto='VLESS + REALITY over XHTTP/SplitHTTP (Direct)', url=XR),
+    dict(id='split-xhttp', engine='xray', transport='reality-xhttp', direction='direct', crypto='Zero-DL Resilient Split-XHTTP (Upload: IR->AB via REALITY, Download: Direct AB)', url=TT),
     dict(id='xhttp-tls', engine='xray', transport='xhttp', crypto='Xray SplitHTTP / TLS 1.3', url=XR),
     dict(id='xray-wss', engine='xray', transport='ws', crypto='Xray WebSocket / TLS 1.3', url=XR),
     dict(id='xray-grpc', engine='xray', transport='grpc', crypto='Xray gRPC / TLS 1.3', url=XR),
