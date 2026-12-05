@@ -8,10 +8,12 @@ import threading
 from pathlib import Path
 from unittest import mock
 
+import bench
 import cli
 
 
 def test_spoof_config_and_wg():
+    assert any(p['id'] == 'spoof-wg' for p in bench.PROFILES), 'spoof-wg missing in bench.py'
     with tempfile.TemporaryDirectory() as tmp:
         tdir = Path(tmp)
         d = cli.new_pair('sp1', 'spoof-wg', '193.228.169.173', '149.104.83.93', 8090,

@@ -180,10 +180,13 @@ Removing a tunnel changes service and network configuration. Back up its configu
 
 | Command | Description |
 | --- | --- |
-| `create` | Create a tunnel pair and setup code. Supports `--dry-run`. |
+| `create` | Create a tunnel pair and setup code (`--profile` / `--mode`, `--proxy-protocol off|v1|v2`, `--cdn`, `--spoof-ips`, `--download-address`). Supports `--dry-run`. |
 | `join` | Join a tunnel using `--code`. Supports `--dry-run`. |
 | `link apply` | Apply a `tuntunnel://` setup link. |
-| `edit` | Change an existing tunnel. Supports `--dry-run`. |
+| `share` | Generate ready-to-import `vless://` XHTTP client link with `downloadSettings` for `split-xhttp`. |
+| `spoof-test` | Pair Iran & Foreign to test IP spoofing feasibility (`TCP` & `ICMP`) and recommend best route + IPs. |
+| `spoof-ips` | Manage spoof IP list (`list`, `add`, `remove`, `set`, `reset`) for a `spoof-wg` tunnel. |
+| `edit` | Change an existing tunnel (including `--proxy-protocol`). Supports `--dry-run`. |
 | `auto-refresh` | Configure or disable a restart timer. |
 | `list`, `status`, `health`, `metrics`, `logs`, `test` | Inspect tunnels and connectivity. |
 | `start`, `stop`, `restart`, `restart-all`, `remove` | Manage services. |

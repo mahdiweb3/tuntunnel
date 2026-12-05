@@ -153,7 +153,10 @@ tuntunnel
 | شروع سرویس | `tuntunnel start NAME` |
 | توقف سرویس | `tuntunnel stop NAME` |
 | راه‌اندازی مجدد | `tuntunnel restart NAME` |
-| حذف یک تانل | `tuntunnel remove NAME` |
+| حذف تانل | `tuntunnel remove NAME` |
+| لینک کلاینت `split-xhttp` | `tuntunnel share NAME CLIENT_UUID` |
+| تست امکان‌پذیری اسپوف | `tuntunnel spoof-test --role receiver` (خارج) و `--role sender` (ایران) |
+| مدیریت لیست آی‌پی اسپوف | `tuntunnel spoof-ips NAME [list\|add\|remove\|set\|reset]` |
 | راهنمای عمومی | `tuntunnel --help` |
 | راهنمای ساخت | `tuntunnel create --help` |
 

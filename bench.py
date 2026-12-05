@@ -145,8 +145,9 @@ PROFILES = [
     dict(id='pango-grpc', engine='sing-box', transport='grpc', crypto='Pango Direct/Reverse gRPC (TLS 1.3)', url=PG),
 
 
-    # === 14. Native Kernel ===
+    # === 14. Native Kernel & Spoof ===
     dict(id='native-ipip', engine='native', transport='ipip', raw=True, crypto='Linux Native IP-in-IP (Kernel IPIP Encapsulation)', url='https://en.wikipedia.org/wiki/IP_in_IP'),
+    dict(id='spoof-wg', engine='spoof', transport='spoof-wg', direction='direct', raw=True, crypto='Spoof Tunnel + WireGuard (ParsaKSH/spoof-tunnel)', url='https://github.com/ParsaKSH/spoof-tunnel'),
 
     # === 15. TunTunnel Core (Dedicated Custom Core: Direct & Reverse) ===
     *[dict(id=f'tt-{tr}', engine='tuntunnel-core', transport=tr, direction='direct',
@@ -1003,6 +1004,7 @@ def install_engines(names):
         "gost-dtls": f"https://github.com/go-gost/gost/releases/download/v3.2.6/gost_3.2.6_linux_{arch}.tar.gz",
         "rathole": f"https://github.com/rathole-org/rathole/releases/download/v0.5.0/rathole-{'x86_64-unknown-linux-gnu' if arch == 'amd64' else 'aarch64-unknown-linux-musl'}.zip",
         "backhaul": f"https://github.com/Musixal/Backhaul/releases/download/v0.6.5/backhaul_linux_{arch}.tar.gz",
+        "spoof": f"https://github.com/ParsaKSH/spoof-tunnel/releases/download/v3.1.0-beta.0/spoof-linux-{arch}",
     }
     def fetch_file(url, dst):
 
@@ -1048,7 +1050,7 @@ def install_engines(names):
         if name not in dl_urls: raise ValueError('Unknown engine: ' + name)
         if find_tool(name): continue
         dest = bin_dir / name
-        archive = root / (name + ('.zip' if dl_urls[name].endswith('.zip') else '.tgz'))
+        archive = root / (name + ('.zip' if dl_urls[name].endswith('.zip') else '.tgz' if dl_urls[name].endswith('.tar.gz') else '.bin'))
         member_name = 'gost' if name == 'gost-dtls' else name
         try:
             if not fetch_file(dl_urls[name], archive): raise RuntimeError('download failed')
@@ -1057,11 +1059,13 @@ def install_engines(names):
                     members = [n for n in z.namelist() if pathlib.PurePosixPath(n).name == member_name]
                     if len(members) != 1: raise RuntimeError('engine absent from archive')
                     data = z.read(members[0])
-            else:
+            elif archive.suffix == '.tgz':
                 with tarfile.open(archive, 'r:gz') as t:
                     members = [n for n in t.getmembers() if n.isfile() and pathlib.PurePosixPath(n.name).name == member_name]
                     if len(members) != 1: raise RuntimeError('engine absent from archive')
                     data = t.extractfile(members[0]).read()
+            else:
+                data = archive.read_bytes()
             if not data.startswith(b'\x7fELF'): raise RuntimeError('engine is not an ELF binary')
             installed_files.add(str(dest))
             dest.write_bytes(data); dest.chmod(0o755)
@@ -1743,6 +1747,60 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             echo_name = f"{p['id']}-latency"
             started.append((b, echo_name))
             b.call('echo', name=echo_name, ip=loop, port=echo_backend)
+        elif p['engine'] == 'spoof':
+            step('Setting up Spoof + WireGuard tunnel')
+            for node in (a, b):
+                if not node.call('which', names=['wg']).get('wg'):
+                    raise RuntimeError('spoof-wg requires wireguard-tools (wg) on both hosts')
+            if ':' in ar['ip'] or ':' in br['ip']:
+                raise RuntimeError('spoof-wg requires IPv4 endpoints')
+            name = 'wg' + secrets.token_hex(4)
+            net = int(ipaddress.IPv4Address('198.18.0.0')) + 4 * secrets.randbelow(1 << 15)
+            left, right = (str(ipaddress.IPv4Address(net + i)) for i in (1, 2))
+            recv_port = free(a, '0.0.0.0')
+            local_wg_udp = free(a, '127.0.0.1')
+            remote_wg_port = free(b, '0.0.0.0')
+            a_priv = checked(a, ['wg', 'genkey'], timeout=5).strip()
+            a_pub = checked(a, ['sh', '-c', f"printf '%s\\n' {shlex.quote(a_priv)} | wg pubkey"], timeout=5).strip()
+            b_priv = checked(b, ['wg', 'genkey'], timeout=5).strip()
+            b_pub = checked(b, ['sh', '-c', f"printf '%s\\n' {shlex.quote(b_priv)} | wg pubkey"], timeout=5).strip()
+            a_key_path = a.write(f"{name}.key", a_priv + '\n')
+            b_key_path = b.write(f"{name}.key", b_priv + '\n')
+            spoof_ips = '\n'.join((
+                '178.22.122.100', '185.51.200.2', '213.176.96.1', '194.225.62.1',
+                '91.99.0.1', '2.144.0.2', '5.22.0.1', '31.7.6.1',
+                '85.185.244.1', '79.127.127.4', '185.143.234.1', '2.188.0.1',
+                '185.166.104.30', '2.189.68.126', '5.106.8.151', '5.106.10.204',
+            )) + '\n'
+            ip_file = a.write(f"{name}-ips.txt", spoof_ips)
+            launch(b, 'server', dict(
+                mode='remote', listen_port=tunnel, forward=f'127.0.0.1:{remote_wg_port}',
+                client_ip=ar['ip'], client_port=recv_port, spoof_ip=br['ip'], spoof_port=tunnel,
+                send_transport='udp', recv_transport='tcp',
+            ), 'spoof')
+            launch(a, 'client', dict(
+                mode='local', listen=f'127.0.0.1:{local_wg_udp}', remote=br['ip'], remote_port=tunnel,
+                recv_port=recv_port, spoof_ip_file=ip_file, spoof_port=443,
+                send_transport='tcp', recv_transport='udp',
+            ), 'spoof')
+            for node, addr, peer, key_p, peer_pub, extra in (
+                (b, right, left, b_key_path, a_pub, ['listen-port', str(remote_wg_port)]),
+                (a, left, right, a_key_path, b_pub, ['endpoint', f'127.0.0.1:{local_wg_udp}', 'persistent-keepalive', '10']),
+            ):
+                checked(node, ['ip', 'link', 'add', name, 'type', 'wireguard'], timeout=5)
+                created_interfaces.append((node, name))
+                wg_args = ['wg', 'set', name] + (extra[:2] if extra[0] == 'listen-port' else []) + [
+                    'private-key', key_p, 'peer', peer_pub, 'allowed-ips', f'{peer}/32'
+                ] + (extra if extra[0] == 'endpoint' else [])
+                checked(node, wg_args, timeout=5)
+                checked(node, ['ip', 'addr', 'add', f'{addr}/30', 'dev', name], timeout=5)
+                checked(node, ['ip', 'link', 'set', 'dev', name, 'mtu', '1280', 'up'], timeout=5)
+            loop = right
+            entry = backend = free(b, loop)
+            echo_entry = echo_backend = free(b, loop)
+            echo_name = f"{p['id']}-latency"
+            started.append((b, echo_name))
+            b.call('echo', name=echo_name, ip=loop, port=echo_backend)
         else:
             step('Starting tunnel & TLS')
             shared = getattr(opts, '_shared_cert', None)
@@ -1936,6 +1994,12 @@ SCRIPT_GUIDE = {
         'direct_script': 'ip tunnel add ... mode ipip / gre (Kernel Native)',
         'reverse_script': 'ip tunnel add ... mode ipip / gre (Kernel Native)',
         'install_cmd': 'apt-get install -y iproute2 iptables',
+    },
+    'spoof': {
+        'short': 'Spoof Tunnel + WireGuard',
+        'direct_script': 'tuntunnel create --profile spoof-wg (Iran local -> Foreign remote)',
+        'reverse_script': 'Direct only (Iran local -> Foreign remote)',
+        'install_cmd': 'apt-get install -y wireguard-tools; tuntunnel spoof-test',
     },
 
     'tuntunnel-core': {
