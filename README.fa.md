@@ -42,25 +42,28 @@ TunTunnel تنظیمات اتصال و سرویس‌های موردنیاز را
 | `Update TunTunnel` | دریافت آخرین نسخه (`Latest version`) یا نسخهٔ دلخواه (`Manual version`) از گیت‌هاب، بررسی SHA256 و نصب با حفظ تنظیمات و تانل‌های فعال |
 | `Uninstall` | حذف محلی برنامه پس از تهیه و بررسی نسخه پشتیبان |
 
-پروفایل‌های موجود در نسخه ۲.۷ شامل این خانواده‌ها هستند:
+پروتکل‌ها و ترانسپورت‌های موجود در نسخه ۲.۸.۳ (۸۱ گزینه در ساخت تانل + ۲۵ گزینه سازگاری/بنچمارک):
 
-| موتور | ترانسپورت‌های پشتیبانی‌شده | جهت اتصال | توضیحات |
+| موتور | پروتکل‌ها و ترانسپورت‌ها | جهت اتصال | توضیحات |
 | --- | --- | --- | --- |
-| **Kariz** | `paqet`، `tcp`، `ws`، `wss` | مستقیم و معکوس | ترانسپورت Paqet پکت‌های KCP را درون سگمنت‌های خام TCP (`IPPROTO_TCP`) با مهار خودکار ریست کرنل ارسال می‌کند؛ نیاز به IPv4 و دسترسی root/`CAP_NET_RAW`. |
-| **Backhaul** | `tcp`، `tcpmux`، `ws`، `wsmux`، `wssmux` | مستقیم و معکوس | مالتی‌پلکس سریع TCP/WebSocket. حالت مستقیم با هسته `tuntunnel-core` فعال است. |
-| **Rathole** | `tcp`، `noise`، `tls`، `ws` | مستقیم و معکوس | پروتکل Noise با حداقل مصرف حافظه. حالت مستقیم با `tuntunnel-core` فعال است. |
-| **BackPack** | `tcp`، `ws`، `tcpmux`، `wssmux`، `quic`، `faketcp`، `icmp` | مستقیم و معکوس | ترانسپورت‌های سوکت خام (FakeTCP و ICMP) نیاز به دسترسی root و اتصال مستقیم دارند. |
-| **sing-box** | `tcp-tls`، `smux-tls`، `yamux-tls`، `h2mux-tls`، `wss`، `grpc-tls`، `h2-tls`، `httpupgrade-tls`، `quic-tls`، `xhttp-tls`، `reality-grpc`، `reality-xhttp`، `shadowtls-v3`، `kcp-aes` | مستقیم و معکوس | مجموعه کامل ترانسپورت‌های مدرن. پروتکل REALITY نیاز به استتار TLS 1.3 و HTTP/2 دارد. |
-| **Xray** | `xray-wss`، `xray-grpc`، `mkcp-chacha`، `mkcp-aes` | مستقیم و معکوس | ترانسپورت‌های استاندارد mKCP و استریم‌های وب‌سوکت/gRPC. |
-| **GOST** | `gost-relay-tls`، `gost-relay-ws`، `gost-relay-wss`، `gost-reverse-tls`، `gost-reverse-ws`، `gost-reverse-wss`، `gost-reverse-grpc`، `gost-reverse-h2` | مستقیم و معکوس | رله و ریورس پروکسی GOST نسخه v3.2.6 برای پایداری کانکشن‌ها. |
-| **Pango** | `pango-tcp`، `pango-ws`، `pango-tls`، `pango-grpc` | مستقیم و معکوس | ترانسپورت‌های سازگار با Pangolin روی بسترهای TLS 1.3، وب‌سوکت با smux و HTTPUpgrade. |
-| **Spoof (`spoof-wg`)** | `spoof-wg` (رفت‌وبرگشت `tcp`/`udp`/`icmp` روی WireGuard) | مستقیم | تانل اسپوف با `ParsaKSH/spoof-tunnel` و WireGuard خودکار، همراه با تست امکان‌پذیری (`spoof-test`) و ویرایشگر لیست آی‌پی (`spoof-ips`). نیاز به IPv4، دسترسی root و `wireguard-tools`. |
-| **Zero-DL Resilient Split-XHTTP (`split-xhttp`)** | `split-xhttp` (آپلینک `reality` / `h2tls` / `carrier`؛ دانلود مستقیم از خارج) | مستقیم | تانل مقاوم و بدون مصرف ترافیک دانلود ایران (صرفه‌جویی ۸۵–۹۵٪ ترافیک ایران) با فیلتر ضدپروب `404`، چرخش تصادفی HTTP/2 و تولید لینک آماده `tuntunnel share`. |
+| **TunTunnel Core (`tt-*`)** | `tt-tcp`، `tt-tcpraw`، `tt-tcpmux`، `tt-ws`، `tt-wss`، `tt-wsmux`، `tt-wssmux` (و معادل `tt-reverse-*`) | مستقیم و معکوس | هستهٔ بومی Go؛ پشتیبانی از TCP، UDP و `both`، وب‌سوکت پشت CDN (`--cdn wss://HOST/PATH`) و Proxy Protocol اختیاری (`v1`/`v2`). |
+| **Zero-DL Resilient Split-XHTTP** | `split-xhttp` (آپلینک: `reality` / `h2tls` / `carrier`؛ دانلود مستقیم از خارج) | مستقیم | تانل مقاوم و بدون مصرف ترافیک دانلود ایران (صرفه‌جویی ۸۵ تا ۹۵٪ ترافیک ایران) با فیلتر ضدپروب `404`، چرخش تصادفی HTTP/2 و دستور `tuntunnel share`؛ ثبت‌شده در بنچمارک. |
+| **Spoof (`spoof-wg`)** | `spoof-wg` (رفت‌وبرگشت `tcp`/`udp`/`icmp` روی WireGuard) | مستقیم | تانل اسپوف با `ParsaKSH/spoof-tunnel` و WireGuard خودکار، تست امکان‌پذیری (`spoof-test`)، ویرایشگر لیست آی‌پی (`spoof-ips`) و ثبت‌شده در بنچمارک. نیاز به IPv4، root و `wireguard-tools`. |
+| **sing-box** | `tcp-tls`، `smux-tls`، `yamux-tls`، `h2mux-tls`، `wss`، `wss-smux`، `grpc-tls`، `h2-tls`، `httpupgrade-tls`، `quic-tls`، `tuic-tls`، `tuic-udp`، `hysteria2-udp`، `vless-reality`، `shadowtls-v3` | مستقیم و معکوس | مجموعه کامل ترانسپورت‌های مدرن روی TLS 1.3، QUIC/TUIC/Hysteria2، ShadowTLS v3 و REALITY. |
+| **Pango (روی sing-box)** | `pango-tcp`، `pango-ws`، `pango-tls`، `pango-grpc` | مستقیم و معکوس | ترانسپورت‌های سازگار با Pangolin روی TLS 1.3، وب‌سوکت/HTTPUpgrade با `smux` و gRPC. |
+| **Xray** | `reality-grpc`، `reality-xhttp`، `xhttp-tls`، `xray-wss`، `xray-grpc`، `mkcp-chacha`، `mkcp-aes` | مستقیم و معکوس | ترانسپورت‌های REALITY (gRPC/XHTTP)، XHTTP/SplitHTTP، WS، gRPC و mKCP. |
+| **GOST v3** | `gost-relay-{tls,ws,wss,kcp,quic,grpc,h2,pht}` و `gost-reverse-{tls,ws,wss,kcp,quic,grpc,h2,pht}` | مستقیم و معکوس | ۱۶ ترانسپورت رله و ریورس پروکسی GOST (TCP/UDP/HTTP2/gRPC/QUIC/KCP/PHT). |
+| **Rathole** | `rathole-{tcp,noise,tls,ws}` و `rathole-direct-{tcp,noise,tls,ws}` | مستقیم و معکوس | رمزنگاری Noise/TLS با مصرف حافظه پایین؛ حالت مستقیم با `tuntunnel-core`. |
+| **Kariz** | ساخت تانل: `kariz-{quic,kcp,paqet}` و `kariz-reverse-{quic,kcp,paqet}` — *(بنچمارک/سازگاری: `tcp`، `tcpmux`، `ws`، `wss`)* | مستقیم و معکوس | `paqet` پکت‌های KCP را درون TCP خام (`IPPROTO_TCP`) می‌فرستد؛ نیاز به IPv4 و root/`CAP_NET_RAW`. |
+| **BackPack** | ساخت تانل: `bp-direct-faketcp`، `bp-direct-kcp`، `tcp-stealth`، `bp-quic`، `faketcp-aes`، `faketcp-pck`، `kcp-aes`، `icmp-aes` — *(بنچمارک/سازگاری: `tcp`، `tcpmux`، `ws`، `wss`، `wssmux`)* | مستقیم و معکوس | ترانسپورت‌های خام (FakeTCP/ICMP/Stealth) و QUIC/KCP؛ حالت مستقیم با `tuntunnel-core`. |
+| **Backhaul** | *(فقط بنچمارک و لینک‌های قدیمی: `tcp`، `tcpmux`، `ws`، `wsmux`، `wssmux` در هر دو جهت)* | مستقیم و معکوس | در ساخت تانل جدید با هستهٔ بومی `tt-*` جایگزین شده؛ لینک‌های قدیمی همچنان پشتیبانی می‌شوند. |
+| **Native Kernel** | `native-ipip` | مستقیم | تانل کرنل لینوکس IP-in-IP بدون سربار userspace (نیاز به IPv4 و `iptables`). |
+| **شبکه‌های خصوصی (Overlay)** | `GRE`، `GRETAP` (لایه ۲ / ARP)، `VXLAN`، `IPIP` | دوطرفه | قابل ساخت مستقل در منوی `Create Private Network` یا به عنوان کریر زیر تانل‌ها. |
 
-> **نکات فنی ترانسپورت‌ها و اصلاحات نسخه ۲.۷.۱:**
-> - **حذف DTLS:** پروتکل DTLS در نسخه ۲.۷ به دلیل باگ‌های ریشه‌ای استک آپ‌استریم در مدیریت پکت حذف شده و با TLS/WSS/gRPC/QUIC جایگزین شده است.
-> - **قاعده تولید لینک:** فقط سرور ایران لینک اتصال `tuntunnel://` تولید می‌کند؛ سرور خارج صرفاً لینک را دریافت و اعمال می‌کند.
-> - **اصلاحات نسخه ۲.۷.۱:** تعبیه مستقیم `bundle_runner.py` درون اسکریپت و رفع کرش مسیر هنگام اجرای `create`/`join`/`link apply`/`edit`؛ فعال‌سازی مالتی‌پلکس `smux` و استفاده واقعی از `pool` در `httpupgrade-tls` و `pango-tls`؛ بایند مستقیم IP خصوصی/GRE به‌جای `0.0.0.0`؛ اصلاح انتخاب آدرس در `link_commands` روی سرورهای چند-IP و افزودن کلَمپ `TCPMSS` روی کریرهای GRE/IPIP/VXLAN؛ اصلاح `pango-tcp` در بنچمارک و ثبت `python3` سیستمی در سرویس systemd.
+> **نکات فنی ترانسپورت‌ها (تا نسخه ۲.۸.۳):**
+> - **Proxy Protocol اختیاری:** گزینه `--proxy-protocol off|v1|v2` برای انتقال IP واقعی کاربر به سرور مقصد روی تمام ترانسپورت‌های غیربومی فعال است.
+> - **حذف DTLS و DaggerConnect:** پروتکل DTLS (نسخه ۲.۷) و DaggerConnect (نسخه ۲.۸) حذف شده‌اند.
+> - **قاعده تولید لینک:** فقط سرور ایران لینک اتصال `tuntunnel://` تولید می‌کند؛ سرور خارج صرفاً لینک را دریافت و اعمال می‌کند (`link apply`).
 
 <a id="requirements"></a>
 ## پیش‌نیازها

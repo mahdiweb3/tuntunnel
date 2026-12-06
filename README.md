@@ -13,7 +13,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Transports & Engines](#supported-transports--engines)
+- [Supported Protocols & Transports (v2.8.3)](#supported-protocols--transports-v283)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -127,30 +127,32 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Transports & Engines
+## Supported Protocols & Transports (v2.8.3)
 
-New tunnels use the native `tt-*` profiles for `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux` (carrying TCP, UDP, or both via `tuntunnel-core`, with optional `--cdn wss://HOST/PATH` for WebSocket). Equivalent Backhaul, BackPack and Kariz profiles are hidden from new-tunnel creation only; the benchmark still measures them and existing links still resolve. Optional **Proxy Protocol** (`--proxy-protocol off|v1|v2`) is available across all non-native tunnel transports. Run `tuntunnel create --help` for current creation choices. See [v2.8.1 release notes](docs/v2.8.1.md) for full details.
+New tunnels expose **81 protocols & transports** (plus 25 legacy/benchmark compatibility entries). Native `tt-*` covers `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux` (TCP, UDP, or both, with optional `--cdn wss://HOST/PATH`). Equivalent Backhaul, BackPack, and Kariz entries are kept for existing links and benchmarking. Optional **Proxy Protocol** (`--proxy-protocol off|v1|v2`) is available across all non-native transports. See [v2.8.3 release notes](docs/v2.8.3.md).
 
-TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups across all stable engines. Reverse-only engines (Backhaul, Rathole, BackPack) seamlessly run in Direct mode via the supervised `tuntunnel-core` stream bridge.
+TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups. Reverse-only engines (Backhaul, Rathole, BackPack) run in Direct mode via the supervised `tuntunnel-core` bridge.
 
-| Engine | Supported Transports | Direction | Notes |
+| Engine | Protocols & Transports | Direction | Notes |
 | --- | --- | --- | --- |
-| **Kariz** | `paqet`, `tcp`, `ws`, `wss` | Direct & Reverse | Native Paqet runs KCP over raw synthetic TCP (`IPPROTO_TCP`) with kernel RST suppression; requires IPv4 & root/`CAP_NET_RAW`. |
-| **Backhaul** | `tcp`, `tcpmux`, `ws`, `wsmux`, `wssmux` | Direct & Reverse | High performance TCP/WebSocket multiplexing. Direct mode powered by `tuntunnel-core`. |
-| **Rathole** | `tcp`, `noise`, `tls`, `ws` | Direct & Reverse | Noise protocol encryption and low overhead. Direct mode powered by `tuntunnel-core`. |
-| **BackPack** | `tcp`, `ws`, `tcpmux`, `wssmux`, `quic`, `faketcp`, `icmp` | Direct & Reverse | Multi-protocol tunnel. Raw transports (FakeTCP/ICMP) require root and direct interfaces. |
-| **sing-box** | `tcp-tls`, `smux-tls`, `yamux-tls`, `h2mux-tls`, `wss`, `grpc-tls`, `h2-tls`, `httpupgrade-tls`, `quic-tls`, `xhttp-tls`, `reality-grpc`, `reality-xhttp`, `shadowtls-v3`, `kcp-aes` | Direct & Reverse | Full modern transport matrix. REALITY requires TLS 1.3 + HTTP/2 camouflage. |
-| **Xray** | `xray-wss`, `xray-grpc`, `mkcp-chacha`, `mkcp-aes` | Direct & Reverse | Standard Xray mKCP and WebSocket/gRPC streams. |
-| **GOST** | `gost-relay-tls`, `gost-relay-ws`, `gost-relay-wss`, `gost-reverse-tls`, `gost-reverse-ws`, `gost-reverse-wss`, `gost-reverse-grpc`, `gost-reverse-h2` | Direct & Reverse | Multi-hop proxy relay and reverse tunnels. Pinned to GOST v3.2.6 for dialer stability. |
-| **Pango** | `pango-tcp`, `pango-ws`, `pango-tls`, `pango-grpc` | Direct & Reverse | Pangolin-compatible stream tunnels over TLS 1.3, smux, and HTTPUpgrade. |
-| **Spoof (`spoof-wg`)** | `spoof-wg` (send/recv `tcp`/`udp`/`icmp` over WireGuard) | Direct | `ParsaKSH/spoof-tunnel` + auto WireGuard; includes feasibility tester (`spoof-test`) and editable spoof IP list (`spoof-ips`). Requires IPv4, root/`CAP_NET_RAW`, `wireguard-tools`. |
-| **Zero-DL Resilient Split-XHTTP (`split-xhttp`)** | `split-xhttp` (uplink: `reality` / `h2tls` / `carrier`; direct Foreign download) | Direct | Asymmetric XHTTP Split-Path relay: upload via Iran, download directly from Foreign (saves 85–95% Iran download traffic); anti-DPI `404` filter, jittered H2 rotation, `tuntunnel share` VLESS+XHTTP link generator. |
+| **TunTunnel Core (`tt-*`)** | `tt-tcp`, `tt-tcpraw`, `tt-tcpmux`, `tt-ws`, `tt-wss`, `tt-wsmux`, `tt-wssmux` (and `tt-reverse-*`) | Direct & Reverse | Native Go core supporting TCP/UDP/`both`, WebSocket CDN (`--cdn wss://HOST/PATH`), and optional Proxy Protocol (`v1`/`v2`). |
+| **Zero-DL Resilient Split-XHTTP** | `split-xhttp` (uplink: `reality` / `h2tls` / `carrier`; direct Foreign download) | Direct | Asymmetric XHTTP Split-Path relay: upload via Iran, download directly from Foreign (saves 85–95% Iran download traffic); anti-DPI `404` filter, jittered H2 rotation, `tuntunnel share`, included in benchmark. |
+| **Spoof (`spoof-wg`)** | `spoof-wg` (send/recv `tcp`/`udp`/`icmp` over WireGuard) | Direct | `ParsaKSH/spoof-tunnel` + auto WireGuard; includes feasibility tester (`spoof-test`), editable IP list (`spoof-ips`), and benchmark entry. Requires IPv4, root/`CAP_NET_RAW`, `wireguard-tools`. |
+| **sing-box** | `tcp-tls`, `smux-tls`, `yamux-tls`, `h2mux-tls`, `wss`, `wss-smux`, `grpc-tls`, `h2-tls`, `httpupgrade-tls`, `quic-tls`, `tuic-tls`, `tuic-udp`, `hysteria2-udp`, `vless-reality`, `shadowtls-v3` | Direct & Reverse | Full modern stack over TLS 1.3, QUIC/TUIC/Hysteria2, ShadowTLS v3, and REALITY. |
+| **Pango (sing-box)** | `pango-tcp`, `pango-ws`, `pango-tls`, `pango-grpc` | Direct & Reverse | Pangolin-compatible stream tunnels over TLS 1.3, `smux` WS/HTTPUpgrade, and gRPC. |
+| **Xray** | `reality-grpc`, `reality-xhttp`, `xhttp-tls`, `xray-wss`, `xray-grpc`, `mkcp-chacha`, `mkcp-aes` | Direct & Reverse | Xray REALITY (gRPC/XHTTP), XHTTP/SplitHTTP, WS, gRPC, and mKCP transports. |
+| **GOST v3** | `gost-relay-{tls,ws,wss,kcp,quic,grpc,h2,pht}`, `gost-reverse-{tls,ws,wss,kcp,quic,grpc,h2,pht}` | Direct & Reverse | 16 relay and reverse proxy transports across TCP, UDP, HTTP/2, gRPC, QUIC, KCP, and PHT. |
+| **Rathole** | `rathole-{tcp,noise,tls,ws}`, `rathole-direct-{tcp,noise,tls,ws}` | Direct & Reverse | Noise/TLS encryption with low memory overhead. Direct mode bridged by `tuntunnel-core`. |
+| **Kariz** | Create: `kariz-{quic,kcp,paqet}`, `kariz-reverse-{quic,kcp,paqet}` — *(compat/bench: `tcp`, `tcpmux`, `ws`, `wss`)* | Direct & Reverse | `paqet` sends KCP over raw TCP (`IPPROTO_TCP`); requires IPv4 & root/`CAP_NET_RAW`. |
+| **BackPack** | Create: `bp-direct-faketcp`, `bp-direct-kcp`, `tcp-stealth`, `bp-quic`, `faketcp-aes`, `faketcp-pck`, `kcp-aes`, `icmp-aes` — *(compat/bench: `tcp`, `tcpmux`, `ws`, `wss`, `wssmux`)* | Direct & Reverse | Raw transports (FakeTCP/ICMP/Stealth) plus QUIC/KCP. Direct mode bridged by `tuntunnel-core`. |
+| **Backhaul** | *(benchmark & legacy links only: `tcp`, `tcpmux`, `ws`, `wsmux`, `wssmux`, direct & reverse)* | Direct & Reverse | Superseded in new creation by native `tt-*`; existing links still resolve. |
+| **Native Kernel** | `native-ipip` | Direct | Linux kernel IP-in-IP encapsulation (zero userspace overhead; requires IPv4 & `iptables`). |
+| **Private Overlays** | `GRE`, `GRETAP` (L2/ARP), `VXLAN`, `IPIP` | Bidirectional | Standalone in **Create Private Network** or as a carrier beneath tunnels. |
 
-> **Notes on Transports & v2.7.1 Fixes:**
-
-> - **Setup Link Rule:** Only the Iran server generates a `tuntunnel://` setup link. The foreign server applies it.
-> - **v2.7.5 Fixes:** `tuntunnel-core` no longer uses kernel splice (it capped Iran→Abroad at ~35 Mbps on direct-wrapped backhaul/rathole/backpack); direct now starts from Iran and runs both ways at full speed; `health`/`test` ignore stale journal errors; benchmark launches core with `-config`.
-> - **v2.7.1 Fixes:** Embedded `bundle_runner.py` and fixed `TE_SOURCE` / `<stdin>` path resolution across `create`, `join`, `link apply`, and `edit`; enabled `smux` multiplexing (`pool`) on `httpupgrade-tls` and `pango-tls`; bound GRE/private endpoints directly instead of `0.0.0.0`; fixed multi-IP `link_commands` endpoint selection and added `TCPMSS` clamping for GRE/IPIP/VXLAN carriers; fixed `pango-tcp` benchmark transport parity; ensured systemd units pick system `python3`.
+> **Notes (v2.8.3):**
+> - **Setup Link Rule:** Only the Iran server generates a `tuntunnel://` setup link. The foreign server applies it (`link apply`).
+> - **Optional Proxy Protocol:** `--proxy-protocol off|v1|v2` forwards real client IPs on TCP streams for all non-native transports.
+> - **Retirements:** DTLS (v2.7) and DaggerConnect (v2.8) were removed.
 
 ## Benchmark
 
