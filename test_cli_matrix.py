@@ -13,10 +13,12 @@ used = set()
 
 
 def port():
-    # below ip_local_port_range: engines' outgoing sockets can't steal a listener port mid-case
     import random
-    while True:
-        p = random.randint(20000, 32000)
+    ephemeral_start = int(Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()[0])
+    upper = min(32000, ephemeral_start - 1) if ephemeral_start > 2048 else 32000
+    lower = min(20000, upper - 1000)
+    for _ in range(1000):
+        p = random.randint(max(1024, lower), upper)
         if p in used:
             continue
         try:
@@ -28,12 +30,17 @@ def port():
             continue
         used.add(p)
         return p
+    raise RuntimeError('No free test port below the ephemeral range')
 
 
 def binary(engine, pin=None):
     if pin:  # pinned release, same code path as production install
         return str(cli.download_engine(engine, pin))
-    return str(TOOLS[engine]) if engine in TOOLS and TOOLS[engine].exists() else shutil.which(engine)
+    local = Path(__file__).resolve().parent / '.tools' / engine
+    for cand in (TOOLS.get(engine), local):
+        if cand and cand.exists():
+            return str(cand)
+    return shutil.which(engine)
 
 
 def camouflage_server(tmp):
@@ -52,6 +59,9 @@ def camouflage_server(tmp):
 
 def run_case(profile, direction, cdn=False):
     p = cli.PROFILES[profile]
+    if p['engine'] == 'split-xhttp':
+        # entry speaks TLS+XHTTP, not raw TCP; covered by test_split_xhttp.py + live two-host zero-DL check
+        return 'refused', 'needs a VLESS+XHTTP client, not a raw TCP probe'
     network = os.environ.get('TT_TEST_NETWORK', 'tcp')
     ports = [port() for _ in range(3)]
     try:

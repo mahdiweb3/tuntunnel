@@ -8,9 +8,11 @@ import zlib
 
 root = Path(__file__).parent
 cli = (root / 'cli.py').read_text()
-bench = (root / 'bench.py').read_bytes()
-compile(bench, 'embedded-bench', 'exec')
 tree = ast.parse(cli)
+version = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+               and any(isinstance(t, ast.Name) and t.id == 'VERSION' for t in n.targets))
+bench = (root / 'bench.py').read_bytes().replace(b'@TT_VERSION@', version.encode())
+compile(bench, 'embedded-bench', 'exec')
 node = next(n for n in tree.body if isinstance(n, ast.Assign) and
             any(isinstance(t, ast.Name) and t.id == 'BENCH_ZLIB_B64' for t in n.targets))
 br_node = next(n for n in tree.body if isinstance(n, ast.Assign) and

@@ -32,12 +32,12 @@ for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', '
             payload = payload.replace('import argparse', 'def invalid syntax')
         package = io.BytesIO()
         with zipfile.ZipFile(package, 'w') as archive:
-            archive.writestr('tunnel-extra.sh', payload)
+            archive.writestr('tuntunnel-99.0.0.1/tunnel-extra.sh' if case == 'success' else 'tunnel-extra.sh', payload)
         data = package.getvalue()
         digest = hashlib.sha256(data).hexdigest()
         if case == 'checksum':
             digest = '0' * 64
-        tag = 'v2.6.0' if case in ('unchanged', 'manual') else 'v99.0.0'
+        tag = 'v2.6.0' if case in ('unchanged', 'manual') else ('v99.0.0.1' if case == 'success' else 'v99.0.0')
         expected_success = case in ('success', 'manual')
         def local_path(value):
             path = Path(value)

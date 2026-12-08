@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v2.8.3 release notes](docs/v2.8.3.md)
+[English](README.md) | [فارسی](README.fa.md) | [v3.0.0.1 release notes](docs/v3.0.0.1.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -13,7 +13,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v2.8.3)](#supported-protocols--transports-v283)
+- [Supported Protocols & Transports (v3.0.0.1)](#supported-protocols--transports-v3001)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -110,7 +110,7 @@ Choose **Update TunTunnel** (option 5) or run:
 tuntunnel update
 ```
 
-The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash and embedded Python, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest version never downgrades a newer build. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Older versions without this option need the installation command above once.
+The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash and embedded Python, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest version never downgrades a newer build. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Versions that reject four-part release numbers (including v2.8.3) need the installation command above once.
 
 Review downloaded scripts before running them as root. Only use a repository and branch you trust.
 
@@ -127,9 +127,9 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v2.8.3)
+## Supported Protocols & Transports (v3.0.0.1)
 
-New tunnels expose **81 protocols & transports** (plus 25 legacy/benchmark compatibility entries). Native `tt-*` covers `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux` (TCP, UDP, or both, with optional `--cdn wss://HOST/PATH`). Equivalent Backhaul, BackPack, and Kariz entries are kept for existing links and benchmarking. Optional **Proxy Protocol** (`--proxy-protocol off|v1|v2`) is available across all non-native transports. See [v2.8.3 release notes](docs/v2.8.3.md).
+New tunnels expose **91 creation profiles** (plus 25 legacy/benchmark compatibility entries). Native `tt-*` covers `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux` (TCP, UDP, or both, with optional `--cdn wss://HOST/PATH`). Equivalent Backhaul, BackPack, and Kariz entries are kept for existing links and benchmarking. Optional **Proxy Protocol** (`--proxy-protocol off|v1|v2`) is available across all non-native transports. See [v3.0.0.1 release notes](docs/v3.0.0.1.md).
 
 TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups. Reverse-only engines (Backhaul, Rathole, BackPack) run in Direct mode via the supervised `tuntunnel-core` bridge.
 
@@ -149,10 +149,14 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 | **Native Kernel** | `native-ipip` | Direct | Linux kernel IP-in-IP encapsulation (zero userspace overhead; requires IPv4 & `iptables`). |
 | **Private Overlays** | `GRE`, `GRETAP` (L2/ARP), `VXLAN`, `IPIP` | Bidirectional | Standalone in **Create Private Network** or as a carrier beneath tunnels. |
 
-> **Notes (v2.8.3):**
+> **Notes (v3.0.0.1):**
 > - **Setup Link Rule:** Only the Iran server generates a `tuntunnel://` setup link. The foreign server applies it (`link apply`).
 > - **Optional Proxy Protocol:** `--proxy-protocol off|v1|v2` forwards real client IPs on TCP streams for all non-native transports.
 > - **Retirements:** DTLS (v2.7) and DaggerConnect (v2.8) were removed.
+
+### New transport families
+
+`tt-httpmux`, `tt-httpsmux`, `tt-quantum`, `tt-pcap` and `tt-tun` are available with `tt-reverse-*` counterparts. HTTPSMux and Quantum use TLS pinning; HTTPMux and TCPRaw are not encrypted. TUN is an L3 interface, not a regular port forward: connect to the peer's TUN IP, and use `/dev/net/tun` with `CAP_NET_ADMIN`. ICMP encapsulation is experimental; do not use it as an encrypted or replay-protected channel. PCAP depends on IPv4 and host/kernel support. Split-XHTTP benchmark registration is not equivalent to testing the production split download path.
 
 ## Benchmark
 
@@ -163,6 +167,8 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 5. Compare measured throughput and latency in both directions. Keep firewall and provider limitations in mind; unsupported or unavailable engines may be skipped.
 
 The benchmark attempts to remove engines it installed for the test while preserving existing installations. Cleanup can fail after abrupt termination, power loss, or loss of remote connectivity: inspect both servers if interrupted. Other prerequisite packages may be installed through the system package manager and may persist.
+
+The latest three benchmark text reports live in `/root/tuntunnel/`. From **Find Best Tunnel Method**, choose **Run New Benchmark** or open a saved result. Reports show positive results, both transfer directions, latency, and tuning objective; `✗` marks a failing direction. Pick **Configure #1–#4** for a ranked transport instead of pasting a command.
 
 ## Management
 
@@ -177,6 +183,10 @@ The benchmark attempts to remove engines it installed for the test while preserv
 | Help | `tuntunnel --help` or `tuntunnel create --help` |
 
 Removing a tunnel changes service and network configuration. Back up its configuration before removal.
+
+**Optimize Tunnel** applies a tuning preset. **Switch to Best Transport** is offered only for matching saved endpoint pairs. Apply the updated private setup link on the peer after transport or tuning changes; a temporary interruption is possible. New standalone private networks get a boot service.
+
+At the last creation step, set **Auto-Restart** (`0` off, `1–168` hours). `--restart-hours N` sets the same interval on both sides through the setup link. Edit it per tunnel with **Auto-Restart Schedule** or `tuntunnel edit NAME --restart-hours N`, then apply the updated link on the peer. Native IPIP has no daemon to schedule. This is separate from the global `auto-refresh` timer.
 
 ## Command-line reference
 

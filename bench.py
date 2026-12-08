@@ -152,10 +152,18 @@ PROFILES = [
     # === 15. TunTunnel Core (Dedicated Custom Core: Direct & Reverse) ===
     *[dict(id=f'tt-{tr}', engine='tuntunnel-core', transport=tr, direction='direct',
            crypto=f'TunTunnel Core {tr.upper()} (Direct: IR->AB)', url=TT)
-      for tr in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux')],
+      for tr in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux', 'httpmux', 'httpsmux', 'quantum')],
     *[dict(id=f'tt-reverse-{tr}', engine='tuntunnel-core', transport=tr, direction='reverse',
            crypto=f'TunTunnel Core {tr.upper()} (Reverse: AB->IR)', url=TT)
-      for tr in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux')],
+      for tr in ('tcp', 'tcpraw', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux', 'httpmux', 'httpsmux', 'quantum')],
+    dict(id='tt-pcap', engine='kariz', transport='paqet', raw=True, notrack=True, direction='direct',
+         crypto='TunTunnel PCAP Raw TCP + NOTRACK (Direct: IR->AB)', url=TT),
+    dict(id='tt-reverse-pcap', engine='kariz', transport='paqet', raw=True, notrack=True, direction='reverse',
+         crypto='TunTunnel PCAP Raw TCP + NOTRACK (Reverse: AB->IR)', url=TT),
+    dict(id='tt-tun', engine='tuntunnel-core', transport='tun', raw=True, direction='direct',
+         crypto='TunTunnel L3 TUN + IPX (Direct: IR->AB)', url=TT),
+    dict(id='tt-reverse-tun', engine='tuntunnel-core', transport='tun', raw=True, direction='reverse',
+         crypto='TunTunnel L3 TUN + IPX (Reverse: AB->IR)', url=TT),
 ]
 # ponytail: gate, not delete. Backhaul/BackPack/Kariz clones of our own tt-* transports are hidden; set TT_BENCH_OVERLAP=1 to bring them back.
 _OVERLAP = re.compile(r'^(backhaul|backhaul-direct|bp|bp-direct|kariz|kariz-reverse)-(tcp|tcpmux|tcpraw|ws|wsmux|wss|wssmux)$')
@@ -165,13 +173,17 @@ if os.environ.get('TT_BENCH_OVERLAP') != '1':
 OBJECTIVES = {
     # ponytail: 3-4s steady-state after omit=1 cuts full benchmark runtime ~2x
     'gaming': dict(name='Gaming', description='Low latency, jitter, and UDP loss',
-                   streams=1, seconds=3, rounds=1, mux=4, tick=10, window=512, fec=3),
+                   streams=1, seconds=3, rounds=1, mux=4, tick=10, window=512, fec=3,
+                   pad_max=0, quantum_size=4096, quantum_flush_ms=0),
     'ultra-speed': dict(name='Ultra speed', description='Maximum throughput',
-                        streams=16, seconds=4, rounds=1, mux=16, tick=20, window=4096, fec=0),
+                        streams=16, seconds=4, rounds=1, mux=16, tick=20, window=4096, fec=0,
+                        pad_max=32, quantum_size=65536, quantum_flush_ms=2),
     'balance-speed': dict(name='Balance speed', description='Stable throughput',
-                          streams=4, seconds=4, rounds=1, mux=8, tick=30, window=2048, fec=3),
+                          streams=4, seconds=4, rounds=1, mux=8, tick=30, window=2048, fec=3,
+                          pad_max=64, quantum_size=16384, quantum_flush_ms=1),
     'balance': dict(name='Balance', description='Lower resource use',
-                    streams=2, seconds=3, rounds=1, mux=2, tick=50, window=256, fec=0),
+                    streams=2, seconds=3, rounds=1, mux=2, tick=50, window=256, fec=0,
+                    pad_max=32, quantum_size=8192, quantum_flush_ms=1),
 }
 
 
@@ -412,12 +424,34 @@ def iperf_result(doc, reverse=False):
     suffix = '_bidir_reverse' if reverse else ''
     recv = end.get('sum_received' + suffix, end.get('sum' + suffix, {}))
     sent = end.get('sum_sent' + suffix, {})
+    if reverse and not recv:
+        # iperf3 < 3.10 (Ubuntu 22.04) has no *_bidir_reverse sums; the reverse flow is the streams with
+        # sender=false, and only then do the forward sums exclude it.
+        rev = [s for s in end.get('streams', []) if not s.get('sender', {}).get('sender', True)]
+        if rev:
+            secs = max(s['receiver'].get('seconds') or 0 for s in rev) or 1
+            byts = sum(s['receiver'].get('bytes', 0) for s in rev)
+            recv = dict(bytes=byts, bits_per_second=byts * 8 / secs)
+            sent = dict(retransmits=sum(s['sender'].get('retransmits') or 0 for s in rev))
+    elif not reverse and end.get('streams') and 'sum_received_bidir_reverse' not in end:
+        fwd = [s for s in end['streams'] if s.get('sender', {}).get('sender', True)]
+        if fwd and len(fwd) < len(end['streams']):
+            secs = max(s['receiver'].get('seconds') or 0 for s in fwd) or 1
+            byts = sum(s['receiver'].get('bytes', 0) for s in fwd)
+            recv = dict(recv, bytes=byts, bits_per_second=byts * 8 / secs)
     rate = recv.get('bits_per_second')
     if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
         raise ValueError('iperf3 returned no positive received throughput')
-    intervals = [s.get('bits_per_second', 0) / 1e6
-                 for item in doc.get('intervals', [])
-                 for s in [item.get('sum' + suffix, {})] if s and not s.get('omitted')]
+    def interval_rate(item):
+        if 'sum_bidir_reverse' in item:  # iperf3 >= 3.10 already splits directions
+            s = item.get('sum' + suffix, {})
+            return None if not s or s.get('omitted') else s.get('bits_per_second', 0) / 1e6
+        st = [s for s in item.get('streams', []) if s.get('sender', True) != reverse]
+        if st and len(st) < len(item.get('streams', [])):  # old iperf3 bidir: split by direction
+            return None if st[0].get('omitted') else sum(s.get('bits_per_second', 0) for s in st) / 1e6
+        s = item.get('sum' + suffix, {})
+        return None if not s or s.get('omitted') else s.get('bits_per_second', 0) / 1e6
+    intervals = [v for item in doc.get('intervals', []) for v in [interval_rate(item)] if v is not None]
     return dict(mbps=rate / 1e6, retransmits=sent.get('retransmits'),
                 bytes_received=recv.get('bytes', 0), interval_mbps=intervals,
                 jitter_ms=recv.get('jitter_ms'), loss_percent=recv.get('lost_percent'),
@@ -758,12 +792,20 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
         auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
         maps = [dict(entry=endpoint(loop, e), target=endpoint(loop, b),
                      network='both' if udp and e == entry else 'tcp') for e, b in pairs]
-        pool_sz = pool if 'mux' in tr else 0
+        pool_sz = pool if ('mux' in tr or tr == 'quantum') else 0
+        extra = {}
+        if tr in ('httpmux', 'httpsmux'):
+            pm = tuning.get('pad_max', 32)
+            extra.update(mimic_domain='www.cloudflare.com', mimic_path='/cdn-cgi/trace',
+                         pad_min=8 if pm > 0 else 0, pad_max=pm)
+        if tr == 'quantum':
+            extra.update(quantum_size=tuning.get('quantum_size', 16384),
+                         quantum_flush_ms=tuning.get('quantum_flush_ms', 1))
         server = dict(listen=endpoint(server_ip, tunnel), connect=False, mode=direction,
-                      transport=tr, pool=pool_sz, token=auth, maps=maps)
+                      transport=tr, pool=pool_sz, token=auth, maps=maps, **extra)
         client = dict(peer=endpoint(server_ip, tunnel), connect=True, mode=direction,
-                      transport=tr, pool=pool_sz, token=auth, maps=maps)
-        if tr in ('wss', 'wssmux'):
+                      transport=tr, pool=pool_sz, token=auth, maps=maps, **extra)
+        if tr in ('wss', 'wssmux', 'httpsmux', 'quantum'):
             server['cert'], server['key'] = cert, key
             der = base64.b64decode(''.join(ln for ln in cert_pem.splitlines() if not ln.startswith('-----')))
             client['pin'] = hashlib.sha256(der).hexdigest()
@@ -944,6 +986,9 @@ def run(argv, timeout=20):
 def find_tool(name):
     private = root / 'bin' / name
     if os.access(private, os.X_OK): return str(private)
+    # explicit staged dir wins over older system copies (/opt/tunnel-extra/bin/tuntunnel-core-2.7.x)
+    staged = os.environ.get('TT_BIN_DIR')
+    if staged and os.access(os.path.join(staged, name), os.X_OK): return os.path.join(staged, name)
     if name in (*ENGINE_TOOLS, "tuntunnel-core", "gost-dtls"):
         for p in [f"/usr/local/bin/{name}"]:
             if os.access(p, os.X_OK): return p
@@ -1019,10 +1064,10 @@ def install_engines(names):
             asset = f'tuntunnel-core-linux-{arch}'
             payload = root / asset
             try:
-                # ponytail: fallback to v2.7.1 when current @TT_VERSION@ tag is not yet published on GitHub
                 last_err = RuntimeError('tuntunnel-core release asset unavailable')
                 fetched = False
-                for ver in ('v@TT_VERSION@', 'v2.7.1'):
+                version = '@TT_VERSION@'
+                for ver in ('v3.0.0.1' if version.startswith('@') else 'v' + version,):
                     base = f'https://github.com/mahdiweb3/tuntunnel/releases/download/{ver}/'
                     try:
                         if not fetch_file(base + asset, payload):
@@ -1110,6 +1155,27 @@ def dispatch(op, k):
     if op == "ui_done":
         with ui_lock:
             ui_shown = draw_bench_board(sys.stderr, ui_shown, k['text'])
+        try:
+            rdir = pathlib.Path(os.environ.get('TT_REPORT_DIR') or (pathlib.Path.home() / 'tuntunnel'))
+            rdir.mkdir(parents=True, exist_ok=True)
+            import re as _re
+            fname = os.path.basename(k.get('saved_name') or 'benchmark-result.txt')
+            if not _re.fullmatch(r'benchmark-[A-Za-z0-9._-]+\.txt', fname):
+                fname = 'benchmark-result.txt'
+            clean = _re.sub(r'\x1b\[[0-9;]*m', '', k.get('saved_text') or k['text'])
+            with tempfile.NamedTemporaryFile(dir=rdir, mode='w', encoding='utf-8', delete=False) as f:
+                tmp = pathlib.Path(f.name)
+                try:
+                    f.write(clean)
+                    f.close()
+                    tmp.replace(rdir / fname)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            files = sorted(rdir.glob('benchmark-*.txt'), key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+            for old in files[3:]:
+                old.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"Could not save benchmark report: {exc}") from exc
         return True
     if op == "cleanup_installed":
         removed = []
@@ -1726,6 +1792,7 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 row.update(status='failed', error=str(exc).replace(token, '[REDACTED]')[-1200:])
         return rows
     created_interfaces = []
+    notrack_applied = []
     mtu = min(1200, ar.get('mtu', 1500)-100, br.get('mtu', 1500)-100)
     try:
         if p['engine'] == 'native' and p.get('transport') == 'ipip':
@@ -1741,6 +1808,37 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 checked(node, ['ip', 'addr', 'add', addr, 'peer', peer, 'dev', name], timeout=5)
                 checked(node, ['ip', 'link', 'set', 'dev', name, 'mtu', str(mtu), 'up'], timeout=5)
 
+            loop = right
+            entry = backend = free(b, loop)
+            echo_entry = echo_backend = free(b, loop)
+            echo_name = f"{p['id']}-latency"
+            started.append((b, echo_name))
+            b.call('echo', name=echo_name, ip=loop, port=echo_backend)
+        elif p['engine'] == 'tuntunnel-core' and p.get('transport') == 'tun':
+            step('Setting up L3 TUN tunnel')
+            if a.target == b.target or ar['ip'] == br['ip']:
+                raise RuntimeError('tt-tun requires two distinct endpoints')
+            name = 'tt' + secrets.token_hex(4)
+            net = int(ipaddress.IPv4Address('198.18.0.0')) + 4 * secrets.randbelow(1 << 15)
+            left, right = (str(ipaddress.IPv4Address(net + i)) for i in (1, 2))
+            auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
+            srv_local, srv_remote = (left, right) if reverse else (right, left)
+            cli_local, cli_remote = (right, left) if reverse else (left, right)
+            tmtu = min(1420, ar.get('mtu', 1500) - 80, br.get('mtu', 1500) - 80)
+            launch(server, 'server', dict(
+                mode='tun', listen=endpoint(sr['ip'], tunnel), connect=False,
+                transport='tcpraw', token=auth, tun_name=name,
+                tun_local=srv_local, tun_remote=srv_remote, tun_mtu=tmtu,
+                heartbeat_sec=15, idle_timeout_sec=90, maps=[],
+            ), 'tuntunnel-core')
+            launch(client, 'client', dict(
+                mode='tun', peer=endpoint(sr['ip'], tunnel), connect=True,
+                transport='tcpraw', token=auth, tun_name=name,
+                tun_local=cli_local, tun_remote=cli_remote, tun_mtu=tmtu,
+                heartbeat_sec=15, idle_timeout_sec=90, maps=[],
+            ), 'tuntunnel-core')
+            created_interfaces.extend([(server, name), (client, name)])
+            time.sleep(0.5)
             loop = right
             entry = backend = free(b, loop)
             echo_entry = echo_backend = free(b, loop)
@@ -1839,6 +1937,13 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                              cert_pem, ca, opts.streams, opts.pool, opts.objective, mtu,
                              not wrapped and (opts.udp or opts.objective == 'gaming'),
                              None if wrapped else echo_entry, None if wrapped else echo_backend)
+            if p.get('notrack'):
+                tag = f"tb-{p['id'][:16]}-{tunnel}"
+                for node, inf, outf in ((server, '--dport', '--sport'), (client, '--sport', '--dport')):
+                    for ch, fl in (('PREROUTING', inf), ('OUTPUT', outf)):
+                        rule = ['iptables', '-t', 'raw', '-A', ch, '-p', 'tcp', fl, str(tunnel), '-m', 'comment', '--comment', tag, '-j', 'NOTRACK']
+                        node.call('run', argv=rule, timeout=5)
+                        notrack_applied.append((node, ['iptables', '-t', 'raw', '-D', *rule[4:]]))
             if p.get('outer_tls'):
                 cc = cc.replace(endpoint(loop, inner), endpoint(loop, bridge))
             echo_name = f"{p['id']}-latency"
@@ -1927,6 +2032,9 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             except (RuntimeError, OSError): pass
         try: b.call('stop', name=f"{p['id']}-iperf")
         except (RuntimeError, OSError): pass
+        for node, del_cmd in notrack_applied:
+            try: node.call('run', argv=del_cmd, timeout=5)
+            except Exception: pass
         for node, ifname in created_interfaces:
             try: node.call('run', argv=['ip', 'link', 'del', 'dev', ifname], timeout=5)
             except Exception: pass
@@ -2030,6 +2138,30 @@ def tunnel_scripts(profile_id, engine=None):
     return info
 
 
+def setup_commands(report, top=4):
+    """One `tuntunnel create` per top-ranked transport, carrying the exact tested objective params."""
+    obj = report.get('objective') or 'balance-speed'
+    a_ip = (report.get('a') or {}).get('chosen', {}).get('ip')
+    b_ip = (report.get('b') or {}).get('chosen', {}).get('ip')
+    maps = report.get('settings', {}).get('maps') or '443=443'
+    if not (a_ip and b_ip):
+        return []
+    rows = {r.get('profile'): r for r in report.get('results', [])}
+    out = []
+    for pid in report.get('ranking', [])[:top]:
+        r = rows.get(pid) or {}
+        cmd = (f'tuntunnel create --profile {pid} --iran-ip {a_ip} --abroad-ip {b_ip} '
+               f'--maps {maps} --tune {obj} --pool {report.get("settings", {}).get("pool", 48)}')
+        # ponytail: only force direction when the measured orientation differs from the profile default
+        prof = next((p for p in PROFILES if p['id'] == pid), {})
+        default = 'reverse' if carrier_reverse(prof) else 'direct' if prof else None
+        if (r.get('speed_orientation') and default and r['speed_orientation'] != default
+                and prof.get('engine') not in ('native', 'spoof', 'split-xhttp')):  # direct-only engines
+            cmd += f' --direction {r["speed_orientation"]}'
+        out.append((pid, cmd + ' -y'))
+    return out
+
+
 def print_results(report):
     results = [r for r in report.get('results', []) if r.get('status') != 'filtered']
     ranking = report.get('ranking', [])
@@ -2093,9 +2225,117 @@ def print_results(report):
             if len(ranking) > 1:
                 print(f'|   Runner-ups               : {", ".join(ranking[1:4])}')
             print(line)
+            cmds = setup_commands(report)
+            if cmds:
+                print('| ONE-COMMAND SETUP (run on Iran server; then on Foreign: tuntunnel link apply <printed link>)')
+                for i, (pid, cmd) in enumerate(cmds, 1):
+                    print(f'|  {i}. {pid}')
+                    print(f'|     {cmd}')
+                print(line)
     else:
         print('| BEST TRANSPORT: None (no result met all ranking criteria)                                                                        |')
         print(line)
+
+
+def format_saved_table(report):
+    """Pretty box-drawn table of transports that passed in >=1 direction, with ✗ for any failed direction."""
+    obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
+    obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
+    a_ip = (report.get('a') or {}).get('chosen', {}).get('ip') or '-'
+    b_ip = (report.get('b') or {}).get('chosen', {}).get('ip') or '-'
+    dur = report.get('duration_seconds', 0)
+    pool = report.get('settings', {}).get('pool', 48)
+    ts = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())
+
+    all_rows = report.get('results', [])
+    passed = []
+    for r in all_rows:
+        s = r.get('summary') or {}
+        d = s.get('up_mbps', (r.get('direct') or {}).get('mbps'))
+        rv = s.get('down_mbps', (r.get('reverse') or {}).get('mbps'))
+        d_ok = isinstance(d, (int, float)) and d > 0
+        r_ok = isinstance(rv, (int, float)) and rv > 0
+        if d_ok or r_ok:
+            passed.append((r, d if d_ok else None, rv if r_ok else None, s))
+
+    rank_idx = {pid: i for i, pid in enumerate(report.get('ranking', []))}
+    passed.sort(key=lambda x: (
+        0 if x[0].get('profile') in rank_idx else (1 if (x[1] and x[2]) else 2),
+        rank_idx.get(x[0].get('profile'), 999),
+        -max(x[1] or 0, x[2] or 0),
+    ))
+
+    cols = [('#', 3, '>'), ('TRANSPORT', 20, '<'), ('ENGINE', 14, '<'),
+            ('DIRECT (IR→AB)', 15, '>'), ('REVERSE (AB→IR)', 15, '>'),
+            ('PING p50', 9, '>'), ('PING p95', 9, '>'), ('RAM', 8, '>'), ('STATUS', 8, '^')]
+    bar = lambda l, m, r: l + m.join('─' * (w + 2) for _, w, _ in cols) + r
+    row_line = lambda vals: '│' + '│'.join(f' {v:{al}{w}} ' for v, (_, w, al) in zip(vals, cols)) + '│'
+    inner_w = sum(w + 2 for _, w, _ in cols) + len(cols) - 1
+
+    out = [
+        f'┌{"─" * inner_w}┐',
+        f'│ {f"TUNTUNNEL BENCHMARK RESULT · {ts}":<{inner_w - 2}} │',
+        f'│ {f"Profile: {obj_name} ({obj_key}) | Path: {a_ip} <-> {b_ip} | Passed: {len(passed)}/{len(all_rows)} | {dur:.1f}s | Pool: {pool}"[:inner_w - 2]:<{inner_w - 2}} │',
+        bar('├', '┬', '┤'),
+        row_line([t for t, _, _ in cols]),
+        bar('├', '┼', '┤'),
+    ]
+    if not passed:
+        out.append(f'│ {"No transport passed in either direction.":<{inner_w - 2}} │')
+    else:
+        for i, (r, d, rv, s) in enumerate(passed, 1):
+            p50 = s.get('rtt_p50_ms')
+            p95 = s.get('loaded_rtt_p95_ms') or s.get('rtt_p95_ms')
+            ram = s.get('rss_peak_mib')
+            vals = [
+                str(i),
+                (r.get('profile') or '-')[:20],
+                (r.get('engine') or '-')[:14],
+                f'{d:.1f} Mbps' if d is not None else '✗',
+                f'{rv:.1f} Mbps' if rv is not None else '✗',
+                f'{p50:.1f} ms' if isinstance(p50, (int, float)) and p50 > 0 else '✗',
+                f'{p95:.1f} ms' if isinstance(p95, (int, float)) and p95 > 0 else '✗',
+                f'{ram:.1f} M' if isinstance(ram, (int, float)) and ram > 0 else '-',
+                'BOTH' if (d is not None and rv is not None) else '1-WAY',
+            ]
+            out.append(row_line(vals))
+    out.append(bar('└', '┴', '┘'))
+
+    cmds = setup_commands(report)
+    if cmds:
+        out.append('')
+        out.append('ONE-COMMAND SETUP (run on Iran server; then on Foreign: tuntunnel link apply <link>):')
+        for i, (pid, cmd) in enumerate(cmds, 1):
+            out.append(f'  {i}. {pid}')
+            out.append(f'     {cmd}')
+    return '\n'.join(out) + '\n'
+
+
+def save_text_report(text, directory=None, filename=None, keep=3):
+    """Save timestamped benchmark text report in ~/tuntunnel (/root/tuntunnel), keeping the 3 newest."""
+    rdir = pathlib.Path(directory or os.environ.get('TT_REPORT_DIR') or (pathlib.Path.home() / 'tuntunnel')).expanduser()
+    rdir.mkdir(parents=True, exist_ok=True)
+    if not filename:
+        filename = f"benchmark-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.txt"
+    dst = rdir / filename
+    n = 1
+    while dst.exists():
+        stem = filename[:-4] if filename.endswith('.txt') else filename
+        dst = rdir / f'{stem}-{n}.txt'
+        n += 1
+    clean = re.sub(r'\x1b\[[0-9;]*m', '', text)
+    with tempfile.NamedTemporaryFile(dir=rdir, mode='w', encoding='utf-8', delete=False) as f:
+        tmp = pathlib.Path(f.name)
+        try:
+            f.write(clean)
+            f.close()
+            tmp.replace(dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+    files = sorted(rdir.glob('benchmark-*.txt'), key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    for old in files[keep:]:
+        old.unlink(missing_ok=True)
+    return dst
 
 
 def save_report(path, report):
@@ -2128,6 +2368,7 @@ def main():
     parser.add_argument('--rounds', type=int, help='Override selected usage profile trial count')
     parser.add_argument('--streams', type=int, help='Override selected usage profile parallel streams')
     parser.add_argument('--pool', type=int, default=48, help='BackPack connection_pool')
+    parser.add_argument('--maps', default='443=443', help='Port maps put into the printed one-command setups (entry=target,...)')
     parser.add_argument('--omit', type=int, default=1, help='iperf warmup seconds')
     parser.add_argument('--start-timeout', type=int, default=12)
     parser.add_argument('--allow-raw', action='store_true', default=True, help='Opt in to IPv4 ICMP raw sockets; root required. (Default: True)')
@@ -2194,6 +2435,8 @@ def main():
     import re
     if not re.fullmatch(r'[1-9][0-9]*(?:\.[0-9]+)?[KMG]?', opts.udp_rate):
         parser.error('invalid --udp-rate')
+    if not re.fullmatch(r'\d{1,5}(=\d{1,5})?(,\d{1,5}(=\d{1,5})?)*', opts.maps):
+        parser.error('invalid --maps (use entry=target,entry=target)')
     selected = set(opts.profiles.split(',')) if opts.profiles else {p['id'] for p in PROFILES}
     unknown = selected - {p['id'] for p in PROFILES}
     if unknown:
@@ -2246,7 +2489,7 @@ def main():
                       objective=opts.objective,
                       a=dict(host='Iran (paired agent)', chosen=aa, inventory=ai),
                       b=dict(host='Abroad (local)', chosen=bb, inventory=bi),
-                      settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'udp', 'udp_rate']},
+                      settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'udp', 'udp_rate', 'maps']},
                       results=[], ranking=[], notes=[
                           'up=Iran to Abroad (Direct); down=Abroad to Iran (Reverse); received application goodput',
                           'connection keys refer to which host initiates the carrier; IPIP uses the sending host',
@@ -2398,15 +2641,22 @@ def main():
         report['duration_seconds'] = round(time.monotonic() - started, 2)
         path = save_report(opts.output, report)
         ui(f'Finished | elapsed {report["duration_seconds"]:.1f}s')
-        print_results(report)
         import contextlib, io
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             print_results(report)
-        for n_ in (a, b):
-            try: n_.call('ui_done', text=buf.getvalue(), timeout=3)
-            except Exception: pass
+        print(buf.getvalue(), end='')
+        saved_text = format_saved_table(report)
+        obj_slug = re.sub(r'[^A-Za-z0-9_-]+', '-', str(report.get('objective') or 'bench')).strip('-')
+        saved_name = f"benchmark-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{obj_slug}.txt"
+        txt_path = save_text_report(saved_text, filename=saved_name, keep=3)
+        # The local side already saved the report; send it only to the Iran peer.
+        try:
+            a.call('ui_done', text=buf.getvalue(), saved_text=saved_text, saved_name=txt_path.name, timeout=3)
+        except Exception as exc:
+            print(f'Could not confirm report delivery to Iran: {exc}', file=sys.stderr)
         print('Saved JSON report:', path)
+        print('Saved text report:', txt_path)
         return 0 if report['ranking'] else 2
     finally:
         for node in reversed(nodes):

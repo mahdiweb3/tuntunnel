@@ -27,6 +27,7 @@ type carrier struct {
 	cfg             config
 	ws, mux, secure bool
 	raw             bool
+	mimic, quantum  bool
 	tlsServer       *tls.Config
 	tlsClient       *tls.Config
 	httpClient      *http.Client
@@ -53,6 +54,12 @@ func newCarrier(cfg config) (*carrier, error) {
 		k.ws, k.mux = true, true
 	case "wssmux":
 		k.ws, k.mux, k.secure = true, true, true
+	case "httpmux":
+		k.mimic, k.mux, k.raw = true, true, true
+	case "httpsmux":
+		k.mimic, k.mux, k.secure, k.raw = true, true, true, true
+	case "quantum":
+		k.quantum, k.mux, k.secure, k.raw = true, true, true, true
 	default:
 		return nil, fmt.Errorf("unknown transport %q", cfg.Transport)
 	}
@@ -259,15 +266,59 @@ func (c *notifyConn) Close() error {
 func smuxConfig() *smux.Config {
 	c := smux.DefaultConfig()
 	c.Version = 2
-	c.MaxReceiveBuffer = 128 << 20
-	c.MaxStreamBuffer = 16 << 20
+	// ponytail: 16 MiB/session + 4 MiB/stream still covers ~500 Mbps x 250 ms BDP; 128/16 MiB let one
+	// busy tunnel balloon to >1 GiB RSS with pool=48.
+	c.MaxReceiveBuffer = 16 << 20
+	c.MaxStreamBuffer = 4 << 20
 	c.MaxFrameSize = 32768
 	c.KeepAliveInterval = 10 * time.Second
 	c.KeepAliveTimeout = 40 * time.Second
 	return c
 }
 
+func (k *carrier) wrapTransport(c net.Conn) net.Conn {
+	if k.mimic {
+		c = newPadConn(c, k.cfg.PadMin, k.cfg.PadMax, k.cfg.DelayMinMs, k.cfg.DelayMaxMs, k.cfg.BurstPct)
+	}
+	if k.quantum {
+		c = newQuantumConn(c, k.cfg.QuantumSize, k.cfg.QuantumFlushMs)
+	}
+	return c
+}
+
 func (k *carrier) dialBase(ctx context.Context) (net.Conn, error) {
+	if k.mimic {
+		c, err := k.dialer().DialContext(ctx, "tcp", k.cfg.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if k.secure {
+			t := tls.Client(c, k.tlsClient)
+			if err := t.HandshakeContext(ctx); err != nil {
+				c.Close()
+				return nil, err
+			}
+			c = t
+		}
+		mc, err := mimicDial(ctx, c, k.cfg.MimicDomain, k.cfg.MimicPath, k.cfg.MimicCookie)
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+		return k.wrapTransport(mc), nil
+	}
+	if k.quantum {
+		c, err := k.dialer().DialContext(ctx, "tcp", k.cfg.Peer)
+		if err != nil {
+			return nil, err
+		}
+		t := tls.Client(c, k.tlsClient)
+		if err := t.HandshakeContext(ctx); err != nil {
+			c.Close()
+			return nil, err
+		}
+		return k.wrapTransport(t), nil
+	}
 	if !k.ws {
 		return k.dialer().DialContext(ctx, "tcp", k.cfg.Peer)
 	}
@@ -370,6 +421,15 @@ func (n *node) servePeers(l net.Listener) {
 	handle := n.onPeer
 	if k.mux {
 		handle = func(c net.Conn) {
+			if k.mimic {
+				mc, err := mimicServe(c, k.cfg.MimicPath)
+				if err != nil {
+					c.Close()
+					return
+				}
+				c = mc
+			}
+			c = k.wrapTransport(c)
 			s, err := smux.Server(c, smuxConfig())
 			if err != nil {
 				c.Close()

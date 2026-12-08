@@ -14,6 +14,8 @@ exec(compile(python, 'tunnel-extra.sh', 'exec'), ns)
 
 with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as output:
     ns['ROOT'] = Path(temp)
+    ns['UNITS'] = Path(temp) / 'units'
+    ns['install_manager'] = lambda: None
     calls = []
     present = set()
 
@@ -36,7 +38,10 @@ with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.String
             ns['create_network_wizard']()
         record = Path(temp) / 'networks' / (name + '.json')
         data = json.loads(record.read_text())
-        assert data['carrier'] == carrier and 'secret' not in data
+        assert data['carrier'] == carrier and 'secret' not in data and data['side'] == 'iran'
+        unit = ns['network_unit'](name)
+        assert unit.exists() and f'net-up {name}' in unit.read_text()  # boot persistence
+        assert ['systemctl', 'enable', unit.name] in calls
         assert data in ns['list_networks']()
         # A cancelled delete must preserve both interface and record.
         with patch('builtins.input', side_effect=[name, 'no']):
@@ -70,8 +75,8 @@ with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.String
         ns['run'] = real_run
         with patch('builtins.input', side_effect=[name, 'yes']):
             ns['delete_network']()
-        assert not record.exists() and ns['device'](data) not in present
+        assert not record.exists() and ns['device'](data) not in present and not unit.exists()
     assert not ns['saved_networks']()
-    assert all(c[0] == 'ip' for c in calls)
+    assert all(c[0] in ('ip', 'systemctl') for c in calls)
     assert 'Deletion cancelled.' in output.getvalue()
-print('PASS: GRE/GRETAP/VXLAN/IPIP create, list, cancel, dependency guard, failure retention, delete; no live changes')
+print('PASS: GRE/GRETAP/VXLAN/IPIP create, boot unit, list, cancel, dependency guard, failure retention, delete; no live changes')

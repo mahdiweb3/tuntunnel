@@ -34,12 +34,12 @@ type config struct {
 	Mode    string `json:"mode"`
 	Token   []byte `json:"token"`
 	// Transport: tcp (default), tcpraw, tcpmux, ws, wss, wsmux, wssmux.
-	Transport string    `json:"transport,omitempty"`
-	CDN       string    `json:"cdn,omitempty"`
-	WSPath    string    `json:"ws_path,omitempty"`
-	Cert      string    `json:"cert,omitempty"` // secure transports, listening side
-	Key       string    `json:"key,omitempty"`
-	Pin       string    `json:"pin,omitempty"` // secure transports, dialing side: hex sha256 of server cert
+	Transport      string    `json:"transport,omitempty"`
+	CDN            string    `json:"cdn,omitempty"`
+	WSPath         string    `json:"ws_path,omitempty"`
+	Cert           string    `json:"cert,omitempty"` // secure transports, listening side
+	Key            string    `json:"key,omitempty"`
+	Pin            string    `json:"pin,omitempty"` // secure transports, dialing side: hex sha256 of server cert
 	Pool           int       `json:"pool,omitempty"`
 	ProxyProtocol  string    `json:"proxy_protocol,omitempty"`
 	XHTTPPath      string    `json:"xhttp_path,omitempty"`
@@ -49,6 +49,22 @@ type config struct {
 	MaxStreams     int       `json:"max_streams,omitempty"`
 	RotateMinSec   int       `json:"rotate_min_sec,omitempty"`
 	RotateMaxSec   int       `json:"rotate_max_sec,omitempty"`
+	MimicDomain    string    `json:"mimic_domain,omitempty"`
+	MimicPath      string    `json:"mimic_path,omitempty"`
+	MimicCookie    string    `json:"mimic_cookie,omitempty"`
+	PadMin         int       `json:"pad_min,omitempty"`
+	PadMax         int       `json:"pad_max,omitempty"`
+	DelayMinMs     int       `json:"delay_min_ms,omitempty"`
+	DelayMaxMs     int       `json:"delay_max_ms,omitempty"`
+	BurstPct       int       `json:"burst_pct,omitempty"`
+	QuantumSize    int       `json:"quantum_size,omitempty"`
+	QuantumFlushMs int       `json:"quantum_flush_ms,omitempty"`
+	TunName        string    `json:"tun_name,omitempty"`
+	TunLocal       string    `json:"tun_local,omitempty"`
+	TunRemote      string    `json:"tun_remote,omitempty"`
+	TunMTU         int       `json:"tun_mtu,omitempty"`
+	HeartbeatSec   int       `json:"heartbeat_sec,omitempty"`
+	IdleTimeoutSec int       `json:"idle_timeout_sec,omitempty"`
 	Maps           []mapping `json:"maps"`
 }
 
@@ -68,6 +84,9 @@ const (
 func (c config) validate() error {
 	if c.Mode == "split-xhttp-iran" || c.Mode == "split-xhttp-exit" {
 		return validateSplitXHTTP(c)
+	}
+	if c.Mode == "tun" {
+		return validateTun(c)
 	}
 	switch c.ProxyProtocol {
 	case "", "off", "v1", "v2":
@@ -186,12 +205,17 @@ func closeWrite(c net.Conn) {
 type onlyW struct{ io.Writer }
 type onlyR struct{ io.Reader }
 
+// ponytail: reuse 256 KiB copy buffers; per-connection allocation dominated RSS under many short streams.
+var copyBufs = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
+
 func splice(a, b net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	cp := func(dst, src net.Conn) {
 		defer wg.Done()
-		io.CopyBuffer(onlyW{dst}, onlyR{src}, make([]byte, 256<<10))
+		buf := copyBufs.Get().(*[]byte)
+		io.CopyBuffer(onlyW{dst}, onlyR{src}, *buf)
+		copyBufs.Put(buf)
 		closeWrite(dst)
 	}
 	go cp(a, b)
@@ -590,6 +614,9 @@ func run(ctx context.Context, cfg config, ready chan<- bound) error {
 	if cfg.Mode == "split-xhttp-iran" || cfg.Mode == "split-xhttp-exit" {
 		return runSplitXHTTP(ctx, cfg, ready)
 	}
+	if cfg.Mode == "tun" {
+		return runTun(ctx, cfg, ready)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if cfg.Mode == "pp" {
@@ -719,13 +746,14 @@ func main() {
 	udpSupport := flag.Bool("udp-support", false, "check UDP mapping support and exit")
 	ppSupport := flag.Bool("proxy-protocol-support", false, "check Proxy Protocol support and exit")
 	splitSupport := flag.Bool("split-xhttp-support", false, "check Split-XHTTP support and exit")
+	extraSupport := flag.Bool("extra-transports-support", false, "check httpmux/httpsmux/quantum/tun support and exit")
 	flag.Parse()
-	if *cdnSupport || *udpSupport || *ppSupport || *splitSupport {
+	if *cdnSupport || *udpSupport || *ppSupport || *splitSupport || *extraSupport {
 		return
 	}
 	if *check != "" {
 		cfg, err := load(*check)
-		if err == nil && cfg.Mode != "pp" && cfg.Mode != "split-xhttp-iran" && cfg.Mode != "split-xhttp-exit" {
+		if err == nil && cfg.Mode != "pp" && cfg.Mode != "split-xhttp-iran" && cfg.Mode != "split-xhttp-exit" && cfg.Mode != "tun" {
 			_, err = newCarrier(cfg)
 		}
 		if err != nil {
