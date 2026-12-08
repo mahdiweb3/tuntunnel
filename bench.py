@@ -916,27 +916,61 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
 # ponytail: one persistent stdio agent per host; EOF kills only its own child groups/files.
 BOARD_UI = r"""
 def draw_bench_board(out, shown, line=None, live=None, rows=None):
-    import os
+    import os, math
     tty = out.isatty() and os.environ.get('TERM') != 'dumb'
-    if tty and shown:
+    if not tty:
+        if line:
+            print(line, file=out)
+            if rows:
+                for item in rows:
+                    print(item, file=out)
+        out.flush()
+        return 0
+    if shown:
         out.write(f'\r\033[{shown}A\033[J')
-    if line:
+    if line and not rows:
         print(line, file=out)
-    visible = []
-    if tty:
-        try:
-            width, height = os.get_terminal_size(out.fileno())
-        except OSError:
-            width, height = 80, 24
-        visible = [live] if live else []
-        if rows and height >= 7:
-            top, header, separator, *body, bottom = rows
-            limit = max(1, height - 7)
-            visible += [top, header, separator, *body[:limit], bottom]
-            if len(body) > limit:
-                visible.append(f'  Showing {limit}/{len(body)} rows · full results below after the test')
-        for item in visible:
-            print(item[:max(1, width - 1)], file=out)
+    try:
+        width, height = os.get_terminal_size(out.fileno())
+    except OSError:
+        width, height = 80, 24
+    title = live or (line if rows else None)
+    visible = [title] if title else []
+    if rows and height >= 6:
+        top, header, separator, *body, bottom = rows
+        limit = max(1, height - 6)
+        if len(body) <= limit:
+            visible += [top, header, separator, *body, bottom]
+        else:
+            cols = min(4, max(1, (width + 2) // 41))
+            if cols > 1:
+                short = {'QUEUED': 'Q', 'TESTING': '..', 'FAILED': 'FAIL', 'PARTIAL': '1WAY', 'NO SPEED': 'NOSPD'}
+                def cell(r):
+                    parts = [x.strip() for x in r.split('|')]
+                    if len(parts) < 7:
+                        return r[:38].ljust(38)
+                    d, rv, st = (short.get(parts[i], parts[i].replace(' Mbps', 'M')) for i in (4, 5, 6))
+                    return f'{parts[1]:>2} {parts[2][:15]:<15} {d[:6]:>6}/{rv[:6]:<6} {st[:5]:<5}'
+                cells = [cell(r) for r in body]
+                per = math.ceil(len(cells) / cols)
+                ch = f'{"#":>2} {"PROFILE":<15} {"DIR":>6}/{"REV":<6} {"ST":<5}'
+                g_hdr = ' | '.join([ch] * cols)
+                g_rule = '-' * len(g_hdr)
+                grid = [' | '.join(cells[c * per + i] if c * per + i < len(cells) else ' ' * 38 for c in range(cols)) for i in range(per)]
+                if len(grid) <= limit:
+                    visible += [g_rule, g_hdr, g_rule, *grid, g_rule]
+                else:
+                    active = next((i for i, ln in enumerate(grid) if '..' in ln), 0)
+                    start = max(0, min(active - limit // 3, len(grid) - limit))
+                    visible += [g_rule, g_hdr, g_rule, *grid[start:start + limit], g_rule,
+                                f'  Rows {start + 1}-{start + limit}/{len(grid)} ({len(body)} transports; widen/heighten terminal to fit all)']
+            else:
+                active = next((i for i, ln in enumerate(body) if 'TESTING' in ln), 0)
+                start = max(0, min(active - limit // 3, len(body) - limit))
+                visible += [top, header, separator, *body[start:start + limit], bottom,
+                            f'  Showing {start + 1}-{start + limit}/{len(body)} rows · full results below after the test']
+    for item in visible:
+        print(item[:max(1, width - 1)], file=out)
     out.flush()
     return len(visible)
 """
@@ -2590,11 +2624,12 @@ def main():
             rule = '+' + '-' * (len(header) - 2) + '+'
             lines = [rule, header, rule, *rows, rule]
             if snapshot:
-                ui(line='\n'.join([progress, *lines]))
+                ui(line=progress, rows=lines)
             else:
                 ui(live=progress, rows=lines if rows else None)
 
         numbers = {p['id']: i for i, p in enumerate(run_list, 1)}
+        speed_results = {}
 
         def table_row(p, direct, reverse, status):
             return (f'| {numbers[p["id"]]:>2} | {p["id"]:<18} | {p["engine"]:<9} | '
@@ -2604,29 +2639,49 @@ def main():
             rows = []
             for p in run_list:
                 pid = p['id']
-                values = [tasks.get((pid, way)) or checks[pid].get(way, {}).get('status', 'QUEUED').upper()
-                          for way in ('direct', 'reverse')]
                 if both_links_failed(checks[pid]):
                     continue
+                values = [tasks.get((pid, way)) or checks[pid].get(way, {}).get('status', 'QUEUED').upper()
+                          for way in ('direct', 'reverse')]
                 active = 'TESTING' in values
                 queued = 'QUEUED' in values
                 values = [{'FAILED': '✗', 'UNSUPPORTED': 'N/A', 'SKIPPED': 'N/A'}.get(x, x) for x in values]
-                rows.append((0 if active else 1 if queued else 2,
-                             table_row(p, *values, 'TESTING' if active else 'QUEUED' if queued else 'HELD' if 'OK' in values else 'N/A')))
-            table(progress, [row for _, row in sorted(rows)], snapshot=snapshot)
+                st = ('TESTING' if active else 'QUEUED' if queued
+                      else 'OK' if values == ['OK', 'OK'] else '1-WAY' if 'OK' in values else 'N/A')
+                rows.append(table_row(p, *values, st))
+            table(progress, rows, snapshot=snapshot)
 
         def speed_board(progress, tasks):
             rows = []
-            for p, swapped in eligible:
+            eligible_dir = {p['id']: direction(p, swapped) for p, swapped in eligible}
+            for p in run_list:
                 pid = p['id']
+                if both_links_failed(checks[pid]):
+                    continue
                 row = speed_results.get(pid)
-                status = row['status'].upper() if row else tasks.get((pid, direction(p, swapped)), 'QUEUED')
-                def rate(side):
-                    mbps = ((row or {}).get(side) or {}).get('mbps')
-                    return f'{mbps:.2f} Mbps' if mbps else '-'
-                rows.append(({'TESTING': 0, 'QUEUED': 1}.get(status, 2),
-                             table_row(p, rate('direct'), rate('reverse'), status)))
-            table(progress, [row for _, row in sorted(rows)])
+                if pid not in eligible_dir:
+                    vals = [{'failed': '✗', 'ok': 'OK'}.get(checks[pid].get(w, {}).get('status'), 'N/A') for w in ('direct', 'reverse')]
+                    rows.append(table_row(p, *vals, 'N/A'))
+                    continue
+                if row:
+                    s_sum = row.get('summary') or {}
+                    def rate(side):
+                        key = 'up_mbps' if side == 'direct' else 'down_mbps'
+                        mbps = s_sum.get(key, (row.get(side) or {}).get('mbps'))
+                        if isinstance(mbps, (int, float)) and mbps > 0:
+                            return f'{mbps:.2f} Mbps'
+                        return '✗' if checks[pid].get(side, {}).get('status') == 'failed' else '-'
+                    st = row['status'].upper()
+                    if st == 'PARTIAL':
+                        st = '1-WAY'
+                    elif st == 'FAILED':
+                        st = 'NO SPEED'
+                    rows.append(table_row(p, rate('direct'), rate('reverse'), st))
+                else:
+                    vals = [{'failed': '✗', 'ok': 'OK'}.get(checks[pid].get(w, {}).get('status'), 'N/A') for w in ('direct', 'reverse')]
+                    st = tasks.get((pid, eligible_dir[pid]), 'OK' if vals == ['OK', 'OK'] else '1-WAY')
+                    rows.append(table_row(p, *vals, st))
+            table(progress, rows)
 
         def run(p, swapped, probe_only=False):
             src, dst, src_ip, dst_ip = (b, a, bb, aa) if swapped else (a, b, aa, bb)
@@ -2698,7 +2753,7 @@ def main():
 
             ui(f'     Passed: {len(eligible)}/{total} transports')
             ui(f'2/2  Speed tests · {len(eligible)} transports')
-            speed_results = {}
+            speed_results.clear()
             for p, swapped, r in phase(executor, eligible, '  Measured', run, speed_board):
                 r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped))
                 report['results'].append(r)

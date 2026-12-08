@@ -140,4 +140,23 @@ if __name__ == '__main__':
     test_setup_commands_parse()
     test_ranking_priorities()
     test_text_report_keep3_and_table()
+    # Single live table: all 91 rows visible in-place in compact 3-col grid on 125x40 TTY
+    import io, os
+    from unittest.mock import patch
+    fake_rows = ['+---+', '| # | PROFILE | ENGINE | DIRECT | REVERSE | STATUS | CRYPTO |', '+---+']
+    for i in range(1, 92):
+        fake_rows.append(f'| {i:>2} | proto-{i:<12} | core      |               OK |                ✗ | 1-WAY      | Test                             |')
+    fake_rows.append('+---+')
+    class FakeTTY(io.StringIO):
+        def isatty(self): return True
+        def fileno(self): return 1
+    out = FakeTTY()
+    with patch('os.get_terminal_size', return_value=os.terminal_size((125, 40))):
+        shown = bench.draw_bench_board(out, 0, live='  Checking links  91/182', rows=fake_rows)
+    txt = out.getvalue()
+    assert 'proto-1 ' in txt and 'proto-91 ' in txt and 'Showing' not in txt and shown <= 40, (shown, len(txt))
+    assert not bench.both_links_failed({'direct': {'status': 'failed'}, 'reverse': {'status': 'ok'}})
+    assert not bench.both_links_failed({'direct': {'status': 'failed'}})
+    assert bench.both_links_failed({'direct': {'status': 'failed'}, 'reverse': {'status': 'failed'}})
+
     print('ok')
