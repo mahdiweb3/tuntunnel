@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.0.2'
+VERSION = '3.0.2.1'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -2141,7 +2141,7 @@ def choose(title, options, default=None, allow_back=True, exit_label='Back', all
     print(B_LINE)
     valid_keys = {str(i): k for i, (k, _) in enumerate(options, 1)}
     for k, _ in options:
-        valid_keys[str(k).lower()] = k
+        valid_keys.setdefault(str(k).lower(), k)
     suffix = f' {B_SOFT}[{default}]{C_RST}' if default not in (None, '') else ''
     while True:
         try:

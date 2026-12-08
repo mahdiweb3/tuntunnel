@@ -93,9 +93,122 @@ def test_ipv6_pair_listener():
         server.close()
 
 
+def test_choose_numeric_key_collision():
+    with TemporaryDirectory() as tmp:
+        f1 = Path(tmp) / 'benchmark-20261208-000002-balance.txt'
+        f2 = Path(tmp) / 'benchmark-20261208-000001-balance.txt'
+        f1.write_text('FIRST_SAVED\n')
+        f2.write_text('SECOND_SAVED\n')
+        saved = [(f1, 'newest'), (f2, 'older')]
+        with patch.object(cli, 'saved_benchmarks', return_value=saved), \
+             patch.object(cli, '_run_benchmark_engine') as run_bench, \
+             patch.object(cli, 'configure_from_benchmark') as cfg, \
+             patch('builtins.input', side_effect=['1', '2', '0']), \
+             redirect_stdout(io.StringIO()) as out:
+            cli.find_best_tunnel_wizard()
+        run_bench.assert_called_once()
+        cfg.assert_called_once_with('FIRST_SAVED\n')
+        assert 'FIRST_SAVED' in out.getvalue() and 'SECOND_SAVED' not in out.getvalue()
+
+
+def test_all_interactive_menus():
+    def run_inputs(fn, inputs, *args, **kwargs):
+        buf = io.StringIO()
+        with patch('builtins.input', side_effect=list(inputs)), redirect_stdout(buf):
+            return fn(*args, **kwargs), buf.getvalue()
+
+    # 1. Main menu 1..7 + tuntunnel:// link + 0
+    calls = []
+    with patch.object(cli, 'latest_release_version', side_effect=OSError), \
+         patch.object(cli, 'show_system_header'), \
+         patch.object(cli, 'all_tunnels', return_value=[]), \
+         patch.object(cli, 'find_best_tunnel_wizard', side_effect=lambda: calls.append('bench')), \
+         patch.object(cli, 'configure_tunnel_wizard', side_effect=lambda: calls.append('config')), \
+         patch.object(cli, 'spoof_test_wizard', side_effect=lambda: calls.append('spoof_test')), \
+         patch.object(cli, 'create_network_wizard', side_effect=lambda: calls.append('network')), \
+         patch.object(cli, 'manage_tunnels_wizard', side_effect=lambda: calls.append('manage')), \
+         patch.object(cli, 'update_menu', side_effect=lambda: calls.append('update')), \
+         patch.object(cli, 'uninstall', side_effect=lambda: (calls.append('uninstall'), False)[1]), \
+         patch.object(cli, 'join', side_effect=lambda ns: calls.append(('join', ns.code))):
+        run_inputs(cli.wizard, ['1', '2', '3', '4', '5', '6', '7', 'tuntunnel://abc', '0'])
+    assert calls == ['bench', 'config', 'spoof_test', 'network', 'manage', 'update', 'uninstall', ('join', 'tuntunnel://abc')], calls
+
+    # 2. configure_from_benchmark
+    body = (
+        'tuntunnel create --profile tt-ws --iran-ip 1.1.1.1 --abroad-ip 2.2.2.2 --maps 443=443 --tune gaming --pool 16 -y\n'
+        'tuntunnel create --profile tt-tcp --iran-ip 1.1.1.1 --abroad-ip 2.2.2.2 --maps 443=443 --tune balance --pool 48 -y\n'
+    )
+    created = []
+    with patch.object(cli, 'create', side_effect=lambda ns: created.append((ns.profile, ns.name, ns.tunnel_port, ns.maps, ns.tune, ns.pool, ns.side, ns.restart_hours))):
+        run_inputs(cli.configure_from_benchmark, ['2', 'my-t', '31443', '80=80', '6'], body)
+        run_inputs(cli.configure_from_benchmark, ['3'], body)
+    assert created == [('tt-tcp', 'my-t', 31443, '80=80', 'balance', 48, 'iran', 6)], created
+
+    # 3. manage_tunnels_wizard + numeric tunnel name collision
+    dummy = dict(cli.new_pair('1', 'tt-tcp', '1.1.1.1', '2.2.2.2', 30443, cli.parse_maps('443=443', 'tcp')), role='client')
+    with patch.object(cli, 'all_tunnels', return_value=[dict(dummy, name='2'), dummy]), \
+         patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(stdout='active')):
+        p1, _ = run_inputs(cli.select_tunnel_prompt, ['1'], 'Pick')
+        p2, _ = run_inputs(cli.select_tunnel_prompt, ['2'], 'Pick')
+    assert (p1, p2) == ('2', '1'), (p1, p2)
+
+    mcalls = []
+    with patch.object(cli, 'all_tunnels', return_value=[dummy]), \
+         patch.object(cli, 'load', return_value=dummy), \
+         patch.object(cli, 'matching_benchmark_for_tunnel', return_value=None), \
+         patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(stdout='active')), \
+         patch.object(cli, 'single_tunnel_menu', side_effect=lambda n: mcalls.append(('single', n))), \
+         patch.object(cli, 'optimize_tunnel_wizard', side_effect=lambda n, matched=None: mcalls.append(('opt', n))), \
+         patch.object(cli, 'status_table', side_effect=lambda: mcalls.append('status')), \
+         patch.object(cli, 'health_check', side_effect=lambda fix=False: mcalls.append('health')), \
+         patch.object(cli, 'link_test', side_effect=lambda n: mcalls.append(('test', n))), \
+         patch.object(cli, 'tunnel_metrics', side_effect=lambda: mcalls.append('metrics')), \
+         patch.object(cli, 'restart_all', side_effect=lambda: mcalls.append('restart_all')), \
+         patch.object(cli, 'auto_refresh', side_effect=lambda **kw: mcalls.append(('ar', kw))):
+        run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '4', '5', '6', '1', '7', '8', '9', '2', '0'])
+    assert mcalls == [('single', '1'), ('opt', '1'), 'status', 'health', ('test', '1'), 'metrics', 'restart_all', ('ar', {'off': True})], mcalls
+
+    # 4. single_tunnel_menu (with matched + optimize + switch_best)
+    scalls = []
+    matched = (Path('benchmark-x.txt'), cli.parse_saved_setups(body))
+    with patch.object(cli, 'load', return_value=dummy), \
+         patch.object(cli, 'matching_benchmark_for_tunnel', return_value=matched), \
+         patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(stdout='active')), \
+         patch.object(cli, 'edit_tunnel', side_effect=lambda n, a=None: scalls.append((getattr(a, 'profile', None), getattr(a, 'tune', None), getattr(a, 'pool', None), getattr(a, 'restart_hours', None)))), \
+         patch.object(cli, 'manage', side_effect=lambda act, n: scalls.append(act)), \
+         patch.object(cli, 'health_check', side_effect=lambda n, fix=False: scalls.append('health')), \
+         patch.object(cli, 'link_test', side_effect=lambda n: scalls.append('test')):
+        run_inputs(cli.single_tunnel_menu, ['1', '2', '1', 'y', '3', '1', 'y', '4', '5', '6', '4', '7', '8', '9', '10', '11', '0'], '1')
+    assert scalls == [(None, None, None, None), (None, 'gaming', 48, None), ('tt-ws', 'gaming', 16, None),
+                      'start', 'stop', (None, None, None, 4), 'restart', 'logs', 'health', 'test'], scalls
+
+    # 5. update_menu + create_network_wizard + configure_tunnel_wizard + bench prompts
+    ucalls = []
+    with patch.object(cli, 'update', side_effect=lambda tag=None, beta=False: (ucalls.append((tag, beta)), False)[1]):
+        run_inputs(cli.update_menu, ['1'])
+        run_inputs(cli.update_menu, ['2'])
+        run_inputs(cli.update_menu, ['3', '0', '3', '2.8.3'])
+        run_inputs(cli.update_menu, ['0'])
+    assert ucalls == [(None, False), (None, True), ('v2.8.3', False)], ucalls
+
+    recs = [{'name': 'net1', 'carrier': 'gre', 'iran_ip': '192.0.2.1', 'abroad_ip': '192.0.2.2', 'subnet': '10.9.0.0/30', 'link_id': 100, 'vxlan_port': 4789}]
+    with patch.object(cli, 'saved_networks', return_value=recs), \
+         patch.object(cli, 'run', return_value=SimpleNamespace(returncode=0)):
+        _, out = run_inputs(cli.create_network_wizard, ['5', '1', '1', 'g1', '192.0.2.1', '192.0.2.2', '10.9.0.0/30', '100', 'n', '0'])
+    assert '192.0.2.1 <-> 192.0.2.2' in out
+
+    cfg_created = []
+    with patch.object(cli, 'create', side_effect=lambda ns: cfg_created.append(ns)):
+        run_inputs(cli.configure_tunnel_wizard, ['1', '2', 'tt-tcp', 'mygre', '192.0.2.1', '192.0.2.2', '30443', '1', '443=443', '2', '10.10.0.0/30', '100', '1', '4'])
+    assert len(cfg_created) == 1 and cfg_created[0].profile == 'tt-tcp' and cfg_created[0].carrier == 'gre' and cfg_created[0].restart_hours == 4
+
+    for inp, want in [('1', 'gaming'), ('2', 'ultra-speed'), ('3', 'balance-speed'), ('4', 'balance'), ('', 'balance')]:
+        assert run_inputs(bench.choose_objective, [inp])[0] == want
+
+
 if __name__ == '__main__':
     import sys
-    for test in (test_exact_overlay, test_create_summary, test_beta, test_ipv6_pair_listener):
+    for test in (test_exact_overlay, test_create_summary, test_beta, test_ipv6_pair_listener, test_choose_numeric_key_collision, test_all_interactive_menus):
         if len(sys.argv) == 1 or test.__name__ in sys.argv:
             test()
     print('Management and beta checks passed')
