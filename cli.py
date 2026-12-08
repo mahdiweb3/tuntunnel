@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.0.2.2'
+VERSION = '3.0.2.5'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -1909,18 +1909,16 @@ def load(name):
     return json.loads(path.read_text())
 
 
-def show(d, role):
+def show(d, role, status='active', *, include_link=True):
     iran, abroad = addresses(d)
     direction = d.get('direction', 'direct')
     here_side = side_for(d, role)
-    peer_side = 'abroad' if here_side == 'iran' else 'iran'
-    peer_label = 'Kharej (Abroad Server)' if peer_side == 'abroad' else 'Iran Server'
-    link = setup_link(d)
     print(f"\nTunnel: {d['name']} | Profile: {d['profile']} ({PROFILES[d['profile']]['engine']}) | Direction: {direction} | Role: {role}")
     pp_txt = f" | Proxy Protocol: {d['proxy_protocol']}" if d.get('proxy_protocol', 'off') != 'off' else ''
     rh_txt = f" | Auto-Restart: every {int(d['restart_hours'])}h" if int(d.get('restart_hours') or 0) > 0 else ''
     print(f"Servers: Iran {d['iran_ip']} <-> Abroad {d['abroad_ip']}")
-    print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']}{pp_txt}{rh_txt}")
+    tune_txt = f" | Tune: {d['tune']}" if d.get('tune') else ''
+    print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']} | Pool: {d.get('pool', 48)}{tune_txt}{pp_txt}{rh_txt}")
     if PROFILES[d['profile']]['engine'] == 'spoof':
         print(f"Spoof: send={d.get('spoof_send', 'tcp')} recv={d.get('spoof_recv', 'udp')} src_port={d.get('spoof_port', 443)} | IPs: {len(d.get('spoof_ips', []))}")
     if PROFILES[d['profile']]['engine'] == 'split-xhttp':
@@ -1928,9 +1926,11 @@ def show(d, role):
         print(f"Client link: tuntunnel share {d['name']} <CLIENT_UUID>")
     for m in d['maps']:
         print(f"Forward: {d['entry_bind']}:{m['entry']} -> {d['target']}:{m['target']} ({m['network']})")
-    print(f'Service: {unit_name(d["name"])} (active)')
+    print(f'Service: {unit_name(d["name"])} ({status})')
+    if not include_link:
+        return
     if here_side == 'iran':
-        print('\nForeign setup link (contains credentials; share privately):\n' + link)
+        print('\nForeign setup link (contains credentials; share privately):\n' + setup_link(d))
     else:
         print('\nForeign configuration ready. No setup link here; paste the Iran link on this server.')
 
@@ -2104,7 +2104,7 @@ def show_system_header():
     print(B_LINE)
 
 
-def prompt(label, default=None, validator=None, allow_back=True):
+def prompt(label, default=None, validator=None, allow_back=True, *, zero_is_value=False):
     suffix = f' {B_SOFT}[{default}]{C_RST}' if default not in (None, '') else ''
     while True:
         try:
@@ -2114,7 +2114,7 @@ def prompt(label, default=None, validator=None, allow_back=True):
                 raw = str(default)
             else:
                 raise Back()
-        if allow_back and raw.lower() in ('b', 'back', '0'):
+        if allow_back and (raw.lower() in ('b', 'back') or (raw == '0' and not zero_is_value)):
             raise Back()
         if not raw and default not in (None, ''):
             raw = str(default)
@@ -2292,7 +2292,7 @@ def configure_from_benchmark(text):
                          validator=lambda v: v if parse_maps(v, ns.network or 'both') else v)
         if PROFILES[pid]['engine'] != 'native':
             ns.restart_hours = prompt('Auto-restart every N hours on both servers (0 = off, 1-168)', '0',
-                                      validator=restart_interval)
+                                      validator=restart_interval, zero_is_value=True)
     except Back:
         return
     ns.side = 'iran'
@@ -2766,7 +2766,7 @@ def configure_tunnel_wizard():
                 state['proxy_protocol'] = pp
                 restart_hours = 0
                 if profile['engine'] != 'native':
-                    restart_hours = prompt('Auto-restart every N hours on both servers (0 = off, 1-168)', str(state.get('restart_hours', 0)), validator=restart_interval)
+                    restart_hours = prompt('Auto-restart every N hours on both servers (0 = off, 1-168)', str(state.get('restart_hours', 0)), validator=restart_interval, zero_is_value=True)
                 state['restart_hours'] = restart_hours
                 create(argparse.Namespace(
                     name=state['name'], profile=state['profile'], direction=state['direction'],
@@ -3190,22 +3190,66 @@ def edit_tunnel(name, args=None):
         if d.get('adapter_port') in used_ports:
             d['adapter_port'] = next_free_port(d['port'], used_ports)
     else:
-        print(f"\n=== Edit Tunnel: {name} (Press Enter to keep current value, 0/b to cancel) ===")
-        d['profile'] = choose('Select Transport Method', [(k, f"{k:18} ({v['engine']})") for k, v in PROFILES.items()], default=d['profile'])
-        d['direction'] = choose('Tunnel Direction', [('reverse', 'Reverse Tunnel'), ('direct', 'Direct Tunnel')], default=d.get('direction', 'reverse'))
-        d['iran_ip'] = prompt('Iran Server IP', d['iran_ip'], validator=valid_ip)
-        d['abroad_ip'] = prompt('Foreign Server IP', d['abroad_ip'], validator=valid_ip)
-        d['port'] = prompt('Tunnel Port', str(d['port']), validator=lambda v: port(v, 'Tunnel port'))
-        net = choose('Forwarded Protocol', [('both', 'TCP + UDP'), ('tcp', 'TCP only'), ('udp', 'UDP only')], default=cur_net)
-        maps_raw = prompt('Port Mappings (entry=target,comma-separated)', cur_maps, validator=lambda v: v if parse_maps(v, net) else v)
-        d['maps'] = parse_maps(maps_raw, net)
-        used_ports = {d['port']} | {m['entry'] for m in d['maps']} | {m['target'] for m in d['maps']}
-        d['adapter_port'] = next_free_port(d['port'], used_ports)
-        d['pool'] = prompt('Connection Pool (1-256)', str(d.get('pool', 48)), validator=valid_pool)
-        if PROFILES[d['profile']]['engine'] != 'native' and net != 'udp':
-            d['proxy_protocol'] = choose('Proxy Protocol', [('off', 'Off'), ('v2', 'Proxy Protocol v2'), ('v1', 'Proxy Protocol v1')], default=d.get('proxy_protocol', 'off'))
-        else:
-            d['proxy_protocol'] = 'off'
+        original = d.copy()
+        while True:
+            cur_maps = ','.join(f"{m['entry']}={m['target']}" for m in d['maps'])
+            cur_net = d['maps'][0].get('network', 'both') if d['maps'] else 'both'
+            non_native = PROFILES[d['profile']]['engine'] != 'native'
+            e_opts = [
+                ('ports', f"Forwarded Ports & Protocol ({cur_maps} | {cur_net})"),
+                ('tport', f"Tunnel Port ({d['port']})"),
+                ('profile', f"Transport Method ({d['profile']})"),
+                ('direction', f"Direction ({d.get('direction', 'reverse')})"),
+                ('ips', f"Server IPs ({d['iran_ip']} <-> {d['abroad_ip']})"),
+                ('pool', f"Connection Pool ({d.get('pool', 48)})"),
+            ]
+            if non_native and cur_net != 'udp':
+                e_opts.append(('pp', f"Proxy Protocol ({d.get('proxy_protocol', 'off')})"))
+            if non_native:
+                e_opts.append(('restart_hours', f"Auto-Restart ({int(d.get('restart_hours') or 0)}h; 0 = off)"))
+            e_opts.append(('save', 'Save & Apply Changes' + (' *' if d != original else '')))
+            try:
+                field = choose(f"Edit Tunnel: {name}", e_opts, exit_label='Cancel')
+            except Back:
+                return
+            try:
+                if field == 'save':
+                    if d == original:
+                        print('No changes made.')
+                        return
+                    used = {d['port']} | {m[k] for m in d['maps'] for k in ('entry', 'target')}
+                    candidate = dict(d, adapter_port=next_free_port(d['port'], used)) if d.get('adapter_port') in used else d
+                    validate(candidate)
+                    d = candidate
+                    break
+                elif field == 'ports':
+                    net = choose('Forwarded Protocol', [('both', 'TCP + UDP'), ('tcp', 'TCP only'), ('udp', 'UDP only')], default=cur_net)
+                    maps_raw = prompt('Port Mappings (entry=target, comma-separated)', cur_maps, validator=lambda v: v if parse_maps(v, net) else v)
+                    d['maps'] = parse_maps(maps_raw, net)
+                    if net == 'udp':
+                        d['proxy_protocol'] = 'off'
+                elif field == 'tport':
+                    d['port'] = prompt('Tunnel Port', str(d['port']), validator=lambda v: port(v, 'Tunnel port'))
+                elif field == 'profile':
+                    d['profile'] = choose('Select Transport Method', [(k, f"{k:18} ({v['engine']})") for k, v in CREATE_PROFILES.items()], default=d['profile'])
+                    if PROFILES[d['profile']]['engine'] == 'native':
+                        d['proxy_protocol'] = 'off'
+                elif field == 'direction':
+                    d['direction'] = choose('Tunnel Direction', [('reverse', 'Reverse Tunnel'), ('direct', 'Direct Tunnel')], default=d.get('direction', 'reverse'))
+                elif field == 'ips':
+                    iran_ip = prompt('Iran Server IP', d['iran_ip'], validator=valid_ip)
+                    abroad_ip = prompt('Foreign Server IP', d['abroad_ip'], validator=valid_ip)
+                    d.update(iran_ip=iran_ip, abroad_ip=abroad_ip)
+                elif field == 'pool':
+                    d['pool'] = prompt('Connection Pool (1-256)', str(d.get('pool', 48)), validator=valid_pool)
+                elif field == 'pp':
+                    d['proxy_protocol'] = choose('Proxy Protocol', [('off', 'Off'), ('v2', 'Proxy Protocol v2'), ('v1', 'Proxy Protocol v1')], default=d.get('proxy_protocol', 'off'))
+                elif field == 'restart_hours':
+                    d['restart_hours'] = prompt('Auto-restart every N hours (0 = off, 1-168)', str(int(d.get('restart_hours') or 0)), validator=restart_interval, zero_is_value=True)
+            except Back:
+                continue
+            except ValueError as exc:
+                print(f'Invalid settings: {exc}')
     role = 'server' if side_for(d, 'server') == here_side else 'client'
     d['role'] = role
     validate(d)
@@ -3431,30 +3475,32 @@ def single_tunnel_menu(tname):
             st = subprocess.run(['systemctl', 'is-active', unit_name(tname)], capture_output=True, text=True, check=False).stdout.strip() or 'inactive'
             matched = matching_benchmark_for_tunnel(d, purpose='switch')
             opts = [
-                ('edit', 'Edit (ports, transport, direction, IPs, pool)'),
+                ('edit', 'Edit Tunnel (Ports, Transport, IPs, Pool)'),
+                ('info', 'View Tunnel Info'),
                 ('optimize', 'Optimize Tunnel (apply best parameters)'),
             ]
             if matched:
                 best_pid = matched[1][0][0]
                 opts.append(('switch_best', f"Switch to Best Transport ({best_pid} — from benchmark)"))
             if PROFILES.get(d['profile'], {}).get('engine') == 'spoof':
-                opts.append(('spoof_ips', f"Manage Spoof IP List ({len(d.get('spoof_ips', []))} IPs — View/Add/Remove/Replace)"))
+                opts.append(('spoof_ips', f"Manage Spoof IP List ({len(d.get('spoof_ips', []))} IPs)"))
             if PROFILES.get(d['profile'], {}).get('engine') == 'split-xhttp':
-                opts.append(('share', 'Share Client Link (VLESS + XHTTP downloadSettings)'))
+                opts.append(('share', 'Share Client Link (VLESS + XHTTP)'))
             opts += [
-                ('start', 'Start service'),
-                ('stop', 'Stop service'),
-                ('restart', 'Restart service'),
-                ('logs', 'Live / Recent Logs (last 80 lines)'),
-                ('link', 'Setup Link (tuntunnel:// for peer server)'),
-                ('health', 'Health Check & Auto-Fix'),
-                ('test', 'Link Test (ICMP + TCP latency)'),
-                ('delete', 'Delete tunnel permanently'),
+                ('start', 'Start Service'),
+                ('stop', 'Stop Service'),
+                ('restart', 'Restart Service'),
             ]
             if PROFILES[d['profile']]['engine'] != 'native':
-                opts.insert(5, ('auto_restart', f"Auto-Restart Schedule ({d.get('restart_hours', 0)}h; 0 = off)"))
+                opts.append(('auto_restart', f"Auto-Restart ({d.get('restart_hours', 0)}h; 0 = off)"))
+            opts += [
+                ('logs', 'Logs (last 80 lines)'),
+                ('delete', 'Delete Tunnel'),
+            ]
             act = choose(f"Tunnel: {tname} [{d['profile']} | {d.get('direction','direct')} | {st}]", opts)
-            if act == 'edit':
+            if act == 'info':
+                show(d, d.get('role', 'server'), status=st, include_link=False)
+            elif act == 'edit':
                 edit_tunnel(tname)
             elif act == 'optimize':
                 optimize_tunnel_wizard(tname, matched=matching_benchmark_for_tunnel(d, purpose='optimize'))
@@ -3468,20 +3514,10 @@ def single_tunnel_menu(tname):
             elif act == 'auto_restart':
                 cur_rh = int(d.get('restart_hours') or 0)
                 new_rh = prompt('Auto-restart every N hours (0 = off, 1-168)', str(cur_rh),
-                                validator=restart_interval)
+                                validator=restart_interval, zero_is_value=True)
                 edit_tunnel(tname, argparse.Namespace(restart_hours=new_rh, dry_run=False))
-            elif act in ('start', 'stop', 'restart'):
+            elif act in ('start', 'stop', 'restart', 'logs'):
                 manage(act, tname)
-            elif act == 'logs':
-                manage('logs', tname)
-            elif act == 'link' and side_for(d, d.get('role', 'server')) != 'iran':
-                print('\nSetup link is issued on the Iran server only.')
-            elif act == 'link':
-                print(f"\nSetup Link:\n  {setup_link(d)}\n\nOne-line apply on peer server:\n  sudo tuntunnel link apply '{setup_link(d)}'\n\nLegacy TE1 code:\n  {encode_code(d)}")
-            elif act == 'health':
-                health_check(tname, fix=True)
-            elif act == 'test':
-                link_test(tname)
             elif act == 'delete':
                 ans = prompt(f"Delete tunnel '{tname}' permanently? [y/N]", 'n')
                 if ans.lower() in ('y', 'yes'):
@@ -3497,12 +3533,9 @@ def manage_tunnels_wizard():
     while True:
         try:
             act = choose('Manage Tunnels', [
-                ('tunnels', 'Manage Tunnels (Edit, Optimize, Switch Transport, Service)'),
+                ('tunnels', 'Manage Tunnels (Info, Edit, Optimize, Service)'),
                 ('optimize', 'Optimize Tunnel (Apply best parameters)'),
-                ('apply', 'Set Up From A Link (Paste tuntunnel:// or TE1: link)'),
                 ('status', 'Status (Live tunnel table)'),
-                ('health', 'Health Check (Diagnose problems & auto-fix)'),
-                ('test', 'Link Test (Latency, loss & TCP port probe)'),
                 ('metrics', 'Tunnel Metrics (Connections, memory, CPU & traffic)'),
                 ('restart_all', 'Restart All (Every tunnel at once)'),
                 ('autorefresh', 'Auto Refresh (Periodic restart every N hours)'),
@@ -3519,17 +3552,8 @@ def manage_tunnels_wizard():
             elif act == 'optimize':
                 tname = select_tunnel_prompt('Select Tunnel to Optimize')
                 optimize_tunnel_wizard(tname, matched=matching_benchmark_for_tunnel(load(tname), purpose='optimize'))
-            elif act == 'apply':
-                side = choose('This Server Side', [('abroad', 'Abroad / Foreign Server'), ('iran', 'Iran Server')], default='1')
-                code = prompt('Paste tuntunnel:// or TE1: Setup Link', validator=lambda v: v if decode_code(v) else v)
-                join(argparse.Namespace(code=code, side=side, role='auto', name=None, dry_run=False, yes=False))
             elif act == 'status':
                 status_table()
-            elif act == 'health':
-                health_check(fix= (os.geteuid() == 0))
-            elif act == 'test':
-                tname = select_tunnel_prompt('Select Tunnel for Link Test')
-                link_test(tname)
             elif act == 'metrics':
                 tunnel_metrics()
             elif act == 'restart_all':
@@ -3777,6 +3801,8 @@ def wizard():
             elif choice == 'uninstall':
                 if uninstall():
                     return
+        except Back:
+            continue
         except (RuntimeError, ValueError, OSError) as exc:
             print(f'  {C_RED}Error: {exc}{C_RST}')
 

@@ -124,13 +124,13 @@ def test_all_interactive_menus():
          patch.object(cli, 'all_tunnels', return_value=[]), \
          patch.object(cli, 'find_best_tunnel_wizard', side_effect=lambda: calls.append('bench')), \
          patch.object(cli, 'configure_tunnel_wizard', side_effect=lambda: calls.append('config')), \
-         patch.object(cli, 'spoof_test_wizard', side_effect=lambda: calls.append('spoof_test')), \
+         patch.object(cli, 'spoof_test_wizard', side_effect=lambda: (calls.append('spoof_test'), cli.choose('Spoof submenu', []))[1]), \
          patch.object(cli, 'create_network_wizard', side_effect=lambda: calls.append('network')), \
          patch.object(cli, 'manage_tunnels_wizard', side_effect=lambda: calls.append('manage')), \
          patch.object(cli, 'update_menu', side_effect=lambda: calls.append('update')), \
          patch.object(cli, 'uninstall', side_effect=lambda: (calls.append('uninstall'), False)[1]), \
          patch.object(cli, 'join', side_effect=lambda ns: calls.append(('join', ns.code))):
-        run_inputs(cli.wizard, ['1', '2', '3', '4', '5', '6', '7', 'tuntunnel://abc', '0'])
+        run_inputs(cli.wizard, ['1', '2', '3', '0', '4', '5', '6', '7', 'tuntunnel://abc', '0'])
     assert calls == ['bench', 'config', 'spoof_test', 'network', 'manage', 'update', 'uninstall', ('join', 'tuntunnel://abc')], calls
 
     # 2. configure_from_benchmark
@@ -165,22 +165,40 @@ def test_all_interactive_menus():
          patch.object(cli, 'tunnel_metrics', side_effect=lambda: mcalls.append('metrics')), \
          patch.object(cli, 'restart_all', side_effect=lambda: mcalls.append('restart_all')), \
          patch.object(cli, 'auto_refresh', side_effect=lambda **kw: mcalls.append(('ar', kw))):
-        run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '4', '5', '6', '1', '7', '8', '9', '2', '0'])
-    assert mcalls == [('single', '1'), ('opt', '1'), 'status', 'health', ('test', '1'), 'metrics', 'restart_all', ('ar', {'off': True})], mcalls
+        run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '3', '4', '5', '6', '2', '0'])
+    assert mcalls == [('single', '1'), ('opt', '1'), 'status', 'metrics', 'restart_all', ('ar', {'off': True})], mcalls
 
-    # 4. single_tunnel_menu (with matched + optimize + switch_best)
+    # 4. single_tunnel_menu (1=edit, 2=info, 3=optimize, 4=switch_best, 5=start, 6=stop, 7=restart, 8=auto_restart, 9=logs, 0=back)
     scalls = []
     matched = (Path('benchmark-x.txt'), cli.parse_saved_setups(body))
     with patch.object(cli, 'load', return_value=dummy), \
          patch.object(cli, 'matching_benchmark_for_tunnel', return_value=matched), \
          patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(stdout='active')), \
          patch.object(cli, 'edit_tunnel', side_effect=lambda n, a=None: scalls.append((getattr(a, 'profile', None), getattr(a, 'tune', None), getattr(a, 'pool', None), getattr(a, 'restart_hours', None)))), \
-         patch.object(cli, 'manage', side_effect=lambda act, n: scalls.append(act)), \
-         patch.object(cli, 'health_check', side_effect=lambda n, fix=False: scalls.append('health')), \
-         patch.object(cli, 'link_test', side_effect=lambda n: scalls.append('test')):
-        run_inputs(cli.single_tunnel_menu, ['1', '2', '1', 'y', '3', '1', 'y', '4', '5', '6', '4', '7', '8', '9', '10', '11', '0'], '1')
+         patch.object(cli, 'manage', side_effect=lambda act, n: scalls.append(act)):
+        _, sout = run_inputs(cli.single_tunnel_menu, ['1', '2', '3', '1', 'y', '4', '1', 'y', '5', '6', '7', '8', '4', '9', '0'], '1')
+    assert 'Servers: Iran 1.1.1.1 <-> Abroad 2.2.2.2' in sout and 'Pool: 48' in sout
+    assert not any(x in sout for x in ('Setup Link', 'Link Test', 'tuntunnel://'))
     assert scalls == [(None, None, None, None), (None, 'gaming', 48, None), ('tt-ws', 'gaming', 16, None),
-                      'start', 'stop', (None, None, None, 4), 'restart', 'logs', 'health', 'test'], scalls
+                      'start', 'stop', 'restart', (None, None, None, 4), 'logs'], scalls
+
+    # 4b. edit_tunnel sub-menu: edit ONLY tunnel port (option 2) without touching transport, then save (9), and cancel (0)
+    installed = []
+    with TemporaryDirectory() as etmp, \
+         patch.object(cli, 'ROOT', Path(etmp)), \
+         patch.object(cli, 'load', side_effect=lambda n: dict(dummy)), \
+         patch.object(cli, 'make_certificate', side_effect=lambda p: ((p/'cert.pem').write_text('C'), (p/'key.pem').write_text('K'))), \
+         patch.object(cli, 'stage_bundle', return_value=Path('/bin/true')), \
+         patch.object(cli, 'install', side_effect=lambda d, r, st, b: installed.append((d['profile'], d['port']))), \
+         patch.object(cli, 'show'):
+        run_inputs(cli.edit_tunnel, ['0'], '1')
+        assert installed == []
+        run_inputs(cli.edit_tunnel, ['9'], '1')
+        run_inputs(cli.edit_tunnel, ['5', '192.0.2.10', '0', '9'], '1')
+        assert installed == []
+        run_inputs(cli.edit_tunnel, ['2', '31999', '9'], '1')
+    assert installed == [('tt-tcp', 31999)], installed
+    assert run_inputs(cli.prompt, ['0'], 'Interval', '4', validator=cli.restart_interval, zero_is_value=True)[0] == 0
 
     # 5. update_menu + create_network_wizard + configure_tunnel_wizard + bench prompts
     ucalls = []
@@ -201,6 +219,16 @@ def test_all_interactive_menus():
     with patch.object(cli, 'create', side_effect=lambda ns: cfg_created.append(ns)):
         run_inputs(cli.configure_tunnel_wizard, ['1', '2', 'tt-tcp', 'mygre', '192.0.2.1', '192.0.2.2', '30443', '1', '443=443', '2', '10.10.0.0/30', '100', '1', '4'])
     assert len(cfg_created) == 1 and cfg_created[0].profile == 'tt-tcp' and cfg_created[0].carrier == 'gre' and cfg_created[0].restart_hours == 4
+
+    def missing_engine(action, **kw):
+        if action == 'which':
+            return {name: '/bin/true' for name in kw['names'] if name in bench.CORE_TOOLS}
+        if action == 'identity':
+            return 0
+        raise RuntimeError('unavailable engine')
+    with redirect_stdout(io.StringIO()) as out:
+        assert bench.confirm_and_install_test_cores([('Foreign', SimpleNamespace(call=missing_engine))], {'spoof-wg'}, auto_yes=True)
+    assert 'will show N/A' in out.getvalue()
 
     for inp, want in [('1', 'gaming'), ('2', 'ultra-speed'), ('3', 'balance-speed'), ('4', 'balance'), ('', 'balance')]:
         assert run_inputs(bench.choose_objective, [inp])[0] == want

@@ -393,9 +393,12 @@ def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
     for label, node, _ in states:
         final_paths = node.call('which', names=engines + list(CORE_TOOLS))
         final_paths.update({n: p for n, p in getattr(node, 'overrides', {}).items() if n in engines and p})
-        missing = [t for t, path in final_paths.items() if not path]
+        missing = [t for t in CORE_TOOLS if not final_paths.get(t)]
         if missing:
             raise RuntimeError(f'[{label}] Required tools unavailable: ' + ', '.join(missing))
+        unavailable = [t for t in engines if not final_paths.get(t)]
+        if unavailable:
+            print(f'[{label}] Affected transports will show N/A: {", ".join(unavailable)}')
         ready = [k for k, v in final_paths.items() if v]
         print(f'  {B_OK}✓ [{label}] Ready cores:{B_RST} {", ".join(ready)}')
     print(B_LINE)

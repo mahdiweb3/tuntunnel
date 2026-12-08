@@ -235,11 +235,14 @@ def run_raw_case(profile, direction):
             order = names if direction == 'reverse' else names[::-1]
             for role, ns in zip(('server', 'client'), order):
                 for i, item in enumerate(cli.config_bundle(d, role, tmp)):
+                    exe = binary(item['engine'], item.get('pin'))
+                    if not exe:
+                        return 'no-binary', item['engine']
                     cfg = tmp / f'{role}-{i}.json'
                     cfg.write_text(json.dumps(item['config']))
                     with open(tmp / f'{role}-{i}.log', 'wb') as log:
                         processes.append(subprocess.Popen(['ip', 'netns', 'exec', ns] +
-                            cli.engine_argv(item['engine'], binary(item['engine'], item.get('pin')), cfg),
+                            cli.engine_argv(item['engine'], exe, cfg),
                             stdout=log, stderr=log, cwd=tmp))
             check = tmp / 'check.py'
             check.write_text('import socket,time,os\nend=time.monotonic()+30\nb=os.urandom(2097152)\n'
