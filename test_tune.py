@@ -136,6 +136,14 @@ def test_ranking_priorities():
 
 
 if __name__ == '__main__':
+    from unittest.mock import patch
+    events = []
+    with patch.object(bench.time, 'sleep', side_effect=lambda n: events.append(('pause', n))):
+        for group in bench.benchmark_batches(list(range(25)), 12):
+            events.append(('run', group))
+    assert events == [('run', list(range(12))), ('pause', 8), ('run', list(range(12, 24))),
+                      ('pause', 8), ('run', [24])], events
+
     test_tune_reaches_configs()
     test_setup_commands_parse()
     test_ranking_priorities()

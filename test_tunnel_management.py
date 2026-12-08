@@ -230,6 +230,17 @@ def test_all_interactive_menus():
         assert bench.confirm_and_install_test_cores([('Foreign', SimpleNamespace(call=missing_engine))], {'spoof-wg'}, auto_yes=True)
     assert 'will show N/A' in out.getvalue()
 
+    with TemporaryDirectory() as tmp:
+        engine = Path(tmp) / 'spoof'
+        engine.symlink_to('/bin/true')  # Discovery only; no spoof traffic in this test.
+        with patch.dict(bench.os.environ, {'TT_BIN_DIR': tmp}):
+            node = bench.Node('local')
+            try:
+                assert node.call('which', names=['spoof'])['spoof'] == str(engine)
+                assert node.inventory()['tools'].get('spoof') == str(engine), 'installed spoof missing from agent inventory'
+            finally:
+                node.close()
+
     for inp, want in [('1', 'gaming'), ('2', 'ultra-speed'), ('3', 'balance-speed'), ('4', 'balance'), ('', 'balance')]:
         assert run_inputs(bench.choose_objective, [inp])[0] == want
 

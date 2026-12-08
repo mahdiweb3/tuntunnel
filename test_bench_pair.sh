@@ -64,7 +64,10 @@ case "${TT_TEST_BLOCK:-none}" in
         fi ;;
     *) exit 1 ;;
 esac
-run_bench ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds 1 --omit 0 --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
+# Smoke checks UI; release QA measures steady-state payload without changing runtime defaults.
+seconds=1 omit=0
+if [ "${TT_TEST_RELEASE:-0}" = 1 ]; then seconds=5 omit=1; fi
+run_bench ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
 python3 - "$scratch/iran.log" "$scratch/report.json" "${TT_TEST_BLOCK:-none}" <<'PY'
@@ -73,6 +76,15 @@ import json, os, re, sys
 
 report = json.loads(Path(sys.argv[2]).read_text())
 rows = report['results']
+if os.environ.get('TT_TEST_RELEASE') == '1':
+    settings = report['settings']
+    assert rows, 'empty release report'
+    assert settings['seconds'] >= 5 and settings['omit'] >= 1, 'release QA needs >=5s measurement and >=1s warm-up'
+    failures = [(r['profile'], r['status'], r.get('reason', '')) for r in rows
+                if r['status'] != 'ok' or not all(
+                    any(run['direction'] == way and run.get('bytes_received', 0) > 0 for run in r['runs'])
+                    for way in ('up', 'down'))]
+    assert not failures, failures
 if os.environ.get('TT_TEST_GRE') == '1':
     import cli
     d = cli.new_pair('smoke', 'tt-tcp', '10.74.8.1', '10.74.8.2', 30443, cli.parse_maps('443=443'),
@@ -127,7 +139,7 @@ for side in ('iran', 'abroad'):
             assert 'tt-tcp' not in speed, side
         if eligible:
             assert 'Measured' in speed and '| PROFILE' in speed, side
-print(f'Both UIs: one final table each, {len(rows)*2} connection checks, {eligible} speed results')
+print(f'Both UIs: one final table each, {len(rows)*2} connection checks, {eligible} speed candidates')
 if sys.argv[3] != 'none':
     row, = json.loads(Path(sys.argv[2]).read_text())['results']
     assert row['connection']['direct']['status'] == 'failed', row

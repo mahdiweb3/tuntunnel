@@ -1268,7 +1268,7 @@ def dispatch(op, k):
             except OSError: pass
         return removed
     if op == "inventory":
-        tools = {x: find_tool(x) for x in ["ip", "iperf3", "openssl", "tuntunnel-core", "gost-dtls", *ENGINE_TOOLS]}
+        tools = {x: find_tool(x) for x in ["ip", "iperf3", "openssl", "tuntunnel-core", "gost-dtls", "spoof", *ENGINE_TOOLS]}
         versions = {}
         for x in ["iperf3"]:
             if tools[x]:
@@ -2451,6 +2451,13 @@ def save_report(path, report):
     return path
 
 
+def benchmark_batches(tasks, size):
+    for start in range(0, len(tasks), size):
+        if start:
+            time.sleep(8)
+        yield tasks[start:start + size]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--role', choices=('iran', 'abroad'), help='Host role; omit for interactive choice')
@@ -2462,7 +2469,7 @@ def main():
     parser.add_argument('--b-ip', help='Explicit selected source IP on abroad server')
     parser.add_argument('--inventory', action='store_true', help='List networks only; no traffic/processes')
     parser.add_argument('--list', action='store_true', help='List encrypted transport+crypto+tool matrix')
-    parser.add_argument('--concurrency', type=int, default=0, help='Parallel test workers (default: 0 = up to 8)')
+    parser.add_argument('--concurrency', type=int, default=0, help='Transports per batch (default: 12, maximum: 12; 8s between batches)')
     parser.add_argument('--profiles', help='Comma-separated IDs; default all (missing tools recorded skipped)')
     parser.add_argument('--camouflage', default='microsoft.com:443', help='TLS1.3 host:port for ShadowTLS/REALITY (HTTP/2 for gRPC/XHTTP)')
     parser.add_argument('--objective', choices=OBJECTIVES, help='Usage profile; interactive selector after network selection')
@@ -2610,7 +2617,7 @@ def main():
         except Exception:
             pass
         import concurrent.futures
-        concurrency = min(total, opts.concurrency or 8)
+        concurrency = min(total, opts.concurrency or 12, 12)
         if concurrency < 1:
             parser.error('--concurrency must be nonnegative and at least one profile must be selected')
         started = time.monotonic()
@@ -2698,24 +2705,30 @@ def main():
                 return dict(profile=p['id'], engine=p['engine'], status='failed', reason=str(exc))
 
         def phase(executor, tasks, name, worker, board):
-            futures = {executor.submit(worker, *task): task for task in tasks}
-            pending = set(futures)
-            done = 0
+            futures = {}
+            pending = set()
+            done = submitted = 0
+
             def redraw():
-                board(f'{name}  {done}/{len(tasks)}', {
-                    (p['id'], direction(p, swapped)): 'QUEUED' if not f.running() else 'TESTING'
-                    for f in pending if not f.done() for p, swapped in (futures[f],)})
+                states = {(p['id'], direction(p, swapped)): 'QUEUED' for p, swapped in tasks[submitted:]}
+                states.update({(p['id'], direction(p, swapped)): 'TESTING' if f.running() else 'QUEUED'
+                               for f in pending if not f.done() for p, swapped in (futures[f],)})
+                board(f'{name}  {done}/{len(tasks)}', states)
+
             try:
-                if pending:
+                for batch in benchmark_batches(tasks, concurrency):
+                    futures = {executor.submit(worker, *task): task for task in batch}
+                    pending = set(futures)
+                    submitted += len(batch)
                     redraw()
-                while pending:
-                    ready, pending = concurrent.futures.wait(pending, timeout=1,
-                        return_when=concurrent.futures.FIRST_COMPLETED)
-                    for future in ready:
-                        p, swapped = futures[future]
-                        yield p, swapped, future.result()
-                        done += 1
-                    redraw()
+                    while pending:
+                        ready, pending = concurrent.futures.wait(pending, timeout=1,
+                            return_when=concurrent.futures.FIRST_COMPLETED)
+                        for future in ready:
+                            p, swapped = futures[future]
+                            yield p, swapped, future.result()
+                            done += 1
+                        redraw()
             except BaseException:
                 for future in futures: future.cancel()
                 for node in reversed(nodes):
@@ -2734,7 +2747,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
             # ponytail: probe both orientations, clean them up, then reopen only the preferred survivor.
             # This keeps open test processes bounded by workers, not catalog size.
-            tasks = [(p, swapped) for p in run_list for swapped in (False, True)]
+            tasks = [(p, swapped) for swapped in (False, True) for p in run_list]
             for p, swapped, r in phase(executor, tasks, '  Checking links',
                                       lambda p, swapped: run(p, swapped, probe_only=True), connection_board):
                 way = direction(p, swapped)
