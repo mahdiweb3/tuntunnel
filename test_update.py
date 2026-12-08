@@ -23,7 +23,7 @@ for value in ('', 'v', '1..2', '1.2.', '../1', '1.2-rc1', '1.02', '۱.۲'):
         pass
     else:
         raise AssertionError(f'accepted invalid version {value!r}')
-for case in ('success', 'manual', 'wide-tag', 'unchanged', 'checksum', 'missing-checksum', 'syntax', 'python', 'wrong-version', 'network', 'backup', 'replace'):
+for case in ('success', 'beta', 'manual', 'wide-tag', 'unchanged', 'checksum', 'missing-checksum', 'syntax', 'python', 'wrong-version', 'network', 'backup', 'replace'):
     with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
         root = Path(temp)
         target = root / 'lib/tunnel-extra.sh'
@@ -50,7 +50,7 @@ for case in ('success', 'manual', 'wide-tag', 'unchanged', 'checksum', 'missing-
         digest = hashlib.sha256(data).hexdigest()
         if case == 'checksum':
             digest = '0' * 64
-        expected_success = case in ('success', 'manual', 'wide-tag')
+        expected_success = case in ('success', 'beta', 'manual', 'wide-tag')
         def local_path(value):
             path = Path(value)
             if str(path).startswith('/usr/local/bin/'):
@@ -60,6 +60,9 @@ for case in ('success', 'manual', 'wide-tag', 'unchanged', 'checksum', 'missing-
         def download(url, **kwargs):
             if case == 'network':
                 raise OSError('offline')
+            if '/releases?' in url:
+                assert case == 'beta'
+                return io.BytesIO(json.dumps([{'tag_name': tag, 'prerelease': True}]).encode())
             if url.endswith('/latest'):
                 assert case != 'manual'
                 return io.BytesIO(json.dumps({'tag_name': tag}).encode())
@@ -78,7 +81,7 @@ for case in ('success', 'manual', 'wide-tag', 'unchanged', 'checksum', 'missing-
             return replace(src, dst)
         with patch.object(ns['urllib'].request, 'urlopen', download), patch.object(ns['shutil'], 'copy2', copy), patch.object(ns['os'], 'replace', swap):
             try:
-                result = ns['update'](tag if case == 'manual' else None)
+                result = ns['update'](tag if case == 'manual' else None, beta=(case == 'beta'))
                 assert expected_success or case == 'unchanged', f'{case} was accepted'
                 assert result == expected_success
             except (RuntimeError, ValueError, OSError):
@@ -94,19 +97,24 @@ for case in ('success', 'manual', 'wide-tag', 'unchanged', 'checksum', 'missing-
             assert binary.read_bytes() == b'old compiled launcher'
         assert config.read_text() == 'preserve'
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-    with patch('builtins.input', side_effect=['2', '../../bad', '2.8.1']), \
-            patch.dict(ns, {'update': lambda tag: tag == 'v2.8.1'}), \
+    with patch('builtins.input', side_effect=['3', '../../bad', '2.8.1']), \
+            patch.dict(ns, {'update': lambda tag, beta=False: tag == 'v2.8.1'}), \
             patch.object(ns['os'], 'execlp') as reload:
         ns['update_menu']()
         reload.assert_called_once_with('bash', 'bash', str(ns['SELF']))
-    with patch('builtins.input', side_effect=['2', '0', '0']), \
-            patch.dict(ns, {'update': lambda tag: (_ for _ in ()).throw(AssertionError('unexpected update'))}):
+    with patch('builtins.input', side_effect=['3', '0', '0']), \
+            patch.dict(ns, {'update': lambda tag, beta=False: (_ for _ in ()).throw(AssertionError('unexpected update'))}):
         ns['update_menu']()
     with patch('builtins.input', side_effect=['1']), \
-            patch.dict(ns, {'update': lambda tag: False if tag is None else None}), \
+            patch.dict(ns, {'update': lambda tag, beta=False: False if tag is None else None}), \
             patch.object(ns['os'], 'execlp') as reload:
         ns['update_menu']()
         reload.assert_not_called()
+    with patch('builtins.input', side_effect=['2']), \
+            patch.dict(ns, {'update': lambda tag, beta=False: tag is None and beta}), \
+            patch.object(ns['os'], 'execlp') as reload:
+        ns['update_menu']()
+        reload.assert_called_once()
 for tag, notice in (('v3.0.10.1', True), ('v3.0.1.1', False), ('v2.99.99', False), ('bad/tag', False), (None, False)):
     options = []
 

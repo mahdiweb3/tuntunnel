@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.0.1.1'
+VERSION = '3.0.2'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -1919,6 +1919,7 @@ def show(d, role):
     print(f"\nTunnel: {d['name']} | Profile: {d['profile']} ({PROFILES[d['profile']]['engine']}) | Direction: {direction} | Role: {role}")
     pp_txt = f" | Proxy Protocol: {d['proxy_protocol']}" if d.get('proxy_protocol', 'off') != 'off' else ''
     rh_txt = f" | Auto-Restart: every {int(d['restart_hours'])}h" if int(d.get('restart_hours') or 0) > 0 else ''
+    print(f"Servers: Iran {d['iran_ip']} <-> Abroad {d['abroad_ip']}")
     print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']}{pp_txt}{rh_txt}")
     if PROFILES[d['profile']]['engine'] == 'spoof':
         print(f"Spoof: send={d.get('spoof_send', 'tcp')} recv={d.get('spoof_recv', 'udp')} src_port={d.get('spoof_port', 443)} | IPs: {len(d.get('spoof_ips', []))}")
@@ -2018,6 +2019,9 @@ def create(args):
     if args.dry_run:
         print(setup_link(data))
         return
+    print(f"Network: {data['carrier']} | Servers: Iran {data['iran_ip']} <-> Abroad {data['abroad_ip']}")
+    if data['carrier'] != 'none':
+        print('Private endpoints: ' + ' <-> '.join(addresses(data)))
     confirm_install(args.yes)
     with tempfile.TemporaryDirectory(prefix='te-stage-') as temp:
         staged = Path(temp) / data['name']
@@ -2235,11 +2239,13 @@ def _run_benchmark_engine():
             os.environ['TE_SUBPROCESS'] = old_subprocess
 
 
-def parse_saved_setups(text):
+def parse_saved_setups(text, *, tested=False):
     """Extract up to 4 `tuntunnel create ...` setup entries from a saved benchmark text report."""
     out = []
     for ln in (text or '').splitlines():
         s = ln.strip()
+        if tested:
+            s = s.removeprefix('Tested: ')
         if s.startswith('tuntunnel create '):
             try:
                 argv = shlex.split(s)[2:]
@@ -2254,7 +2260,7 @@ def parse_saved_setups(text):
             except (ValueError, SystemExit):
                 continue
             out.append((ns.profile, ns, s))
-            if len(out) == 4:
+            if not tested and len(out) == 4:
                 break
     return out
 
@@ -2660,7 +2666,7 @@ def configure_tunnel_wizard():
                         continue
                     state['carrier'] = 'wg'
                 else:
-                    carrier = choose('Private Overlay Carrier', [
+                    carrier = choose(f"Private Overlay Carrier ({state['iran_ip']} <-> {state['abroad_ip']})", [
                         ('none', 'None (Direct over server IPs)'),
                         ('gre', 'GRE Private Network'),
                         ('gretap', 'GRETAP Ethernet Network'),
@@ -2810,10 +2816,11 @@ def net_link(name, up):
 def list_networks():
     records = saved_networks()
     print('\nNetworks Created by TunTunnel (this host)')
-    print(f'{"Name":<20} {"Type":<7} {"Interface":<16} {"Subnet":<19} Status')
+    print(f'{"Name":<18} {"Type":<7} {"Interface":<14} {"Servers":<35} {"Subnet":<18} Status')
     for data in records:
         status = run(['ip', 'link', 'show', 'dev', device(data)], check=False)
-        print(f'{data["name"]:<20} {data["carrier"].upper():<7} {device(data):<16} {data["subnet"]:<19} {"Present" if status.returncode == 0 else "Missing"}')
+        srv = f'{data.get("iran_ip", "?")} <-> {data.get("abroad_ip", "?")}'
+        print(f'{data["name"]:<18} {data["carrier"].upper():<7} {device(data):<14} {srv:<35} {data["subnet"]:<18} {"Present" if status.returncode == 0 else "Missing"}')
     if not records:
         print('No saved networks. Networks created before tracking was added are not included.')
     return records
@@ -2906,6 +2913,8 @@ def create_network_wizard():
                                 subnet=state['subnet'], link_id=state['link_id'], vxlan_port=vxlan_port)
                 role = 'server' if side_for(data, 'server') == state['side'] else 'client'
                 cmds = link_commands(data, role)
+                print(f"\nNetwork: {data['carrier']} | Servers: Iran {data['iran_ip']} <-> Abroad {data['abroad_ip']}")
+                print('Private endpoints: ' + ' <-> '.join(addresses(data)))
                 print('\nGenerated network commands:')
                 for c in cmds:
                     print('  ' + ' '.join(c))
@@ -3288,32 +3297,62 @@ def select_tunnel_prompt(title='Select Tunnel'):
     return choose(title, opts)
 
 
-def matching_benchmark_for_tunnel(d, directory=None):
-    """Return (path, setups) for the newest saved benchmark run between THIS tunnel's exact two servers, else None."""
+def existing_overlay_ends(d, kind, expected):
+    # ponytail: check the currently routed interface, not arbitrary matching /30s.
+    iran = side_for(d, d.get('role', 'server')) == 'iran'
+    local, remote = expected if iran else expected[::-1]
+    try:
+        route, = json.loads(run(['ip', '-j', 'route', 'get', str(remote), 'from', str(local)]).stdout)
+        link, = json.loads(run(['ip', '-j', '-d', 'link', 'show', 'dev', route['dev']]).stdout)
+        info = link['linkinfo']
+        if info['info_kind'] != kind:
+            return ()
+        data = info['info_data']
+        ends = tuple(ipaddress.ip_address(data[k]) for k in ('local', 'remote'))
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, KeyError):
+        return ()
+    return ends if iran else ends[::-1]
+
+
+def matching_benchmark_for_tunnel(d, directory=None, *, purpose=None):
+    """Use only a benchmark of the same ordered server pair and data path."""
     def pair(values):
         return tuple(ipaddress.ip_address(v) for v in values)
 
+    carrier = d.get('carrier', 'none')
     try:
-        valid_pairs = {pair((d['iran_ip'], d['abroad_ip']))}
-        if d.get('carrier', 'none') != 'none':
-            valid_pairs.add(pair(addresses(d)))
+        servers = pair((d['iran_ip'], d['abroad_ip']))
+        expected = servers if carrier == 'none' else pair(addresses(d))
     except (ValueError, KeyError, TypeError):
         return None
     for p, _ in saved_benchmarks(limit=3, directory=directory):
         try:
             body = p.read_text(encoding='utf-8', errors='replace')
-        except OSError:
+            info = re.search(r'^Network: (\S+) \| Servers: (.*?) \| Test IPs: (\S+) <-> (\S+)$', body, re.M)
+            if info:
+                kind, outer, *inner = info.groups()
+                if pair(inner) != expected:
+                    continue
+                outer = pair(outer.split(' <-> '))
+                if carrier != 'none':
+                    if kind != carrier or outer != servers:
+                        continue
+                elif outer != servers and outer != existing_overlay_ends(d, kind, expected):
+                    continue
+            else:
+                # Legacy reports have no outer endpoints; only accept global direct IPs.
+                path = re.search(r'Path:\s*([^\s|]+)\s*<->\s*([^\s|]+)', body)
+                if carrier != 'none' or not all(ip.is_global for ip in servers) or not path or pair(path.groups()) != servers:
+                    continue
+            setups = [item for item in parse_saved_setups(body, tested=purpose is not None)
+                      if pair((item[1].iran_ip, item[1].abroad_ip)) == expected]
+        except (OSError, ValueError):
             continue
-        setups = parse_saved_setups(body)
-        if not setups:
-            continue
-        m = re.search(r'Path:\s*([^\s|]+)\s*<->\s*([^\s|]+)', body)
-        try:
-            if not m or pair(m.groups()) not in valid_pairs:
-                continue
-            setups = [item for item in setups if pair((item[1].iran_ip, item[1].abroad_ip)) == pair(m.groups())]
-        except ValueError:
-            continue
+        if purpose == 'optimize':
+            setups = [item for item in setups if item[0] == d['profile']
+                      and (item[1].direction or profile_direction(item[0])) == direction_for(d)]
+        elif purpose == 'switch':
+            setups = compatible_transports(d, setups)[:4]
         if setups:
             return p, setups
     return None
@@ -3322,20 +3361,46 @@ def matching_benchmark_for_tunnel(d, directory=None):
 def optimize_tunnel_wizard(tname, matched=None):
     """Apply optimal tested parameters (--tune + pool) to an existing tunnel without changing its transport."""
     d = load(tname)
+    if PROFILES[d['profile']]['engine'] == 'native':
+        print('Native IPIP has no tune or connection pool to optimize.')
+        return
     tested = next((ns for pid, ns, _ in matched[1]
                    if pid == d['profile'] and (ns.direction or profile_direction(pid)) == direction_for(d)), None) if matched else None
     default_tune = (tested.tune if tested else None) or d.get('tune') or 'balance-speed'
-    pool_map = {'gaming': 16, 'balance': 16, 'balance-speed': 48, 'ultra-speed': 48}
     goal = choose(f"Optimize '{tname}' ({d['profile']}) — Select Profile", [
-        ('balance-speed', 'Balance speed — stable high throughput (mux=8, pool=48, pad=64)'),
-        ('ultra-speed', 'Ultra speed — maximum throughput (mux=16, pool=48, quantum=64K)'),
-        ('gaming', 'Gaming — lowest ping & jitter (mux=4, pool=16, flush=0ms, pad=0)'),
-        ('balance', 'Balance — lowest RAM/CPU (mux=2, pool=16, quantum=8K)'),
+        (key, key.replace('-', ' ').title() + (' [benchmark-tested]' if tested and tested.tune == key else ' [preset]'))
+        for key in TUNES
     ], default=default_tune)
-    best_pool = tested.pool if (tested and tested.tune == goal) else pool_map[goal]
-    if prompt(f"Apply tune={goal}, pool={best_pool} to '{tname}'? [Y/n]", 'y').lower() not in ('y', 'yes', ''):
+    measured = tested and tested.tune == goal
+    best_pool = tested.pool if measured else d.get('pool', 48)
+    print('Benchmark-tested on this path.' if measured else 'Preset only; no matching measurements for this goal.')
+    if (goal, best_pool) == (d.get('tune'), d.get('pool', 48)):
+        print('Tunnel already uses these settings.')
+        return
+    if not confirm_tunnel_change(d, f"Apply tune={goal}, pool={best_pool} to '{tname}'"):
         return
     edit_tunnel(tname, argparse.Namespace(tune=goal, pool=best_pool, dry_run=False))
+
+
+def confirm_tunnel_change(d, message):
+    if side_for(d, d.get('role', 'server')) != 'iran':
+        print('Run this action on Iran, then apply its updated setup link on Abroad.')
+        return False
+    return prompt(f'{message}? Restarts local tunnel; apply the new link promptly on Abroad. [y/N]', 'n').lower() in ('y', 'yes')
+
+
+def compatible_transports(d, setups):
+    allowed = []
+    for pid, ns, cmd in setups:
+        if pid not in PROFILES:
+            continue
+        candidate = dict(d, profile=pid, direction=ns.direction or profile_direction(pid), tune=ns.tune, pool=ns.pool)
+        try:
+            validate(candidate)
+        except ValueError:
+            continue
+        allowed.append((pid, ns, cmd))
+    return allowed
 
 
 def switch_best_transport_wizard(tname, matched):
@@ -3351,7 +3416,10 @@ def switch_best_transport_wizard(tname, matched):
         print(f"Tunnel '{tname}' already uses {pid} with the same parameters.")
         return
     new_dir = ns.direction or profile_direction(pid)
-    if prompt(f"Switch '{tname}' from {d['profile']} -> {pid} ({new_dir}, tune={ns.tune}, pool={ns.pool})? [Y/n]", 'y').lower() not in ('y', 'yes', ''):
+    if not compatible_transports(d, [(pid, ns, '')]):
+        print('This transport is incompatible with the current tunnel settings.')
+        return
+    if not confirm_tunnel_change(d, f"Switch '{tname}' from {d['profile']} to {pid} ({new_dir}, tune={ns.tune}, pool={ns.pool})"):
         return
     edit_tunnel(tname, argparse.Namespace(profile=pid, direction=new_dir, tune=ns.tune, pool=ns.pool, dry_run=False))
 
@@ -3361,7 +3429,7 @@ def single_tunnel_menu(tname):
         try:
             d = load(tname)
             st = subprocess.run(['systemctl', 'is-active', unit_name(tname)], capture_output=True, text=True, check=False).stdout.strip() or 'inactive'
-            matched = matching_benchmark_for_tunnel(d)
+            matched = matching_benchmark_for_tunnel(d, purpose='switch')
             opts = [
                 ('edit', 'Edit (ports, transport, direction, IPs, pool)'),
                 ('optimize', 'Optimize Tunnel (apply best parameters)'),
@@ -3389,7 +3457,7 @@ def single_tunnel_menu(tname):
             if act == 'edit':
                 edit_tunnel(tname)
             elif act == 'optimize':
-                optimize_tunnel_wizard(tname, matched=matched)
+                optimize_tunnel_wizard(tname, matched=matching_benchmark_for_tunnel(d, purpose='optimize'))
             elif act == 'switch_best' and matched:
                 switch_best_transport_wizard(tname, matched)
             elif act == 'spoof_ips':
@@ -3429,7 +3497,8 @@ def manage_tunnels_wizard():
     while True:
         try:
             act = choose('Manage Tunnels', [
-                ('tunnels', 'Manage Tunnels (Edit, Start/Stop, Logs, Setup Link, Delete)'),
+                ('tunnels', 'Manage Tunnels (Edit, Optimize, Switch Transport, Service)'),
+                ('optimize', 'Optimize Tunnel (Apply best parameters)'),
                 ('apply', 'Set Up From A Link (Paste tuntunnel:// or TE1: link)'),
                 ('status', 'Status (Live tunnel table)'),
                 ('health', 'Health Check (Diagnose problems & auto-fix)'),
@@ -3447,6 +3516,9 @@ def manage_tunnels_wizard():
             if act == 'tunnels':
                 tname = select_tunnel_prompt('Select A Tunnel')
                 single_tunnel_menu(tname)
+            elif act == 'optimize':
+                tname = select_tunnel_prompt('Select Tunnel to Optimize')
+                optimize_tunnel_wizard(tname, matched=matching_benchmark_for_tunnel(load(tname), purpose='optimize'))
             elif act == 'apply':
                 side = choose('This Server Side', [('abroad', 'Abroad / Foreign Server'), ('iran', 'Iran Server')], default='1')
                 code = prompt('Paste tuntunnel:// or TE1: Setup Link', validator=lambda v: v if decode_code(v) else v)
@@ -3532,13 +3604,38 @@ def version_key(value):
 def latest_release_version(timeout):
     repo = 'https://api.github.com/repos/mahdiweb3/tuntunnel/releases/latest'
     with urllib.request.urlopen(repo, timeout=timeout) as response:
-        return release_version(json.load(response)['tag_name'])
+        release = json.load(response)
+        if release.get('prerelease') or release.get('draft'):
+            raise RuntimeError('GitHub has not selected a stable release yet.')
+        return release_version(release['tag_name'])
 
 
-def update(tag=None):
+def latest_beta_version(timeout):
+    base = 'https://api.github.com/repos/mahdiweb3/tuntunnel/releases'
+    tags = []
+    page = 1
+    while True:
+        with urllib.request.urlopen(f'{base}?per_page=100&page={page}', timeout=timeout) as response:
+            releases = json.load(response)
+            links = getattr(response, 'headers', {}).get('Link', '')
+        for release in releases:
+            if release.get('prerelease') and not release.get('draft'):
+                try:
+                    tags.append(release_version(release.get('tag_name')))
+                except ValueError:
+                    continue
+        if not releases or 'rel="next"' not in links:
+            break
+        page += 1
+    if not tags:
+        raise RuntimeError('No published numeric beta release found.')
+    return max(tags, key=version_key)
+
+
+def update(tag=None, *, beta=False):
     root_required()
     latest = tag is None
-    tag = latest_release_version(30) if latest else release_version(tag)
+    tag = (latest_beta_version(30) if beta else latest_release_version(30)) if latest else release_version(tag)
     selected, current = version_key(tag), version_key(VERSION)
     if selected == current or (latest and selected < current):
         print(f'TunTunnel v{VERSION} is already up to date (selected release: {tag}).')
@@ -3616,7 +3713,7 @@ def update(tag=None):
 def update_menu():
     while True:
         try:
-            mode = choose('Update TunTunnel', [('latest', 'Latest version'), ('manual', 'Manual version')])
+            mode = choose('Update TunTunnel', [('latest', 'Latest stable version'), ('beta', 'Latest beta version'), ('manual', 'Manual version')])
         except (Back, KeyboardInterrupt):
             return
         try:
@@ -3624,7 +3721,7 @@ def update_menu():
         except (Back, KeyboardInterrupt):
             continue
         try:
-            if update(tag):
+            if update(tag, beta=mode == 'beta'):
                 sys.stdout.flush()
                 sys.stderr.flush()
                 os.execlp('bash', 'bash', str(SELF))
@@ -3644,7 +3741,7 @@ def wizard():
         latest = latest_release_version(2)
         if version_key(latest) > version_key(VERSION):
             update_label += f' {B_SOFT}(New version available: {latest}; installed: v{VERSION}){C_RST}'
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         pass  # Update discovery is optional; the menu still works offline.
     while True:
         show_system_header()
@@ -3834,8 +3931,9 @@ def parser():
     sh = sub.add_parser('share', help='Print VLESS+XHTTP client link with downloadSettings for split-xhttp')
     sh.add_argument('arg1', help='Tunnel name or client UUID (when only one split-xhttp tunnel exists)')
     sh.add_argument('arg2', nargs='?', help='Client UUID')
-    for name in ('list', 'restart-all', 'update'):
+    for name in ('list', 'restart-all'):
         sub.add_parser(name)
+    sub.add_parser('update').add_argument('--beta', action='store_true', help='Install latest published numeric beta')
     for name in ('status', 'health', 'metrics'):
         p = sub.add_parser(name)
         p.add_argument('name', nargs='?')
@@ -3889,7 +3987,9 @@ def main():
     elif args.command == 'uninstall':
         uninstall()
     elif args.command == 'update':
-        if sys.stdin.isatty():
+        if args.beta:
+            update(beta=True)
+        elif sys.stdin.isatty():
             update_menu()
             wizard()
         else:

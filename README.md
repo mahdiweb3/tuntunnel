@@ -13,7 +13,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.0.1.1)](#supported-protocols--transports-v3011)
+- [Supported Protocols & Transports (v3.0.2)](#supported-protocols--transports-v302)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -29,7 +29,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 | Spoof Tunnel Test | Test whether IP spoofing is feasible on this path (`TCP` & `ICMP`) and recommend the best transport and IP list. |
 | Create Private Network | Create GRE, GRETAP, VXLAN, or IPIP networks; list and delete networks tracked by this script. |
 | Tunnel Management | View and manage configured tunnels. |
-| Update TunTunnel | Install the latest or a chosen release (`Latest version` / `Manual version`) after SHA256 and syntax checks; keep settings and running tunnels unchanged. |
+| Update TunTunnel | Install the latest or a chosen release (`Latest stable version` / `Latest beta version` / `Manual version`) after SHA256 and syntax checks; keep settings and running tunnels unchanged. |
 | Uninstall | Confirm removal of TunTunnel from this host after a verified local backup. |
 
 ### Private network management
@@ -112,7 +112,7 @@ Choose **Update TunTunnel** or run:
 tuntunnel update
 ```
 
-The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash, embedded Python, and that the launcher version matches the release tag, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest version never downgrades a newer build. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Versions that reject four-part release numbers (including v2.8.3) need the installation command above once.
+The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash, embedded Python, and that the launcher version matches the release tag, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest stable and latest beta never downgrade a newer build. Select **Latest beta version** or run `tuntunnel update --beta` to opt in. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Versions that reject four-part release numbers (including v2.8.3) need the installation command above once.
 
 Review downloaded scripts before running them as root. Only use a repository and branch you trust.
 
@@ -129,7 +129,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.0.1.1)
+## Supported Protocols & Transports (v3.0.2)
 
 Choose from **91 transport entries** when creating a tunnel. An additional 25 entries are retained for legacy links and benchmark use.
 
@@ -170,7 +170,9 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 
 The benchmark attempts to remove engines it installed for the test while preserving existing installations. Cleanup can fail after abrupt termination, power loss, or loss of remote connectivity: inspect both servers if interrupted. Other prerequisite packages may be installed through the system package manager and may persist.
 
-The latest three benchmark text reports live in `/root/tuntunnel/`. From **Find Best Tunnel Method**, choose **Run New Benchmark** or open a saved result. Reports show positive results, both transfer directions, latency, and tuning objective; `✗` marks a failing direction. Pick **Configure #1–#4** for a ranked transport instead of pasting a command.
+The latest three benchmark text reports live in `/root/tuntunnel/`. From **Find Best Tunnel Method**, choose **Run New Benchmark** or open a saved result. The full catalog is printed before testing. Only transports whose connection checks fail in both directions are hidden from the connection results. Saved reports keep one-way connections even when throughput could not be measured; `✗` marks a failed direction. Pick **Configure #1–#4** for a ranked transport instead of pasting a command.
+
+Top four are ranked by the selected profile, with the second criterion breaking ties: **Gaming**: lowest p95 RTT, then stability (UDP loss, jitter and consistency); **Ultra speed**: fastest measured direction, then the other; **Balance speed**: fastest measured direction, then lowest p95 RTT; **Balance**: highest completion rate and lowest throughput variation, then lowest p95 RTT. RTT under load is preferred when available. Speed profiles can rank one-way results.
 
 ## Management
 
@@ -186,7 +188,7 @@ The latest three benchmark text reports live in `/root/tuntunnel/`. From **Find 
 
 Removing a tunnel changes service and network configuration. Back up its configuration before removal.
 
-**Optimize Tunnel** applies a tuning preset. **Switch to Best Transport** is offered only for matching saved endpoint pairs. Apply the updated private setup link on the peer after transport or tuning changes; a temporary interruption is possible. New standalone private networks get a boot service.
+Creation and benchmark show both server addresses separately from the GRE (or other overlay) IPs. **Optimize Tunnel** applies measured parameters for the current transport and direction when available; otherwise it offers a labeled preset without changing the pool. **Switch to Best Transport** requires a saved benchmark matching the ordered server IPs and the tunnel path. Rerun older overlay benchmarks without outer addresses. Start changes on Iran. Apply the updated private setup link on the peer after transport or tuning changes; a temporary interruption is possible. New standalone private networks get a boot service.
 
 At the last creation step, set **Auto-Restart** (`0` off, `1–168` hours). `--restart-hours N` sets the same interval on both sides through the setup link. Edit it per tunnel with **Auto-Restart Schedule** or `tuntunnel edit NAME --restart-hours N`, then apply the updated link on the peer. Native IPIP has no daemon to schedule. This is separate from the global `auto-refresh` timer.
 

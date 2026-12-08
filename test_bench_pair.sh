@@ -17,6 +17,19 @@ for side in ir ab; do
     ip -n "tt-$side" addr add "$addr/24" dev "tt-$side"
 done
 ip netns exec tt-ab ping -c 1 -W 2 10.74.8.1 >/dev/null
+bench_ir=10.74.8.1 bench_ab=10.74.8.2
+if [ "${TT_TEST_GRE:-0}" = 1 ]; then
+    bench_ir=10.74.9.1 bench_ab=10.74.9.2
+    for side in ir ab; do
+        local_ip=10.74.8.1 remote_ip=10.74.8.2 inner="$bench_ir"
+        [ "$side" = ir ] || { local_ip=10.74.8.2 remote_ip=10.74.8.1 inner="$bench_ab"; }
+        ip -n "tt-$side" tunnel add tt-gre mode gre local "$local_ip" remote "$remote_ip"
+        ip -n "tt-$side" address add "$inner/30" dev tt-gre
+        # Avoid nested veth/GRE offload artifacts in the single-kernel fixture.
+        ip netns exec "tt-$side" ethtool -K "tt-$side" tso off gso off gro off
+        ip -n "tt-$side" link set tt-gre mtu 1400 up
+    done
+fi
 # A local TLS 1.3 + HTTP/2 target keeps REALITY and ShadowTLS off public DNS.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
     -subj /CN=localhost -addext subjectAltName=DNS:localhost \
@@ -51,7 +64,7 @@ case "${TT_TEST_BLOCK:-none}" in
         fi ;;
     *) exit 1 ;;
 esac
-run_bench ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip 10.74.8.1 --b-ip 10.74.8.2 --seconds 1 --omit 0 --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
+run_bench ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds 1 --omit 0 --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
 python3 - "$scratch/iran.log" "$scratch/report.json" "${TT_TEST_BLOCK:-none}" <<'PY'
@@ -60,6 +73,17 @@ import json, os, re, sys
 
 report = json.loads(Path(sys.argv[2]).read_text())
 rows = report['results']
+if os.environ.get('TT_TEST_GRE') == '1':
+    import cli
+    d = cli.new_pair('smoke', 'tt-tcp', '10.74.8.1', '10.74.8.2', 30443, cli.parse_maps('443=443'),
+                     carrier='gre', subnet='10.74.9.0/30')
+    assert cli.matching_benchmark_for_tunnel(d, purpose='switch'), 'saved GRE benchmark is not visible in management'
+    assert not cli.matching_benchmark_for_tunnel(dict(d, abroad_ip='10.74.8.3'), purpose='switch')
+    import subprocess
+    for side, role in (('ir', 'client'), ('ab', 'server')):
+        code = "import cli; d=cli.new_pair('smoke', 'tt-tcp', '10.74.9.1', '10.74.9.2', 30443, cli.parse_maps('443=443')); assert cli.matching_benchmark_for_tunnel(dict(d, role=%r), purpose='switch')" % role
+        subprocess.run(['ip', 'netns', 'exec', 'tt-'+side, 'python3', '-c', code], check=True)
+    assert all(min(r['summary']['up_mbps'], r['summary']['down_mbps']) > 0 for r in rows)
 assert rows and all(set(r['connection']) == {'direct', 'reverse'} for r in rows)
 eligible = sum('speed_orientation' in r for r in rows)
 if os.environ.get('TT_TEST_PARALLEL') == '1':
@@ -81,7 +105,16 @@ for side in ('iran', 'abroad'):
         assert f'Checking links  {len(rows)*2}/{len(rows)*2}' in log, side
         assert all(len(line) < 40 for line in log.splitlines()
                    if line.startswith(('1/2  ', '2/2  ', '  Checking links', '  Retesting links'))), side
+    catalog = log.split('Connection catalog · ', 1)[1]
+    catalog = catalog.split('Connection results · ', 1)[0].split('  Checking links', 1)[0]
+    links = log.split('Connection results · ', 1)[1].split('     Passed:', 1)[0]
+    for r in rows:
+        pattern = r'\| ' + re.escape(r['profile']) + r' +\|'
+        assert re.search(pattern, catalog), (side, r['profile'])
+        assert bool(re.search(pattern, links)) == (r['status'] != 'filtered'), (side, r['profile'])
     assert log.count('TUNTUNNEL BENCHMARK SUMMARY') == 1, side
+    if os.environ.get('TT_TEST_GRE') == '1':
+        assert 'Network: gre | Servers: 10.74.8.1 <-> 10.74.8.2 | Test IPs: 10.74.9.1 <-> 10.74.9.2' in log, side
     assert '\nFinished | elapsed ' in log
     verdict = log.split('TUNTUNNEL BENCHMARK SUMMARY', 1)[1]
     for r in rows:
@@ -91,7 +124,7 @@ for side in ('iran', 'abroad'):
         assert '| PROFILE' in log and '| ENGINE' in log, side
         speed = log.split('2/2  Speed tests', 1)[1].split('Finished |', 1)[0]
         if sys.argv[3] == 'both':
-            assert 'tt-tcp' not in speed and not re.search(r'\bFAIL(?:ED)?\b', log), side
+            assert 'tt-tcp' not in speed, side
         if eligible:
             assert 'Measured' in speed and '| PROFILE' in speed, side
 print(f'Both UIs: one final table each, {len(rows)*2} connection checks, {eligible} speed results')

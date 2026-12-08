@@ -65,6 +65,8 @@ def test_text_report_keep3_and_table():
             dict(profile='dead-proto', engine='xray', status='failed',
                  direct=dict(mbps=0.0), reverse=dict(mbps=0.0), summary={}),
             dict(profile='filt-proto', engine='sing-box', status='filtered', summary={}),
+            dict(profile='link-only', engine='tuntunnel-core', status='failed', connection=dict(direct=dict(status='failed'), reverse=dict(status='ok'))),
+            dict(profile='not-supported', engine='native', status='unsupported', connection=dict(direct=dict(status='unsupported'), reverse=dict(status='unsupported'))),
         ],
     )
     tbl = bench.format_saved_table(rep)
@@ -72,6 +74,8 @@ def test_text_report_keep3_and_table():
     assert 'tt-httpsmux' in tbl and '333.4 Mbps' in tbl and '362.5 Mbps' in tbl and 'BOTH' in tbl
     assert 'gost-relay-h2' in tbl and '120.5 Mbps' in tbl and '✗' in tbl and '1-WAY' in tbl
     assert 'dead-proto' not in tbl and 'filt-proto' not in tbl
+    assert 'link-only' in tbl and 'NO SPEED' in tbl and 'not-supported' in tbl and 'N/A' in tbl
+    assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 91
     assert 'ONE-COMMAND SETUP' in tbl
     parsed = cli.parse_saved_setups(tbl)
     assert len(parsed) == 1 and parsed[0][0] == 'tt-httpsmux' and parsed[0][1].tune == 'balance-speed'
@@ -106,8 +110,34 @@ def test_text_report_keep3_and_table():
             pass
 
 
+def test_ranking_priorities():
+    def row(up=100, down=80, ping=20, cv=.1, stability=1, **fields):
+        return dict(status='ok' if down else 'partial', gaming_udp_ok=True,
+                    summary=dict(up_mbps=up, down_mbps=down, loaded_rtt_p95_ms=ping,
+                                 throughput_cv=cv, stability=stability,
+                                 udp_loss_percent=0, udp_jitter_ms=1, **fields))
+
+    def ahead(profile, first, second):
+        assert bench.rank_key(first, profile) > bench.rank_key(second, profile), profile
+
+    ahead('gaming', row(ping=10, cv=.2), row(ping=20, cv=.01))
+    ahead('gaming', row(cv=.01), row(cv=.2))
+    ahead('ultra-speed', row(up=400, down=0, ping=None), row(up=250, down=240))
+    ahead('ultra-speed', row(up=400, down=100), row(up=400, down=50))
+    ahead('balance-speed', row(up=400, down=0, ping=50), row(up=300, down=300, ping=5))
+    ahead('balance-speed', row(up=400, down=0, ping=10), row(up=400, ping=30))
+    ahead('balance', row(cv=.01, ping=50), row(cv=.2, ping=10))
+    ahead('balance', row(ping=10), row(ping=20))
+    ahead('balance', row(cv=.2), row(cv=.01, stability=.5))
+    for profile in ('gaming', 'balance', 'balance-speed'):
+        assert not bench.rank_key(row(ping=None), profile)[0]
+    assert not bench.rank_key(dict(row(), gaming_udp_ok=False), 'gaming')[0]
+    assert not bench.rank_key(row(up=float('nan'), down=0), 'ultra-speed')[0]
+
+
 if __name__ == '__main__':
     test_tune_reaches_configs()
     test_setup_commands_parse()
+    test_ranking_priorities()
     test_text_report_keep3_and_table()
     print('ok')

@@ -153,7 +153,10 @@ def run_case(profile, direction, cdn=False):
                         if network == 'udp':
                             return 'ok', '8 x 1200 UDP bytes matched'
                     with socket.create_connection(('127.0.0.1', ports[1]), timeout=1) as c:
-                        c.settimeout(4); c.sendall(blob); got = b''
+                        def _send(sock=c):
+                            try: sock.sendall(blob)
+                            except OSError: pass
+                        c.settimeout(4); threading.Thread(target=_send, daemon=True).start(); got = b''
                         while len(got) < len(blob):
                             chunk = c.recv(65536)
                             if not chunk:
