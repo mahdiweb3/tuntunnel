@@ -22,6 +22,7 @@ import urllib.error
 from urllib.parse import quote, urlsplit
 import uuid
 import zipfile
+from io import BytesIO
 import zlib
 
 # ponytail: BackPack-inspired Blue ANSI palette
@@ -3518,21 +3519,27 @@ def uninstall():
 
 
 def release_version(value):
-    if not re.fullmatch(r'v?(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2,3}', value):
-        raise ValueError('Enter a version such as 2.8.3 or v3.0.0.1.')
+    if not isinstance(value, str) or not re.fullmatch(r'v?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*', value):
+        raise ValueError('Enter numeric version parts separated by dots, optionally prefixed with v.')
     return value if value.startswith('v') else 'v' + value
+
+
+def version_key(value):
+    # Compare canonical decimal parts numerically without Python's int digit limit.
+    return tuple((len(part), part) for part in value.removeprefix('v').split('.'))
+
+
+def latest_release_version(timeout):
+    repo = 'https://api.github.com/repos/mahdiweb3/tuntunnel/releases/latest'
+    with urllib.request.urlopen(repo, timeout=timeout) as response:
+        return release_version(json.load(response)['tag_name'])
 
 
 def update(tag=None):
     root_required()
     latest = tag is None
-    if latest:
-        repo = 'https://api.github.com/repos/mahdiweb3/tuntunnel/releases/latest'
-        with urllib.request.urlopen(repo, timeout=30) as response:
-            tag = json.load(response)['tag_name']
-    tag = release_version(tag)
-    selected = tuple(map(int, tag[1:].split('.')))
-    current = tuple(map(int, VERSION.split('.')))
+    tag = latest_release_version(30) if latest else release_version(tag)
+    selected, current = version_key(tag), version_key(VERSION)
     if selected == current or (latest and selected < current):
         print(f'TunTunnel v{VERSION} is already up to date (selected release: {tag}).')
         return False
@@ -3549,9 +3556,7 @@ def update(tag=None):
     if len(archive) > 16 * 1024 * 1024 or hashlib.sha256(archive).hexdigest() != expected:
         raise RuntimeError('Release archive checksum mismatch.')
     with tempfile.TemporaryDirectory(prefix='tuntunnel-update-') as temp:
-        package = Path(temp) / asset
-        package.write_bytes(archive)
-        with zipfile.ZipFile(package) as bundle:
+        with zipfile.ZipFile(BytesIO(archive)) as bundle:
             # Older release ZIPs use a single versioned top-level directory.
             names = [name for name in bundle.namelist() if name in
                      ('tunnel-extra.sh', f'tuntunnel-{tag[1:]}/tunnel-extra.sh')]
@@ -3634,6 +3639,13 @@ def update_menu():
 
 
 def wizard():
+    update_label = 'Update TunTunnel'
+    try:
+        latest = latest_release_version(2)
+        if version_key(latest) > version_key(VERSION):
+            update_label += f' {B_SOFT}(New version available: {latest}; installed: v{VERSION}){C_RST}'
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # Update discovery is optional; the menu still works offline.
     while True:
         show_system_header()
         t_cnt = len(all_tunnels())
@@ -3644,7 +3656,7 @@ def wizard():
                 ('spoof_test', f'Spoof Tunnel Test  {B_SOFT}(Feasibility & Best Route/IP){C_RST}'),
                 ('network', f'Create Private Network  {B_SOFT}(GRE / GRETAP / VXLAN / IPIP){C_RST}'),
                 ('manage', f'Tunnel Management  {B_SOFT}({t_cnt} configured){C_RST}'),
-                ('update', 'Update TunTunnel'),
+                ('update', update_label),
                 ('uninstall', 'Uninstall'),
             ], allow_back=True, exit_label='Exit', allow_link=True)
         except Back:

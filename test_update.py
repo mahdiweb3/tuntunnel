@@ -5,15 +5,25 @@ import io
 import json
 from pathlib import Path
 import tempfile
+from typing import Any
 import zipfile
 from unittest.mock import patch
 
 source = Path(__file__).with_name('tunnel-extra.sh').read_text()
 body = source.split("<<'__TUNNEL_EXTRA_PY__'\n", 1)[1].rsplit('\n__TUNNEL_EXTRA_PY__', 1)[0]
-ns = {'__name__': 'test'}
+ns: dict[str, Any] = {'__name__': 'test'}
 exec(compile(body, 'tunnel-extra.sh', 'exec'), ns)
 assert ns['parser']().parse_args(['update']).command == 'update'
-for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', 'syntax', 'python', 'wrong-version', 'network', 'backup', 'replace'):
+for value in ('0', '3.10', 'v3.0.1.1.2.3', '9' * 5000 + '.1'):
+    assert ns['release_version'](value) == ('v' + value if not value.startswith('v') else value)
+for value in ('', 'v', '1..2', '1.2.', '../1', '1.2-rc1', '1.02', '۱.۲'):
+    try:
+        ns['release_version'](value)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f'accepted invalid version {value!r}')
+for case in ('success', 'manual', 'wide-tag', 'unchanged', 'checksum', 'missing-checksum', 'syntax', 'python', 'wrong-version', 'network', 'backup', 'replace'):
     with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
         root = Path(temp)
         target = root / 'lib/tunnel-extra.sh'
@@ -26,6 +36,8 @@ for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', '
         binary.parent.mkdir()
         binary.write_bytes(b'old compiled launcher')
         tag = 'v2.6.0' if case in ('unchanged', 'manual') else ('v99.0.0.1' if case == 'success' else 'v99.0.0')
+        if case == 'wide-tag':
+            tag = 'v' + '9' * 5000 + '.0.1.2.3.4'
         payload = source.replace(f"VERSION = {ns['VERSION']!r}", f"VERSION = {tag[1:]!r}", 1) if case != 'wrong-version' else source
         if case == 'syntax':
             payload += '\nif\n'
@@ -38,7 +50,7 @@ for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', '
         digest = hashlib.sha256(data).hexdigest()
         if case == 'checksum':
             digest = '0' * 64
-        expected_success = case in ('success', 'manual')
+        expected_success = case in ('success', 'manual', 'wide-tag')
         def local_path(value):
             path = Path(value)
             if str(path).startswith('/usr/local/bin/'):
@@ -95,4 +107,25 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.St
             patch.object(ns['os'], 'execlp') as reload:
         ns['update_menu']()
         reload.assert_not_called()
-print('PASS: latest, manual downgrade, menu validation/back/reload, checksums, backups, aliases and config preservation')
+for tag, notice in (('v3.0.10.1', True), ('v3.0.1.1', False), ('v2.99.99', False), ('bad/tag', False), (None, False)):
+    options = []
+
+    def choose(_title, rows, **kwargs):
+        options.extend(rows)
+        raise ns['Back']()
+
+    def latest_response(url, *, timeout):
+        assert url.endswith('/releases/latest') and timeout <= 2
+        if tag is None:
+            raise TimeoutError('offline')
+        return io.BytesIO(json.dumps({'tag_name': tag}).encode())
+
+    with patch.dict(ns, {'choose': choose, 'VERSION': '3.0.1.1',
+                         'show_system_header': lambda: None, 'all_tunnels': lambda: []}), \
+            patch.object(ns['urllib'].request, 'urlopen', latest_response), contextlib.redirect_stdout(io.StringIO()):
+        ns['wizard']()
+    label = dict(options)['update']
+    assert (label != 'Update TunTunnel') == notice, label
+    if notice:
+        assert tag in label and '3.0.1.1' in label
+print('PASS: updater regression cases and main menu update notice')

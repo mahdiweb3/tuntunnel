@@ -104,6 +104,8 @@ tuntunnel
 
 ### Update an installed copy
 
+The main menu shows the installed and available version next to **Update TunTunnel** when GitHub has a newer release. Updates are not installed automatically. Version tags accept any number of dot-separated numeric parts, with an optional `v` prefix.
+
 Choose **Update TunTunnel** or run:
 
 ```bash
