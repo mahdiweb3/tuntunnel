@@ -13,7 +13,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.0.0.1)](#supported-protocols--transports-v3001)
+- [Supported Protocols & Transports (v3.0.1.1)](#supported-protocols--transports-v3011)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -110,7 +110,7 @@ Choose **Update TunTunnel** or run:
 tuntunnel update
 ```
 
-The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash and embedded Python, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest version never downgrades a newer build. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Versions that reject four-part release numbers (including v2.8.3) need the installation command above once.
+The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash, embedded Python, and that the launcher version matches the release tag, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest version never downgrades a newer build. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Versions that reject four-part release numbers (including v2.8.3) need the installation command above once.
 
 Review downloaded scripts before running them as root. Only use a repository and branch you trust.
 
@@ -127,7 +127,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.0.0.1)
+## Supported Protocols & Transports (v3.0.1.1)
 
 Choose from **91 transport entries** when creating a tunnel. An additional 25 entries are retained for legacy links and benchmark use.
 

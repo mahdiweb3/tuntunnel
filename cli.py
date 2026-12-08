@@ -39,7 +39,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.0.0.1'
+VERSION = '3.0.1.1'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -3571,6 +3571,8 @@ def update(tag=None):
             compile(code, 'tunnel-extra.sh', 'exec')
         except SyntaxError as exc:
             raise RuntimeError('Invalid release Python code.') from exc
+        if f'VERSION = {tag[1:]!r}' not in code.splitlines():
+            raise RuntimeError(f'Release script version does not match {tag}.')
         candidate = Path(temp) / 'tunnel-extra.sh'
         candidate.write_text(script)
         if run(['bash', '-n', candidate], check=False).returncode:

@@ -1067,7 +1067,7 @@ def install_engines(names):
                 last_err = RuntimeError('tuntunnel-core release asset unavailable')
                 fetched = False
                 version = '@TT_VERSION@'
-                for ver in ('v3.0.0.1' if version.startswith('@') else 'v' + version,):
+                for ver in ('v3.0.1.1' if version.startswith('@') else 'v' + version,):
                     base = f'https://github.com/mahdiweb3/tuntunnel/releases/download/{ver}/'
                     try:
                         if not fetch_file(base + asset, payload):

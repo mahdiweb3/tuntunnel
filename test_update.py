@@ -13,7 +13,7 @@ body = source.split("<<'__TUNNEL_EXTRA_PY__'\n", 1)[1].rsplit('\n__TUNNEL_EXTRA_
 ns = {'__name__': 'test'}
 exec(compile(body, 'tunnel-extra.sh', 'exec'), ns)
 assert ns['parser']().parse_args(['update']).command == 'update'
-for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', 'syntax', 'python', 'network', 'backup', 'replace'):
+for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', 'syntax', 'python', 'wrong-version', 'network', 'backup', 'replace'):
     with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
         root = Path(temp)
         target = root / 'lib/tunnel-extra.sh'
@@ -25,7 +25,8 @@ for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', '
         binary = root / 'bin/tuntunnel'
         binary.parent.mkdir()
         binary.write_bytes(b'old compiled launcher')
-        payload = source
+        tag = 'v2.6.0' if case in ('unchanged', 'manual') else ('v99.0.0.1' if case == 'success' else 'v99.0.0')
+        payload = source.replace(f"VERSION = {ns['VERSION']!r}", f"VERSION = {tag[1:]!r}", 1) if case != 'wrong-version' else source
         if case == 'syntax':
             payload += '\nif\n'
         if case == 'python':
@@ -37,7 +38,6 @@ for case in ('success', 'manual', 'unchanged', 'checksum', 'missing-checksum', '
         digest = hashlib.sha256(data).hexdigest()
         if case == 'checksum':
             digest = '0' * 64
-        tag = 'v2.6.0' if case in ('unchanged', 'manual') else ('v99.0.0.1' if case == 'success' else 'v99.0.0')
         expected_success = case in ('success', 'manual')
         def local_path(value):
             path = Path(value)
