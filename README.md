@@ -1,6 +1,6 @@
 # TunTunnel
 
-[English](README.md) | [فارسی](README.fa.md) | [v3.0.0.1 release notes](docs/v3.0.0.1.md)
+[English](README.md) | [فارسی](README.fa.md)
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -32,7 +32,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 | Update TunTunnel | Install the latest or a chosen release (`Latest version` / `Manual version`) after SHA256 and syntax checks; keep settings and running tunnels unchanged. |
 | Uninstall | Confirm removal of TunTunnel from this host after a verified local backup. |
 
-### Private network management (option 3)
+### Private network management
 
 - Options 1–4 create GRE, GRETAP, VXLAN, or IPIP networks (IPv4 endpoints required).
 - **List Networks** shows saved names, types, interfaces, subnets, and whether each interface is present on this host.
@@ -41,7 +41,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 
 ## Requirements
 
-### Uninstall (main menu option 6)
+### Uninstall
 
 Type `UNINSTALL` when prompted. This stops TunTunnel services, removes tracked local interfaces, and removes its configuration, private engine directory, launcher and command aliases. The peer host and shared engines in `/usr/local/bin` are unchanged. A private archive is verified first under `/var/backups/tuntunnel/`; it contains credentials, so keep it secure. If backup or service shutdown fails, file removal is aborted. Interfaces created before network tracking was introduced cannot be identified automatically.
 
@@ -104,7 +104,7 @@ tuntunnel
 
 ### Update an installed copy
 
-Choose **Update TunTunnel** (option 5) or run:
+Choose **Update TunTunnel** or run:
 
 ```bash
 tuntunnel update
@@ -121,22 +121,27 @@ Review downloaded scripts before running them as root. Only use a repository and
 3. Choose direct or reverse direction and a transport profile.
 4. Enter the tunnel name, both server IPs, the tunnel port, protocol (`tcp`, `both`, or `udp` where supported), and mappings such as `443=443`.
 5. Choose no private carrier, or configure GRE, GRETAP, VXLAN, or IPIP and the requested network settings. Optionally enable WebSocket CDN (`wss://host/path`) on native WS profiles or Proxy Protocol (`off`, `v2`, `v1`) to forward real client IPs to the backend.
-6. Review the generated configuration and confirm. Save the generated setup link securely.
-7. On the other server open **Install / Configure Tunnel**, select its location, and paste the setup link. Review and confirm.
+6. Set **Auto-Restart** at the last step, then review and confirm the configuration. Only the Iran server generates a setup link. Keep it private.
+7. On the foreign server, apply the setup link from **Install / Configure Tunnel** or with `tuntunnel link apply`.
 8. Open **Tunnel Management** on each server and check status and health. Test the mapped service end to end.
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
 ## Supported Protocols & Transports (v3.0.0.1)
 
-New tunnels expose **91 creation profiles** (plus 25 legacy/benchmark compatibility entries). Native `tt-*` covers `tcp`, `tcpmux`, `tcpraw`, `ws`, `wsmux`, `wss`, and `wssmux` (TCP, UDP, or both, with optional `--cdn wss://HOST/PATH`). Equivalent Backhaul, BackPack, and Kariz entries are kept for existing links and benchmarking. Optional **Proxy Protocol** (`--proxy-protocol off|v1|v2`) is available across all non-native transports. See [v3.0.0.1 release notes](docs/v3.0.0.1.md).
+Choose from **91 transport entries** when creating a tunnel. An additional 25 entries are retained for legacy links and benchmark use.
 
 TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups. Reverse-only engines (Backhaul, Rathole, BackPack) run in Direct mode via the supervised `tuntunnel-core` bridge.
 
 | Engine | Protocols & Transports | Direction | Notes |
 | --- | --- | --- | --- |
-| **TunTunnel Core (`tt-*`)** | `tt-tcp`, `tt-tcpraw`, `tt-tcpmux`, `tt-ws`, `tt-wss`, `tt-wsmux`, `tt-wssmux` (and `tt-reverse-*`) | Direct & Reverse | Native Go core supporting TCP/UDP/`both`, WebSocket CDN (`--cdn wss://HOST/PATH`), and optional Proxy Protocol (`v1`/`v2`). |
-| **Zero-DL Resilient Split-XHTTP** | `split-xhttp` (uplink: `reality` / `h2tls` / `carrier`; direct Foreign download) | Direct | Asymmetric XHTTP Split-Path relay: upload via Iran, download directly from Foreign (saves 85–95% Iran download traffic); anti-DPI `404` filter, jittered H2 rotation, `tuntunnel share`, included in benchmark. |
+| **TunTunnel Core (`tt-*`)** | `tt-tcp`, `tt-tcpraw`, `tt-tcpmux`, `tt-ws`, `tt-wss`, `tt-wsmux`, `tt-wssmux` (and `tt-reverse-*`) | Direct & Reverse | Unencrypted TCP and WS variants, with TLS on WSS. Supports TCP/UDP/`both`, WebSocket CDN (`--cdn wss://HOST/PATH`), and optional Proxy Protocol (`v1`/`v2`). |
+| **HTTPMux** | `tt-httpmux`, `tt-reverse-httpmux` | Direct & Reverse | Multiplexed TCP without TLS. |
+| **HTTPSMux** | `tt-httpsmux`, `tt-reverse-httpsmux` | Direct & Reverse | Multiplexed TCP over TLS with certificate pinning. |
+| **Quantum** | `tt-quantum`, `tt-reverse-quantum` | Direct & Reverse | Framed, multiplexed TCP over TLS with certificate pinning; not QUIC. |
+| **Kariz / PCAP** | `tt-pcap`, `tt-reverse-pcap` | Direct & Reverse | Paqet (KCP over raw TCP); requires IPv4 and raw-packet access. |
+| **TunTunnel Core / TUN** | `tt-tun`, `tt-reverse-tun` | Direct & Reverse | Layer 3 interface, not a regular port forward. Use the peer’s TUN IP. Requires `/dev/net/tun` and `CAP_NET_ADMIN`. `--tun-encap tcpraw` is default and unencrypted; `ipx-icmp` is experimental, IPv4 only, and not a secure channel. |
+| **Zero-DL Resilient Split-XHTTP** | `split-xhttp` (uplink: `reality` / `h2tls` / `carrier`; direct Foreign download) | Direct | Asymmetric XHTTP Split-Path relay: upload via Iran, download directly from Foreign; anti-DPI `404` filter, jittered H2 rotation, `tuntunnel share`, listed in the benchmark; this does not verify the direct download path. |
 | **Spoof (`spoof-wg`)** | `spoof-wg` (send/recv `tcp`/`udp`/`icmp` over WireGuard) | Direct | `ParsaKSH/spoof-tunnel` + auto WireGuard; includes feasibility tester (`spoof-test`), editable IP list (`spoof-ips`), and benchmark entry. Requires IPv4, root/`CAP_NET_RAW`, `wireguard-tools`. |
 | **sing-box** | `tcp-tls`, `smux-tls`, `yamux-tls`, `h2mux-tls`, `wss`, `wss-smux`, `grpc-tls`, `h2-tls`, `httpupgrade-tls`, `quic-tls`, `tuic-tls`, `tuic-udp`, `hysteria2-udp`, `vless-reality`, `shadowtls-v3` | Direct & Reverse | Full modern stack over TLS 1.3, QUIC/TUIC/Hysteria2, ShadowTLS v3, and REALITY. |
 | **Pango (sing-box)** | `pango-tcp`, `pango-ws`, `pango-tls`, `pango-grpc` | Direct & Reverse | Pangolin-compatible stream tunnels over TLS 1.3, `smux` WS/HTTPUpgrade, and gRPC. |
@@ -149,14 +154,9 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 | **Native Kernel** | `native-ipip` | Direct | Linux kernel IP-in-IP encapsulation (zero userspace overhead; requires IPv4 & `iptables`). |
 | **Private Overlays** | `GRE`, `GRETAP` (L2/ARP), `VXLAN`, `IPIP` | Bidirectional | Standalone in **Create Private Network** or as a carrier beneath tunnels. |
 
-> **Notes (v3.0.0.1):**
+> **Configuration notes:**
 > - **Setup Link Rule:** Only the Iran server generates a `tuntunnel://` setup link. The foreign server applies it (`link apply`).
 > - **Optional Proxy Protocol:** `--proxy-protocol off|v1|v2` forwards real client IPs on TCP streams for all non-native transports.
-> - **Retirements:** DTLS (v2.7) and DaggerConnect (v2.8) were removed.
-
-### New transport families
-
-`tt-httpmux`, `tt-httpsmux`, `tt-quantum`, `tt-pcap` and `tt-tun` are available with `tt-reverse-*` counterparts. HTTPSMux and Quantum use TLS pinning; HTTPMux and TCPRaw are not encrypted. TUN is an L3 interface, not a regular port forward: connect to the peer's TUN IP, and use `/dev/net/tun` with `CAP_NET_ADMIN`. ICMP encapsulation is experimental; do not use it as an encrypted or replay-protected channel. PCAP depends on IPv4 and host/kernel support. Split-XHTTP benchmark registration is not equivalent to testing the production split download path.
 
 ## Benchmark
 
@@ -192,7 +192,7 @@ At the last creation step, set **Auto-Restart** (`0` off, `1–168` hours). `--r
 
 | Command | Description |
 | --- | --- |
-| `create` | Create a tunnel pair and setup code (`--profile` / `--mode`, `--proxy-protocol off|v1|v2`, `--cdn`, `--spoof-ips`, `--download-address`). Supports `--dry-run`. |
+| `create` | Create a tunnel pair and setup code (`--profile` / `--mode`, `--proxy-protocol off\|v1\|v2`, `--cdn`, `--spoof-ips`, `--download-address`, `--restart-hours`, `--tun-encap`). Supports `--dry-run`. |
 | `join` | Join a tunnel using `--code`. Supports `--dry-run`. |
 | `link apply` | Apply a `tuntunnel://` setup link. |
 | `share` | Generate ready-to-import `vless://` XHTTP client link with `downloadSettings` for `split-xhttp`. |
