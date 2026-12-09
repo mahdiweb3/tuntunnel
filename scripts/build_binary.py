@@ -6,7 +6,7 @@ import platform
 if platform.system() != 'Linux' or platform.machine() != 'x86_64':
     raise SystemExit('Build this amd64 artifact on Linux x86-64.')
 
-root = Path(__file__).resolve().parent
+root = Path(__file__).resolve().parent.parent
 script = (root / 'tunnel-extra.sh').read_text()
 body = script.split("<<'__TUNNEL_EXTRA_PY__'\n", 1)[1].rsplit('\n__TUNNEL_EXTRA_PY__', 1)[0]
 body = "import os\n__file__ = os.environ['TE_SOURCE']\n" + body

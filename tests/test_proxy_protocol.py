@@ -6,12 +6,15 @@ import subprocess
 import tempfile
 from pathlib import Path
 from unittest import mock
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 
 import cli
 
 
 def test_proxy_protocol_all_profiles():
-    core = Path(__file__).resolve().parent / '.tools' / 'tuntunnel-core'
+    core = Path(__file__).resolve().parent.parent / '.tools' / 'tuntunnel-core'
     assert core.exists(), 'missing .tools/tuntunnel-core'
     with tempfile.TemporaryDirectory() as tmp:
         tdir = Path(tmp)

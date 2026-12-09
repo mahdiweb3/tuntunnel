@@ -2,6 +2,12 @@
 from pathlib import Path
 import socket
 import subprocess
+import sys
+from pathlib import Path
+import os
+_SRC = str(Path(__file__).resolve().parent.parent / 'src')
+sys.path.insert(0, _SRC)
+os.environ['PYTHONPATH'] = _SRC + (':' + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else '')
 
 import cli
 

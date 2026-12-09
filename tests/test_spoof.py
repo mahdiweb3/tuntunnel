@@ -7,6 +7,9 @@ import tempfile
 import threading
 from pathlib import Path
 from unittest import mock
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 
 import bench
 import cli

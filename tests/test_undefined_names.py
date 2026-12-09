@@ -1,5 +1,7 @@
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
 import ast,builtins,sys
-for f in sys.argv[1:] or ['cli.py','bench.py','bundle_runner.py']:
+for f in sys.argv[1:] or [str(ROOT / 'src' / x) for x in ('cli.py','bench.py','bundle_runner.py')]:
     t=ast.parse(open(f).read())
     d=set(dir(builtins))|{'__file__'}
     for n in ast.walk(t):
@@ -12,7 +14,7 @@ for f in sys.argv[1:] or ['cli.py','bench.py','bundle_runner.py']:
     print(f,sorted({n.id for n in ast.walk(t) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Load) and n.id not in d}))
 
 # regression: v2.8.0 shipped an AGENT string without `import hashlib`; the string is only compiled on remote hosts.
-s = open('bench.py').read()
+s = open(ROOT / 'src' / 'bench.py').read()
 a = s.index("AGENT = r'''") + 12
 board = next(ast.literal_eval(n.value) for n in ast.parse(s).body
              if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == 'BOARD_UI')

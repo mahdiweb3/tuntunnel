@@ -4,11 +4,12 @@ Run isolated: unshare -n bash -c 'ip link set lo up; python3 test_cli_matrix.py 
 Exit 1 if any profile that cli accepts fails to carry bytes. Refused combos are listed, not hidden."""
 import json, shutil, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
-import cli
 import os
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
+import cli
 
 TOOLS = {'backpack': Path('/opt/tunnel-extra/bin/backpack-v1.8.5'),
-         'tuntunnel-core': Path(__file__).resolve().parent / '.tools' / 'tuntunnel-core'}
+         'tuntunnel-core': Path(__file__).resolve().parent.parent / '.tools' / 'tuntunnel-core'}
 used = set()
 
 
@@ -36,7 +37,7 @@ def port():
 def binary(engine, pin=None):
     if pin:  # pinned release, same code path as production install
         return str(cli.download_engine(engine, pin))
-    local = Path(__file__).resolve().parent / '.tools' / engine
+    local = Path(__file__).resolve().parent.parent / '.tools' / engine
     for cand in (TOOLS.get(engine), local):
         if cand and cand.exists():
             return str(cand)

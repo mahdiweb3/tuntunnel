@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run as root: unshare -n -m --propagation private sh test_bench_pair.sh [bench flags]
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 mount -t tmpfs tmpfs /run/netns
 ip netns add tt-ir
 ip netns add tt-ab
@@ -47,7 +48,7 @@ run_bench() {
         "$@"
     fi
 }
-run_bench ip netns exec tt-ir python3 -u bench.py --role iran --pair-bind 10.74.8.1 >"$scratch/iran.log" 2>&1 &
+run_bench ip netns exec tt-ir python3 -u src/bench.py --role iran --pair-bind 10.74.8.1 >"$scratch/iran.log" 2>&1 &
 for i in 1 2 3 4 5 6 7 8 9 10; do
     key=$(python3 -c 'from pathlib import Path;import re,sys;s=re.sub(r"\x1b\[[0-9;]*m","",Path(sys.argv[1]).read_text());m=re.search(r"One-Use Key\s*:\s*(\S+)",s); print(m.group(1) if m else "")' "$scratch/iran.log")
     [ -z "$key" ] || break
@@ -67,7 +68,7 @@ esac
 # Smoke checks UI; release QA measures steady-state payload without changing runtime defaults.
 seconds=1 omit=0
 if [ "${TT_TEST_RELEASE:-0}" = 1 ]; then seconds=5 omit=1; fi
-run_bench ip netns exec tt-ab python3 -u bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
+run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
 python3 - "$scratch/iran.log" "$scratch/report.json" "${TT_TEST_BLOCK:-none}" <<'PY'

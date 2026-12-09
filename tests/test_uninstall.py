@@ -6,7 +6,7 @@ import subprocess
 import tarfile
 import tempfile
 
-source = Path(__file__).with_name('tunnel-extra.sh').read_text()
+source = (Path(__file__).resolve().parent.parent / 'tunnel-extra.sh').read_text()
 body = source.split("<<'__TUNNEL_EXTRA_PY__'\n", 1)[1].rsplit('\n__TUNNEL_EXTRA_PY__', 1)[0]
 for answer, failure in [('no', ''), ('UNINSTALL', 'backup'), ('UNINSTALL', 'service'), ('UNINSTALL', '')]:
     ns = {'__name__': 'test'}

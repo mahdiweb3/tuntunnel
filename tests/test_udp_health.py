@@ -59,4 +59,4 @@ def check(script):
 
 
 if __name__ == '__main__':
-    check(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name('tunnel-extra.sh'))
+    check(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / 'tunnel-extra.sh')

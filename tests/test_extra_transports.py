@@ -5,6 +5,9 @@ import shlex
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 
 import bench
 import cli
@@ -27,7 +30,7 @@ def test_registry_and_configs():
         assert pid in cli.CREATE_PROFILES, f'{pid} missing from cli.CREATE_PROFILES'
         assert pid in bids, f'{pid} missing from bench.PROFILES'
 
-    core = Path(__file__).resolve().parent / '.tools' / 'tuntunnel-core'
+    core = Path(__file__).resolve().parent.parent / '.tools' / 'tuntunnel-core'
     assert core.exists(), 'missing .tools/tuntunnel-core'
     maps = [{'entry': 8443, 'target': 443, 'network': 'tcp'}]
 

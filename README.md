@@ -69,10 +69,10 @@ The `.sh` filename is retained for compatibility with existing service paths; it
 Build and run regression checks from source:
 
 ```bash
-python3 build_binary.py
-python3 test_networks.py
-python3 test_uninstall.py
-python3 test_update.py
+python3 scripts/build_binary.py
+python3 tests/test_networks.py
+python3 tests/test_uninstall.py
+python3 tests/test_update.py
 ```
 
 Building needs GCC on Linux x86-64. All deletion and interface tests use sandbox paths and mocked service calls; tests do not uninstall a live server.

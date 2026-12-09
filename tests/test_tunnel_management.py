@@ -5,6 +5,9 @@ from types import SimpleNamespace
 import io
 import json
 from contextlib import redirect_stdout
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 
 import bench
 import cli

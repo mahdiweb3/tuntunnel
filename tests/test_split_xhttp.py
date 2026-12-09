@@ -5,13 +5,16 @@ import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 
 import bench
 import cli
 
 
 def test_split_xhttp_bundles_and_core_check():
-    core = Path(__file__).resolve().parent / '.tools' / 'tuntunnel-core'
+    core = Path(__file__).resolve().parent.parent / '.tools' / 'tuntunnel-core'
     assert core.exists(), 'missing .tools/tuntunnel-core'
     assert any(p['id'] == 'split-xhttp' for p in bench.PROFILES), 'split-xhttp missing in bench.py'
 

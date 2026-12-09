@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
-source = Path(__file__).with_name('tunnel-extra.sh').read_text()
+source = (Path(__file__).resolve().parent.parent / 'tunnel-extra.sh').read_text()
 python = source.split("<<'__TUNNEL_EXTRA_PY__'\n", 1)[1].rsplit('\n__TUNNEL_EXTRA_PY__', 1)[0]
 ns = {'__name__': 'tuntunnel_test'}
 exec(compile(python, 'tunnel-extra.sh', 'exec'), ns)

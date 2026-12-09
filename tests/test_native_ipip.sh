@@ -1,7 +1,8 @@
 #!/bin/sh
 # Root + iproute2, iptables, iperf3. Run: unshare -n sh test_native_ipip.sh
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 # Child netns are mounted under a private /run/netns directory.
 exec unshare -m --propagation private sh -eu -c '
 mount -t tmpfs tmpfs /run/netns 2>/dev/null || { mkdir -p /run/netns; mount -t tmpfs tmpfs /run/netns; }
