@@ -574,7 +574,19 @@ def summarize_side(runs, udp_runs, direction, rounds):
     return out
 
 
-def summarize_directions(runs, udp_runs, latency, loaded, rounds):
+def summarize_directions(runs, udp_runs, latency, loaded, rounds, expected=None):
+    if expected:
+        side = summarize_side(runs, udp_runs, expected, rounds)
+        other = dict(status='not-applicable')
+        direct, reverse = (side, other) if expected == 'up' else (other, side)
+        summary = None if side['status'] == 'failed' else dict(
+            up_mbps=direct.get('mbps', 0), down_mbps=reverse.get('mbps', 0),
+            stability=side['rounds_ok'] / rounds, throughput_cv=side['cv'], floor_mbps=side['floor_mbps'],
+            rtt_p50_ms=statistics.median(latency) if latency else 0,
+            rtt_p95_ms=percentile(latency, .95) if latency else 0,
+            loaded_rtt_p95_ms=percentile(loaded, .95) if loaded else None,
+            retransmits=side['retransmits'])
+        return dict(status=side['status'], direct=direct, reverse=reverse, summary=summary, reason=side.get('reason', ''))
     direct = summarize_side(runs, udp_runs, 'up', rounds)
     reverse = summarize_side(runs, udp_runs, 'down', rounds)
     full = summarize(runs, latency, loaded, rounds)
@@ -942,24 +954,30 @@ def draw_bench_board(out, shown, line=None, live=None, rows=None):
     if rows and height >= 6:
         top, header, separator, *body, bottom = rows
         limit = max(1, height - 6)
-        if len(body) <= limit:
+        metrics = 'RTT ms' in header
+        if len(body) <= limit and (not metrics or len(header) < width):
             visible += [top, header, separator, *body, bottom]
         else:
             cols = min(4, max(1, (width + 2) // 41))
-            if cols > 1:
-                short = {'QUEUED': 'Q', 'TESTING': '..', 'FAILED': 'FAIL', 'PARTIAL': '1WAY', 'NO SPEED': 'NOSPD'}
+            if cols > 1 or metrics:
+                short = {'QUEUED': 'Q', 'TESTING': '..', 'FAILED': 'FAIL', 'PARTIAL': 'PART', 'NO SPEED': 'NOSPD'}
                 def cell(r):
                     parts = [x.strip() for x in r.split('|')]
                     if len(parts) < 7:
                         return r[:38].ljust(38)
                     d, rv, st = (short.get(parts[i], parts[i].replace(' Mbps', 'M')) for i in (4, 5, 6))
+                    if metrics:
+                        return f'{parts[1]:>2} {parts[2][:12]:<12} {d[:4]:>4}/{rv[:4]:<4} {st[:4]:<4} {parts[7][:5]:>5} {parts[8].split("/")[0]:>2}'
                     return f'{parts[1]:>2} {parts[2][:15]:<15} {d[:6]:>6}/{rv[:6]:<6} {st[:5]:<5}'
                 cells = [cell(r) for r in body]
                 per = math.ceil(len(cells) / cols)
                 ch = f'{"#":>2} {"PROFILE":<15} {"DIR":>6}/{"REV":<6} {"ST":<5}'
+                if metrics:
+                    left, right = ('UP', 'DN') if 'UP (IR->AB)' in header else ('DIR', 'REV')
+                    ch = f'{"#":>2} {"PROFILE":<12} {left:>4}/{right:<4} {"ST":<4} {"RTT":>5} {"S":>2}'
                 g_hdr = ' | '.join([ch] * cols)
                 g_rule = '-' * len(g_hdr)
-                grid = [' | '.join(cells[c * per + i] if c * per + i < len(cells) else ' ' * 38 for c in range(cols)) for i in range(per)]
+                grid = [' | '.join(cells[c * per + i] if c * per + i < len(cells) else ' ' * len(ch) for c in range(cols)) for i in range(per)]
                 if len(grid) <= limit:
                     visible += [g_rule, g_hdr, g_rule, *grid, g_rule]
                 else:
@@ -1738,7 +1756,7 @@ def profile_engines(p):
     engines = ['gost-dtls' if p['engine'] == 'gost' and p['transport'] == 'relay+dtls' else p['engine']]
     if p.get('outer_tls'):
         engines.append('sing-box')
-    if p.get('direction') == 'direct' and p['engine'] in ('backhaul', 'backpack', 'rathole'):
+    if p['engine'] in ('backhaul', 'backpack', 'rathole') and 'direct' in benchmark_directions(p):
         engines.append('tuntunnel-core')
     return engines
 
@@ -1746,6 +1764,36 @@ def profile_engines(p):
 def carrier_reverse(p):
     return p.get('direction') == 'reverse' or (
         p['engine'] in ('backpack', 'rathole', 'backhaul') and p.get('direction') != 'direct')
+
+
+def direction_pair(p):
+    pid = p['id']
+    if pid.startswith(('gost-relay-', 'gost-reverse-')):
+        return pid.replace('gost-relay-', 'gost-reverse-', 1) if pid.startswith('gost-relay-') else pid.replace('gost-reverse-', 'gost-relay-', 1)
+    prefix, _, suffix = pid.partition('-')
+    for tag in ('direct-', 'reverse-'):
+        if suffix.startswith(tag):
+            peer = f'{prefix}-{suffix[len(tag):]}'
+            return next((q['id'] for q in PROFILES if q['id'] == peer and carrier_reverse(q) != carrier_reverse(p)), None)
+    return next((q['id'] for q in PROFILES if q['id'] in (f'{prefix}-direct-{suffix}', f'{prefix}-reverse-{suffix}')
+                 and carrier_reverse(q) != carrier_reverse(p)), None)
+
+
+def include_direction_pairs(selected):
+    ids = {p['id'] for p in PROFILES}
+    return selected | {direction_pair(p) for p in PROFILES if p['id'] in selected and direction_pair(p) in ids}
+
+
+def payload_direction(orientation, swapped):
+    down = orientation == 'reverse'
+    return ('down' if down else 'up'), down != swapped
+
+
+def benchmark_directions(p):
+    default = 'reverse' if carrier_reverse(p) else 'direct'
+    if direction_pair(p) or p['engine'] == 'spoof' or p['id'] == 'split-xhttp':
+        return (default,)
+    return (default, 'direct' if default == 'reverse' else 'reverse')
 
 
 def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=False):
@@ -1757,8 +1805,8 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                   status='failed', runs=[], udp_runs=[], latency_ms=[], loaded_latency_ms=[],
                   latency_failures=0, loaded_failures=0, objective=opts.objective)
     # Both orientations can be live at once; don't share process or config names.
-    if swapped:
-        p = dict(p, id=p['id'] + '-peer-swap')
+    if swapped or (p.get('direction') == 'direct' and p['engine'] in ('backpack', 'backhaul', 'rathole')):
+        p = dict(p, id=p['id'] + ('-peer-swap' if swapped else '-direct-run'))
     if p.get('unsupported'):
         result.update(status='unsupported', reason=p.get('unsupported'))
         return result
@@ -1787,7 +1835,9 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
         return result
     reverse = carrier_reverse(p)
     data_reverse = reverse != swapped
-    result['carrier_direction'] = 'symmetric' if p['engine'] == 'native' else 'reverse' if data_reverse else 'direct'
+    way = 'reverse' if data_reverse else 'direct'
+    flow, iperf_reverse = payload_direction(way, swapped)
+    result.update(carrier_direction='symmetric' if p['engine'] == 'native' else way, payload_direction=flow)
     server, client = (a, b) if reverse else (b, a)
     sr, cr = (ar, br) if reverse else (br, ar)
     loop = '::1' if ':' in ar['ip'] and p['engine'] != 'backhaul' else '127.0.0.1'
@@ -1845,14 +1895,15 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             if all(r['status'] == 'ok' for r in again): rows = again
         return rows
     def measure_once(trial, udp=False, gaming=False):
-        step(f'Round {trial+1}/{opts.rounds}: {"UDP" if udp else "TCP"} both ways')
+        step(f'Round {trial+1}/{opts.rounds}: {"UDP" if udp else "TCP"} {flow}')
         argv = [a.inv['tools']['iperf3'], '-c', loop, '-p', str(entry), '-J',
                 '-t', str(opts.seconds), '-P', str(1 if gaming else opts.streams),
-                '-O', str(opts.omit), '--connect-timeout', '5000', '--get-server-output', '--bidir']
+                '-O', str(opts.omit), '--connect-timeout', '5000', '--get-server-output']
+        if iperf_reverse: argv.append('-R')
         if udp: argv += ['-u', '-b', '128K' if gaming else opts.udp_rate,
                          '-l', '96' if gaming else '1000']
         name = f"{p['id']}-speed"
-        rows = [dict(direction=d, round=trial+1) for d in ('up', 'down')]
+        rows = [dict(direction=flow, round=trial+1)]
         try:
             restart_backend()
             a.call('measure_start', name=name, argv=argv, timeout=opts.seconds+opts.omit+25,
@@ -1871,7 +1922,7 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
         for row in rows:
             row.update(started=raw['started'], ended=raw['ended'])
             try:
-                row.update(iperf_result(doc, reverse=(row['direction'] == 'down') != swapped), status='ok')
+                row.update(iperf_result(doc), status='ok')
             except ValueError as exc:
                 row.update(status='failed', error=str(exc).replace(token, '[REDACTED]')[-1200:])
         return rows
@@ -2038,7 +2089,8 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             if wrapped:
                 auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
                 core = dict(mode='reverse', token=auth, maps=[
-                    dict(entry=endpoint(loop, src), target=endpoint(loop, dst))
+                    dict(entry=endpoint(loop, src), target=endpoint(loop, dst),
+                         network='both' if (opts.udp or opts.objective == 'gaming') and src == entry else 'tcp')
                     for src, dst in ((entry, backend), (echo_entry, echo_backend))])
                 launch(client, 'core-listener', dict(core, listen=endpoint(loop, bridge_dst), connect=False), 'tuntunnel-core')
                 launch(server, 'core-dialer', dict(core, peer=endpoint(loop, relay), connect=True), 'tuntunnel-core')
@@ -2068,12 +2120,12 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
         started.append((a, f"{p['id']}-speed"))
         for trial in range(opts.rounds):
             result['runs'].extend(measure(trial, opts.udp))
-            if opts.objective == 'gaming' and not wrapped:
+            if opts.objective == 'gaming':
                 result['udp_runs'].extend(measure(trial, udp=True, gaming=True))
         resources = [node.call('resources_end', id=p['id']) for node in metered]
         metered.clear()
         split = summarize_directions(result['runs'], result['udp_runs'],
-                                     result['latency_ms'], result['loaded_latency_ms'], opts.rounds)
+                                     result['latency_ms'], result['loaded_latency_ms'], opts.rounds, expected=flow)
         result['direct'] = split['direct']
         result['reverse'] = split['reverse']
         summary = split['summary']
@@ -2095,11 +2147,10 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 and (opts.objective != 'gaming' or result['gaming_udp_ok'])) else 'partial'
             if result['status'] == 'partial':
                 result['reason'] = split['reason'] or (
-                    'Wrapped profile is TCP only' if opts.objective == 'gaming' and wrapped else
                     'incomplete transfer, idle/loaded echo failure, or missing gaming UDP metrics')
         else:
             result['status'] = 'failed'
-            result['reason'] = split['reason'] or 'missing successful transfer in one/both directions'
+            result['reason'] = split['reason'] or 'missing successful transfer in measured direction'
         result['parameters'] = dict(OBJECTIVES[opts.objective], streams=opts.streams,
                                     seconds=opts.seconds, rounds=opts.rounds, pool=opts.pool, mtu=mtu)
         result['mode'] = 'UDP application' if opts.udp else 'TCP application'
@@ -2222,6 +2273,31 @@ def tunnel_scripts(profile_id, engine=None):
     return info
 
 
+def display_metrics(row):
+    summary = row.get('summary') or {}
+    idle = row.get('latency_ms') or []
+    loaded = row.get('loaded_latency_ms') or []
+    samples = loaded or idle
+    rtt = summary.get('loaded_rtt_p95_ms') or summary.get('rtt_p95_ms') or (percentile(samples, .95) if samples else None)
+    ping = f'{rtt:.1f}' if rtt is not None else '-'
+    stability, cv = summary.get('stability'), summary.get('throughput_cv')
+    if stability is None or cv is None or not samples or cv < 0 or not math.isfinite(cv):
+        return ping, '-'
+    # Transfer completion × echo success × throughput consistency, not a long-term uptime estimate.
+    echo_ok = len(idle) + len(loaded)
+    echo_total = echo_ok + row.get('latency_failures', 0) + row.get('loaded_failures', 0)
+    score = 1 + 9 * max(0, min(1, stability)) * (echo_ok / echo_total) / (1 + cv)
+    return ping, f'{round(score)}/10'
+
+
+def top_recommendations(report):
+    rows = {r['profile']: r for r in report.get('results', [])}
+    labels = {'direct': 'Direct (IR->AB)', 'reverse': 'Reverse (AB->IR)', 'symmetric': 'Symmetric (IPIP)'}
+    return [(pid, labels.get(rows.get(pid, {}).get('carrier_direction') or
+                             rows.get(pid, {}).get('speed_orientation'), 'Not recorded'))
+            for pid in report.get('ranking', [])[:4]]
+
+
 def setup_commands(report, top=4):
     """One `tuntunnel create` per top-ranked transport, carrying the exact tested objective params."""
     obj = report.get('objective') or 'balance-speed'
@@ -2236,14 +2312,18 @@ def setup_commands(report, top=4):
         r = rows.get(pid) or {}
         cmd = (f'tuntunnel create --profile {pid} --iran-ip {a_ip} --abroad-ip {b_ip} '
                f'--maps {maps} --tune {obj} --pool {report.get("settings", {}).get("pool", 48)}')
-        # ponytail: only force direction when the measured orientation differs from the profile default
-        prof = next((p for p in PROFILES if p['id'] == pid), {})
-        default = 'reverse' if carrier_reverse(prof) else 'direct' if prof else None
-        if (r.get('speed_orientation') and default and r['speed_orientation'] != default
-                and prof.get('engine') not in ('native', 'spoof', 'split-xhttp')):  # direct-only engines
-            cmd += f' --direction {r["speed_orientation"]}'
+        way = r.get('carrier_direction') or r.get('speed_orientation')
+        if way in ('direct', 'reverse') and r.get('engine') != 'native':
+            cmd += f' --direction {way}'
         out.append((pid, cmd + ' -y'))
     return out
+
+
+def report_rates(row):
+    by_way = row.get('speed_by_orientation', {})
+    up, down = by_way.get('direct', row), by_way.get('reverse', row)
+    return tuple((r.get('summary') or {}).get(key, (r.get(way) or {}).get('mbps'))
+                 for r, key, way in ((up, 'up_mbps', 'direct'), (down, 'down_mbps', 'reverse')))
 
 
 def print_results(report):
@@ -2251,13 +2331,13 @@ def print_results(report):
     ranking = report.get('ranking', [])
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
-    line = '+' + '-' * 130 + '+'
+    line = '+' + '-' * 143 + '+'
     print('\n' + line)
     print(f'| {"TUNTUNNEL BENCHMARK SUMMARY":<80} Objective: {obj_name:<36} |')
     path_line = selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {}))
-    print(f'| {path_line[:128]:<128} |')
+    print(f'| {path_line[:141]:<141} |')
     print(line)
-    hdr = f'| {"#":>2} | {"PROFILE":<16} | {"SCRIPT (DIR/REV)":<19} | {"STATUS":<8} | {"DIRECT (IR->AB)":>15} | {"REVERSE (AB->IR)":>16} | {"RTT p95":>9} | {"DETAILS / REASON":<20} |'
+    hdr = f'| {"#":>2} | {"PROFILE":<16} | {"SCRIPT (DIR/REV)":<19} | {"STATUS":<8} | {"UP (IR->AB)":>15} | {"DOWN (AB->IR)":>16} | {"RTT p95":>9} | {"STABILITY":>9} | {"DETAILS / REASON":<20} |'
     print(hdr)
     print(line)
     rank_idx = {pid: i + 1 for i, pid in enumerate(ranking)}
@@ -2271,14 +2351,13 @@ def print_results(report):
         if st == 'UNSUPPORTED':
             st = 'N/A'
         s = r.get('summary') or {}
-        d_mbps = s.get('up_mbps', (r.get('direct') or {}).get('mbps'))
-        rev_mbps = s.get('down_mbps', (r.get('reverse') or {}).get('mbps'))
+        d_mbps, rev_mbps = report_rates(r)
         d_str = f'{d_mbps:.2f} Mbps' if isinstance(d_mbps, (int, float)) and d_mbps > 0 else '-'
         r_str = f'{rev_mbps:.2f} Mbps' if isinstance(rev_mbps, (int, float)) and rev_mbps > 0 else '-'
-        rtt = s.get('loaded_rtt_p95_ms') or s.get('rtt_p95_ms')
-        rtt_str = f'{rtt:.1f} ms' if isinstance(rtt, (int, float)) and rtt > 0 else '-'
+        ping, score = display_metrics(r)
+        rtt_str = f'{ping} ms' if ping != '-' else '-'
         checks = r.get('connection', {})
-        if st != 'OK' or any(c['status'] != 'ok' for c in checks.values()):
+        if st != 'OK' or any(c['status'] not in ('ok', 'not-applicable') for c in checks.values()):
             links = '/'.join({'ok': 'OK', 'failed': 'FAIL'}.get(checks.get(d, {}).get('status'), 'N/A')
                              for d in ('direct', 'reverse'))
             note = f'Link {links}'
@@ -2289,8 +2368,8 @@ def print_results(report):
         elif s.get('rtt_p50_ms') is not None:
             note = f'p50={s["rtt_p50_ms"]:.1f}ms rtx={s.get("retransmits", 0)}'
         else:
-            note = 'bidirectional ok'
-        print(f'| {i:>2} | {pid:<16} | {scr:<19} | {st:<8} | {d_str:>15} | {r_str:>16} | {rtt_str:>9} | {note[:20]:<20} |')
+            note = r.get('speed_orientation', 'measured')
+        print(f'| {i:>2} | {pid:<16} | {scr:<19} | {st:<8} | {d_str:>15} | {r_str:>16} | {rtt_str:>9} | {score:>9} | {note[:20]:<20} |')
     print(line)
     if ranking:
         winner = next((r for r in results if r.get('profile') == ranking[0]), None)
@@ -2300,16 +2379,19 @@ def print_results(report):
             wr = winner.get('reverse') or {}
             wg = tunnel_scripts(winner['profile'], winner.get('engine'))
             print(f'| BEST TRANSPORT ({obj_name}): {winner["profile"]} [{winner.get("engine", "-")}] - {winner.get("crypto", "-")}')
-            print(f'|   Direct  (Iran -> Abroad) : {ws.get("up_mbps", 0):.2f} Mbps (floor {wd.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wd.get("retransmits", ws.get("retransmits", 0))})')
-            print(f'|   Reverse (Abroad -> Iran) : {ws.get("down_mbps", 0):.2f} Mbps (floor {wr.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wr.get("retransmits", 0)})')
+            if ws.get('up_mbps'):
+                print(f'|   Upload  (Iran -> Abroad) : {ws.get("up_mbps", 0):.2f} Mbps (floor {wd.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wd.get("retransmits", ws.get("retransmits", 0))})')
+            if ws.get('down_mbps'):
+                print(f'|   Download (Abroad -> Iran) : {ws.get("down_mbps", 0):.2f} Mbps (floor {wr.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wr.get("retransmits", 0)})')
             print(f'|   Latency & Stability      : p50={ws.get("rtt_p50_ms", 0):.2f} ms | p95={ws.get("rtt_p95_ms", 0):.2f} ms | stability={ws.get("stability", 0)*100:.0f}% | RAM={ws.get("rss_peak_mib", 0):.1f} MiB')
             if ws.get('udp_jitter_ms') is not None:
                 print(f'|   Gaming UDP Metrics       : jitter={ws["udp_jitter_ms"]:.2f} ms | loss={ws.get("udp_loss_percent", 0):.2f}%')
             print(f'|   Direct Tunnel Script     : {wg["direct_script"]}')
             print(f'|   Reverse Tunnel Script    : {wg["reverse_script"]}')
             print(f'|   Recommended Installer    : {wg["install_cmd"]}')
-            if len(ranking) > 1:
-                print(f'|   Runner-ups               : {", ".join(ranking[1:4])}')
+            print('| TOP TRANSPORTS · carrier initiation')
+            for i, (pid, way) in enumerate(top_recommendations(report), 1):
+                print(f'|  {i}. {pid} — {way}')
             print(line)
             cmds = setup_commands(report)
             if cmds:
@@ -2324,7 +2406,8 @@ def print_results(report):
 
 
 def both_links_failed(connection):
-    return all(connection.get(side, {}).get('status') == 'failed' for side in ('direct', 'reverse'))
+    statuses = {connection.get(side, {}).get('status') for side in ('direct', 'reverse')}
+    return 'failed' in statuses and statuses <= {'failed', 'not-applicable'}
 
 
 def format_saved_table(report):
@@ -2341,8 +2424,7 @@ def format_saved_table(report):
     passed = []
     for r in all_rows:
         s = r.get('summary') or {}
-        d = s.get('up_mbps', (r.get('direct') or {}).get('mbps'))
-        rv = s.get('down_mbps', (r.get('reverse') or {}).get('mbps'))
+        d, rv = report_rates(r)
         d_ok = isinstance(d, (int, float)) and d > 0
         r_ok = isinstance(rv, (int, float)) and rv > 0
         connection = r.get('connection', {})
@@ -2357,8 +2439,8 @@ def format_saved_table(report):
     ))
 
     cols = [('#', 3, '>'), ('TRANSPORT', 20, '<'), ('ENGINE', 14, '<'),
-            ('DIRECT (IR→AB)', 15, '>'), ('REVERSE (AB→IR)', 15, '>'),
-            ('PING p50', 9, '>'), ('PING p95', 9, '>'), ('RAM', 8, '>'), ('STATUS', 8, '^')]
+            ('UP (IR→AB)', 15, '>'), ('DOWN (AB→IR)', 15, '>'),
+            ('PING p50', 9, '>'), ('PING p95', 9, '>'), ('STABILITY', 9, '>'), ('RAM', 8, '>'), ('STATUS', 8, '^')]
     bar = lambda l, m, r: l + m.join('─' * (w + 2) for _, w, _ in cols) + r
     row_line = lambda vals: '│' + '│'.join(f' {v:{al}{w}} ' for v, (_, w, al) in zip(vals, cols)) + '│'
     inner_w = sum(w + 2 for _, w, _ in cols) + len(cols) - 1
@@ -2376,24 +2458,25 @@ def format_saved_table(report):
     else:
         for i, (r, d, rv, s) in enumerate(passed, 1):
             p50 = s.get('rtt_p50_ms')
-            p95 = s.get('loaded_rtt_p95_ms') or s.get('rtt_p95_ms')
+            ping, score = display_metrics(r)
             ram = s.get('rss_peak_mib')
             connection = r.get('connection', {})
-            def rate(value, side):
+            def rate(value):
                 if value is not None:
                     return f'{value:.1f} Mbps'
-                return {'ok': 'OK / n/a', 'failed': '✗'}.get(connection.get(side, {}).get('status'), 'N/A' if connection else '✗')
-            status = 'BOTH' if d is not None and rv is not None else '1-WAY'
+                return '-' if connection else '✗'
+            status = 'BOTH' if d is not None and rv is not None else ('OK' if r.get('payload_direction') and r.get('status') == 'ok' else '1-WAY')
             if d is None and rv is None:
                 status = 'NO SPEED' if any(c.get('status') == 'ok' for c in connection.values()) else 'N/A'
             vals = [
                 str(i),
                 (r.get('profile') or '-')[:20],
                 (r.get('engine') or '-')[:14],
-                rate(d, 'direct'),
-                rate(rv, 'reverse'),
+                rate(d),
+                rate(rv),
                 f'{p50:.1f} ms' if isinstance(p50, (int, float)) and p50 > 0 else '✗',
-                f'{p95:.1f} ms' if isinstance(p95, (int, float)) and p95 > 0 else '✗',
+                f'{ping} ms' if ping != '-' else '-',
+                score,
                 f'{ram:.1f} M' if isinstance(ram, (int, float)) and ram > 0 else '-',
                 status,
             ]
@@ -2401,6 +2484,8 @@ def format_saved_table(report):
     out.append(bar('└', '┴', '┘'))
     out.append(selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {})))
 
+    for i, (pid, way) in enumerate(top_recommendations(report), 1):
+        out.append(f'{i}. {pid} — {way}')
     cmds = setup_commands(report)
     if cmds:
         out.append('')
@@ -2550,6 +2635,7 @@ def main():
     unknown = selected - {p['id'] for p in PROFILES}
     if unknown:
         parser.error('unknown profiles: ' + ', '.join(sorted(unknown)))
+    selected = include_direction_pairs(selected)
     nodes = []
     try:
         a = PairedNode(iran_host, opts.pair_port, pair_key,
@@ -2568,8 +2654,8 @@ def main():
             return 0
         for node in (a, b):
             binary = node.inv['tools'].get('iperf3')
-            if not binary or '--bidir' not in checked(node, [binary, '--help'], timeout=5):
-                raise RuntimeError(f'{node.target}: iperf3 with --bidir is required')
+            if not binary or '--reverse' not in checked(node, [binary, '--help'], timeout=5):
+                raise RuntimeError(f'{node.target}: iperf3 with --reverse is required')
         ar_all = [r for r in addresses(ai['addresses']) if usable(r)]
         br_all = [r for r in addresses(bi['addresses']) if usable(r)]
         if opts.a_ip and opts.b_ip:
@@ -2590,7 +2676,7 @@ def main():
                 setattr(opts, name, tuning[name])
         print(f'Profile: {tuning["name"]}')
         print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams}')
-        print('Upload and download tested together.')
+        print('Speed is measured only in the tunnel initiation direction.')
         print('No service, firewall or sysctl changes.')
         if not opts.yes and input('Start benchmark? [y/N] ').strip().lower() not in ('y', 'yes'):
             return 0
@@ -2600,10 +2686,11 @@ def main():
                       b=dict(host='Abroad (local)', chosen=bb, inventory=bi),
                       settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'udp', 'udp_rate', 'maps']},
                       results=[], ranking=[], notes=[
-                          'up=Iran to Abroad (Direct); down=Abroad to Iran (Reverse); received application goodput',
+                          'Direct measures Iran to Abroad; Reverse measures Abroad to Iran; received application goodput',
                           'connection keys refer to which host initiates the carrier; IPIP uses the sending host',
-                          'speed uses simultaneous flows on the first reachable orientation; parallel profiles share bandwidth',
+                          'each reachable orientation is measured independently; parallel profiles share bandwidth',
                           'rtt=TCP connect plus verified random echo from remote backend, not ICMP ping',
+                          'stability score: 1 + 9 × transfer completion × echo success / (1 + throughput CV)',
                           'rank by the selected objective; speed profiles may rank one-way transfers'])
         run_list = [p for p in PROFILES if p['id'] in selected]
         total = len(run_list)
@@ -2629,8 +2716,9 @@ def main():
                 try: node.call('ui_update', line=line, live=live, rows=rows)
                 except (RuntimeError, OSError, NameError): pass
 
-        def table(progress, rows, snapshot=False):
-            header = f'| {"#":>2} | {"PROFILE":<18} | {"ENGINE":<9} | {"DIRECT (IR->AB)":>16} | {"REVERSE (AB->IR)":>16} | {"STATUS":<10} | {"CRYPTO / TRANSPORT":<32} |'
+        def table(progress, rows, snapshot=False, speed=False):
+            left, right = ('UP (IR->AB)', 'DOWN (AB->IR)') if speed else ('DIRECT (IR->AB)', 'REVERSE (AB->IR)')
+            header = f'| {"#":>2} | {"PROFILE":<18} | {"ENGINE":<9} | {left:>16} | {right:>16} | {"STATUS":<10} | {"RTT ms":>7} | {"STAB":>5} |'
             rule = '+' + '-' * (len(header) - 2) + '+'
             lines = [rule, header, rule, *rows, rule]
             if snapshot:
@@ -2641,9 +2729,9 @@ def main():
         numbers = {p['id']: i for i, p in enumerate(run_list, 1)}
         speed_results = {}
 
-        def table_row(p, direct, reverse, status):
+        def table_row(p, direct, reverse, status, metrics=('-', '-')):
             return (f'| {numbers[p["id"]]:>2} | {p["id"]:<18} | {p["engine"]:<9} | '
-                    f'{direct:>16} | {reverse:>16} | {status:<10} | {p["crypto"][:32]:<32} |')
+                    f'{direct:>16} | {reverse:>16} | {status:<10} | {metrics[0]:>7} | {metrics[1]:>5} |')
 
         def connection_board(progress, tasks, snapshot=False):
             rows = []
@@ -2655,45 +2743,44 @@ def main():
                           for way in ('direct', 'reverse')]
                 active = 'TESTING' in values
                 queued = 'QUEUED' in values
-                values = [{'FAILED': '✗', 'UNSUPPORTED': 'N/A', 'SKIPPED': 'N/A'}.get(x, x) for x in values]
+                values = [{'FAILED': '✗', 'UNSUPPORTED': 'N/A', 'SKIPPED': 'N/A', 'NOT-APPLICABLE': '—'}.get(x, x) for x in values]
                 st = ('TESTING' if active else 'QUEUED' if queued
-                      else 'OK' if values == ['OK', 'OK'] else '1-WAY' if 'OK' in values else 'N/A')
-                rows.append(table_row(p, *values, st))
+                      else ('1-WAY' if '✗' in values else 'OK') if 'OK' in values else 'N/A')
+                samples = [v for check in checks[pid].values() for v in check.get('latency_ms', [])]
+                rows.append(table_row(p, *values, st, display_metrics(dict(latency_ms=samples))))
             table(progress, rows, snapshot=snapshot)
 
         def speed_board(progress, tasks):
             rows = []
-            eligible_dir = {p['id']: direction(p, swapped) for p, swapped in eligible}
             for p in run_list:
                 pid = p['id']
                 if both_links_failed(checks[pid]):
                     continue
-                row = speed_results.get(pid)
-                if pid not in eligible_dir:
-                    vals = [{'failed': '✗', 'ok': 'OK'}.get(checks[pid].get(w, {}).get('status'), 'N/A') for w in ('direct', 'reverse')]
-                    rows.append(table_row(p, *vals, 'N/A'))
-                    continue
-                if row:
-                    s_sum = row.get('summary') or {}
-                    def rate(side):
-                        key = 'up_mbps' if side == 'direct' else 'down_mbps'
-                        mbps = s_sum.get(key, (row.get(side) or {}).get('mbps'))
-                        if isinstance(mbps, (int, float)) and mbps > 0:
-                            return f'{mbps:.2f} Mbps'
-                        return '✗' if checks[pid].get(side, {}).get('status') == 'failed' else '-'
-                    st = row['status'].upper()
-                    if st == 'PARTIAL':
-                        st = '1-WAY'
-                    elif st == 'FAILED':
-                        st = 'NO SPEED'
-                    rows.append(table_row(p, rate('direct'), rate('reverse'), st))
-                else:
-                    vals = [{'failed': '✗', 'ok': 'OK'}.get(checks[pid].get(w, {}).get('status'), 'N/A') for w in ('direct', 'reverse')]
-                    st = tasks.get((pid, eligible_dir[pid]), 'OK' if vals == ['OK', 'OK'] else '1-WAY')
-                    rows.append(table_row(p, *vals, st))
-            table(progress, rows)
+                values, measured, pending = [], [], []
+                for way in ('direct', 'reverse'):
+                    row = speed_results.get((pid, way))
+                    check = checks[pid][way]
+                    if row:
+                        measured.append(row)
+                        rate = (row.get(way) or {}).get('mbps', 0)
+                        values.append(f'{rate:.2f} Mbps' if rate > 0 else '✗')
+                    elif check['status'] == 'ok':
+                        pending.append(tasks.get((pid, way), 'QUEUED'))
+                        values.append('..' if pending[-1] == 'TESTING' else 'Q')
+                    else:
+                        values.append('✗' if check['status'] == 'failed' else '-')
+                best = max(measured, key=lambda r: rank_key(r, opts.objective), default=None)
+                metrics = display_metrics(best or dict(latency_ms=[v for c in checks[pid].values() for v in c.get('latency_ms', [])]))
+                st = ('TESTING' if 'TESTING' in pending else 'QUEUED' if pending else
+                      ('NO SPEED' if best['status'] == 'failed' else best['status'].upper()) if best else 'N/A')
+                rows.append(table_row(p, *values, st, metrics))
+            table(progress, rows, speed=True)
 
         def run(p, swapped, probe_only=False):
+            way = direction(p, swapped)
+            if p['engine'] in ('backhaul', 'backpack', 'rathole'):
+                # Match create: Direct dials out through the TCP bridge, not a swapped reverse config.
+                p, swapped = dict(p, direction=way), False
             src, dst, src_ip, dst_ip = (b, a, bb, aa) if swapped else (a, b, aa, bb)
             try:
                 # ponytail: Linux IPIP cannot open two links with the same outer endpoints.
@@ -2741,13 +2828,15 @@ def main():
 
         ui(f'TUNTUNNEL PARALLEL BENCHMARK · {total} transports')
         ui('1/2  Connection checks')
-        checks = {p['id']: {} for p in run_list}
+        checks = {p['id']: {way: dict(status='not-applicable') for way in ('direct', 'reverse')
+                            if way not in benchmark_directions(p)} for p in run_list}
         connection_board(f'Connection catalog · {total} transports', {}, snapshot=True)
         eligible = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
-            # ponytail: probe both orientations, clean them up, then reopen only the preferred survivor.
+            # ponytail: probe supported orientations, then measure each reachable orientation.
             # This keeps open test processes bounded by workers, not catalog size.
-            tasks = [(p, swapped) for swapped in (False, True) for p in run_list]
+            tasks = [(p, swapped) for swapped in (False, True) for p in run_list
+                     if direction(p, swapped) in benchmark_directions(p)]
             for p, swapped, r in phase(executor, tasks, '  Checking links',
                                       lambda p, swapped: run(p, swapped, probe_only=True), connection_board):
                 way = direction(p, swapped)
@@ -2757,23 +2846,33 @@ def main():
             connection_board(f'Connection results · {total} tested', {}, snapshot=True)
             for p in run_list:
                 connection = checks[p['id']]
-                preferred = next((s for s in (False, True) if connection[direction(p, s)]['status'] == 'ok'), None)
-                if preferred is not None:
-                    eligible.append((p, preferred))
+                reachable = [(p, swapped) for swapped in (False, True) if connection[direction(p, swapped)]['status'] == 'ok']
+                if reachable:
+                    eligible.extend(reachable)
                     continue
                 statuses = {c['status'] for c in connection.values()}
-                status = 'filtered' if statuses == {'failed'} else 'unsupported' if statuses == {'unsupported'} else 'skipped'
+                status = 'filtered' if both_links_failed(connection) else 'unsupported' if statuses <= {'unsupported', 'not-applicable'} else 'skipped'
                 reason = '; '.join(f'{way}: {check.get("reason", check["status"])}' for way, check in sorted(connection.items()))
                 report['results'].append(dict(profile=p['id'], engine=p['engine'], status=status,
                                               connection=connection, reason=reason, runs=[], udp_runs=[]))
 
-            ui(f'     Passed: {len(eligible)}/{total} transports')
-            ui(f'2/2  Speed tests · {len(eligible)} transports')
+            passed = len({p['id'] for p, _ in eligible})
+            ui(f'     Passed: {passed}/{total} transports')
+            ui(f'2/2  Speed tests · {len(eligible)} directions')
             speed_results.clear()
             for p, swapped, r in phase(executor, eligible, '  Measured', run, speed_board):
                 r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped))
-                report['results'].append(r)
-                speed_results[p['id']] = r
+                score = display_metrics(r)[1]
+                if score != '-':
+                    r['summary']['stability_score'] = int(score.split('/')[0])
+                speed_results[p['id'], direction(p, swapped)] = r
+            for p in run_list:
+                pid = p['id']
+                measured = {way: speed_results[pid, way] for way in ('direct', 'reverse') if (pid, way) in speed_results}
+                if not measured:
+                    continue
+                winner = max(measured.values(), key=lambda row: (rank_key(row, opts.objective), row['status'] == 'ok', row['status'] == 'partial'))
+                report['results'].append(dict(winner, speed_by_orientation=measured))
 
 
         key = lambda row: rank_key(row, opts.objective)

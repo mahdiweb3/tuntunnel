@@ -67,6 +67,9 @@ case "${TT_TEST_BLOCK:-none}" in
 esac
 # Smoke checks UI; release QA measures steady-state payload without changing runtime defaults.
 seconds=1 omit=0
+case "${TT_TEST_BLOCK:-none}" in
+    direct|both) set -- "$@" --profiles tt-tcp,tt-reverse-tcp ;;
+esac
 if [ "${TT_TEST_RELEASE:-0}" = 1 ]; then seconds=5 omit=1; fi
 run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
@@ -81,10 +84,12 @@ if os.environ.get('TT_TEST_RELEASE') == '1':
     settings = report['settings']
     assert rows, 'empty release report'
     assert settings['seconds'] >= 5 and settings['omit'] >= 1, 'release QA needs >=5s measurement and >=1s warm-up'
-    failures = [(r['profile'], r['status'], r.get('reason', '')) for r in rows
-                if r['status'] != 'ok' or not all(
-                    any(run['direction'] == way and run.get('bytes_received', 0) > 0 for run in r['runs'])
-                    for way in ('up', 'down'))]
+    failures = [(r['profile'], way, m['status'], m.get('reason', '')) for r in rows
+                for way, c in r['connection'].items() if c['status'] != 'not-applicable'
+                for m in [r.get('speed_by_orientation', {}).get(way, r)]
+                if m['status'] != 'ok' or not m['runs'] or not all(
+                    run['direction'] == ('up' if way == 'direct' else 'down') and run.get('bytes_received', 0) > 0
+                    for run in m['runs'])]
     assert not failures, failures
 if os.environ.get('TT_TEST_GRE') == '1':
     import cli
@@ -96,33 +101,41 @@ if os.environ.get('TT_TEST_GRE') == '1':
     for side, role in (('ir', 'client'), ('ab', 'server')):
         code = "import cli; d=cli.new_pair('smoke', 'tt-tcp', '10.74.9.1', '10.74.9.2', 30443, cli.parse_maps('443=443')); assert cli.matching_benchmark_for_tunnel(dict(d, role=%r), purpose='switch')" % role
         subprocess.run(['ip', 'netns', 'exec', 'tt-'+side, 'python3', '-c', code], check=True)
-    assert all(min(r['summary']['up_mbps'], r['summary']['down_mbps']) > 0 for r in rows)
+    assert all(max(r['summary']['up_mbps'], r['summary']['down_mbps']) > 0 for r in rows)
 assert rows and all(set(r['connection']) == {'direct', 'reverse'} for r in rows)
+checks = sum(c['status'] != 'not-applicable' for r in rows for c in r['connection'].values())
 eligible = sum('speed_orientation' in r for r in rows)
+directions = sum(len(r.get('speed_by_orientation', {})) for r in rows)
+for r in rows:
+    expected = {way for way, c in r['connection'].items() if c['status'] == 'ok'}
+    assert set(r.get('speed_by_orientation', {})) == expected, r['profile']
+    for way, m in r.get('speed_by_orientation', {}).items():
+        assert m['speed_orientation'] == way
+        assert all(z['direction'] == ('up' if way == 'direct' else 'down') for z in m['runs'])
 if os.environ.get('TT_TEST_PARALLEL') == '1':
     windows = []
     for r in rows:
-        up, down = r['runs']
-        assert up['started'] == down['started'] < up['ended'] == down['ended'], r['profile']
-        assert min(up['bytes_received'], down['bytes_received']) > 0, r['profile']
-        windows.append((up['started'], up['ended']))
+        run, = r['runs']
+        assert run['started'] < run['ended'] and run['bytes_received'] > 0, r['profile']
+        windows.append((run['started'], run['ended']))
     assert len(windows) >= 2 and max(start for start, _ in windows) < min(end for _, end in windows), windows
-    print('Parallel speed windows overlap across transports; both directions moved bytes')
+    print('Parallel speed windows overlap across transports; measured flows moved bytes')
 for side in ('iran', 'abroad'):
     log = Path(sys.argv[1]).with_name(side + '.log').read_text()
     log = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', log).replace('\r', '')
     phases = re.findall(r'^(?:[12]/2  |     Passed:).*', log, re.M)
     assert phases == ['1/2  Connection checks', f'     Passed: {eligible}/{len(rows)} transports',
-                      f'2/2  Speed tests · {eligible} transports'], (side, phases)
+                      f'2/2  Speed tests · {directions} directions'], (side, phases)
     if os.environ.get('TT_TEST_TTY') == '1':
-        assert f'Checking links  {len(rows)*2}/{len(rows)*2}' in log, side
+        assert f'Checking links  {checks}/{checks}' in log, side
         assert all(len(line) < 40 for line in log.splitlines()
                    if line.startswith(('1/2  ', '2/2  ', '  Checking links', '  Retesting links'))), side
     catalog = log.split('Connection catalog · ', 1)[1]
     catalog = catalog.split('Connection results · ', 1)[0].split('  Checking links', 1)[0]
     links = log.split('Connection results · ', 1)[1].split('     Passed:', 1)[0]
     for r in rows:
-        pattern = r'\| ' + re.escape(r['profile']) + r' +\|'
+        name = r['profile'][:12] if os.environ.get('TT_TEST_TTY') == '1' else r['profile']
+        pattern = rf'(?m)^\s*\d+ {re.escape(name)} +|\| {re.escape(r["profile"])} +\|'
         assert re.search(pattern, catalog), (side, r['profile'])
         assert bool(re.search(pattern, links)) == (r['status'] != 'filtered'), (side, r['profile'])
     assert log.count('TUNTUNNEL BENCHMARK SUMMARY') == 1, side
@@ -134,25 +147,26 @@ for side in ('iran', 'abroad'):
         assert (r['profile'][:16] in verdict) == (r['status'] != 'filtered'), (side, r['profile'])
     if os.environ.get('TT_TEST_TTY') == '1':
         assert re.search(r'\x1b\[\d+A', Path(sys.argv[1]).with_name(side + '.log').read_text()), side
-        assert '| PROFILE' in log and '| ENGINE' in log, side
+        assert 'PROFILE' in log and 'RTT' in log, side
         speed = log.split('2/2  Speed tests', 1)[1].split('Finished |', 1)[0]
         if sys.argv[3] == 'both':
             assert 'tt-tcp' not in speed, side
         if eligible:
-            assert 'Measured' in speed and '| PROFILE' in speed, side
-print(f'Both UIs: one final table each, {len(rows)*2} connection checks, {eligible} speed candidates')
+            assert 'Measured' in speed and 'RTT' in speed, side
+print(f'Both UIs: one final table each, {checks} connection checks, {eligible} speed candidates')
 if sys.argv[3] != 'none':
-    row, = json.loads(Path(sys.argv[2]).read_text())['results']
-    assert row['connection']['direct']['status'] == 'failed', row
+    by_id = {r['profile']: r for r in rows}
+    direct, row = by_id['tt-tcp'], by_id['tt-reverse-tcp']
+    assert direct['connection']['direct']['status'] == 'failed' and direct['status'] == 'filtered', direct
+    assert direct['connection']['reverse']['status'] == 'not-applicable', direct
+    assert row['connection']['direct']['status'] == 'not-applicable', row
     if sys.argv[3] == 'both':
         assert row['connection']['reverse']['status'] == 'failed' and row['status'] == 'filtered' and not row['runs'], row
     else:
         assert row['connection']['reverse']['status'] == row['status'] == 'ok', row
         assert row['speed_orientation'] == 'reverse', row
-        up, down = row['runs']
-        assert (up['direction'], down['direction']) == ('up', 'down'), row
-        assert up['started'] == down['started'] < up['ended'] == down['ended'], row
-        assert up['bytes_received'] > 0 and down['bytes_received'] > 0, row
+        down, = row['runs']
+        assert down['direction'] == 'down' and down['bytes_received'] > 0, row
     print(f'{sys.argv[3]} blocked: {row["status"]}')
 PY
 exit "${rc:-0}"

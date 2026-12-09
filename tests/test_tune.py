@@ -138,6 +138,52 @@ def test_ranking_priorities():
     assert not bench.rank_key(row(up=float('nan'), down=0), 'ultra-speed')[0]
 
 
+def test_live_metrics_and_direction():
+    profiles = {p['id']: p for p in bench.PROFILES}
+    for direct, reverse in [('tt-tcp', 'tt-reverse-tcp'), ('gost-relay-tls', 'gost-reverse-tls')]:
+        assert bench.benchmark_directions(profiles[direct]) == ('direct',)
+        assert bench.benchmark_directions(profiles[reverse]) == ('reverse',)
+    assert set(bench.benchmark_directions(profiles['bp-quic'])) == {'direct', 'reverse'}
+    row = dict(status='ok', speed_orientation='direct', latency_ms=[20], loaded_latency_ms=[24],
+               summary=dict(stability=1, throughput_cv=0))
+    assert bench.display_metrics(row) == ('24.0', '10/10')
+    assert bench.display_metrics(dict(row, loaded_failures=1)) == ('24.0', '7/10')
+    assert bench.display_metrics(dict(latency_ms=[12])) == ('12.0', '-')
+    assert bench.display_metrics({}) == ('-', '-')
+    report = dict(ranking=['bp-quic'], results=[dict(row, profile='bp-quic')])
+    assert bench.top_recommendations(report) == [('bp-quic', 'Direct (IR->AB)')]
+
+
+def test_matching_payload_and_profile_pairs():
+    profiles = {p['id']: p for p in bench.PROFILES}
+    for first, second in [('tt-tcp', 'tt-reverse-tcp'), ('gost-relay-tls', 'gost-reverse-tls'),
+                          ('rathole-tcp', 'rathole-direct-tcp'), ('kariz-quic', 'kariz-reverse-quic')]:
+        assert bench.include_direction_pairs({first}) == {first, second}
+        assert bench.include_direction_pairs({second}) == {first, second}
+        assert len(bench.benchmark_directions(profiles[first])) == 1
+    assert bench.include_direction_pairs({'bp-quic'}) == {'bp-quic'}
+    assert bench.payload_direction('direct', False) == ('up', False)
+    assert bench.payload_direction('reverse', False) == ('down', True)
+    assert bench.payload_direction('reverse', True) == ('down', False)
+    run = dict(direction='down', status='ok', mbps=100, interval_mbps=[100])
+    result = bench.summarize_directions([run], [], [10], [12], 1, expected='down')
+    assert result['status'] == 'ok' and result['summary']['stability'] == 1
+    assert result['direct']['status'] == 'not-applicable' and result['reverse']['mbps'] == 100
+
+
+def test_core_wrapped_direct_udp():
+    for prof in ('bp-quic', 'rathole-tcp', 'backhaul-tcp'):
+        d = cli.new_pair('t', prof, '192.0.2.1', '192.0.2.2', 30443,
+                         [dict(entry=443, target=443, network='both')], direction='direct')
+        cli.validate(d)
+        bundle = cli.config_bundle(d, 'client', Path('/tmp'))
+        assert bundle[1]['engine'] == 'tuntunnel-core'
+        assert bundle[1]['config']['maps'][0]['network'] == 'both'
+        bundle_udp = cli.new_pair('t', prof, '192.0.2.1', '192.0.2.2', 30443,
+                                  [dict(entry=443, target=443, network='udp')], direction='direct')
+        cli.validate(bundle_udp)
+
+
 if __name__ == '__main__':
     from unittest.mock import patch
     events = []
@@ -147,6 +193,9 @@ if __name__ == '__main__':
     assert events == [('run', list(range(12))), ('pause', 8), ('run', list(range(12, 24))),
                       ('pause', 8), ('run', [24])], events
 
+    test_core_wrapped_direct_udp()
+    test_matching_payload_and_profile_pairs()
+    test_live_metrics_and_direction()
     test_tune_reaches_configs()
     test_setup_commands_parse()
     test_ranking_priorities()

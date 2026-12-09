@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.0.2.5'
+VERSION = '3.1.0.1'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -449,8 +449,6 @@ def validate(d):
         if d['carrier'] != 'none' or ':' in iran or ':' in abroad:
             raise ValueError('Paqet needs public IPv4 on both sides and no GRE/VXLAN/IPIP carrier (Kariz docs/paqet.md).')
 
-    if p['engine'] in CORE_WRAPPED and direction_for(d) == 'direct' and any(m['network'] != 'tcp' for m in d['maps']):
-        raise ValueError(f"{p['engine']} direct mode runs through tuntunnel-core and carries TCP mappings only.")
     if p['engine'] == 'native':
         if rh:
             raise ValueError('Native IPIP has no daemon to restart.')
@@ -494,7 +492,7 @@ def validate(d):
             raise ValueError('ipx-icmp requires IPv4 endpoints.')
         if d['iran_ip'] == d['abroad_ip'] or ipaddress.ip_address(d['iran_ip']).is_loopback or ipaddress.ip_address(d['abroad_ip']).is_loopback:
             raise ValueError('tt-tun requires two distinct non-loopback endpoints.')
-    if p['engine'] == 'backhaul' and any(m['network'] != 'tcp' for m in d['maps']):
+    if p['engine'] == 'backhaul' and direction_for(d) != 'direct' and any(m['network'] != 'tcp' for m in d['maps']):
         raise ValueError('Backhaul profiles support TCP mappings only.')
     if p['engine'] == 'xray':
         try:
@@ -1059,7 +1057,7 @@ def core_wrapped_bundle(d, role, directory):
     suffix = 'toml' if PROFILES[d['profile']]['engine'] in ('backhaul', 'rathole') else 'json'
     engine_item = dict(engine=PROFILES[d['profile']]['engine'], name=f'{role}.{suffix}', config=make_config(inner, role, directory))
     token = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + d['secret']).encode()).digest()).decode()
-    maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(d['target'], m['target'])) for m in d['maps']]
+    maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(d['target'], m['target']), network=m['network']) for m in d['maps']]
     pp_kw = {'proxy_protocol': d['proxy_protocol']} if d.get('proxy_protocol', 'off') != 'off' else {}
     if role == 'client':  # Iran: entries + core listener reached only through the engine
         core = dict(listen=endpoint('127.0.0.1', cp), connect=False, mode='reverse', token=token, maps=maps, **pp_kw)
@@ -1990,7 +1988,7 @@ def create(args):
     eng = CREATE_PROFILES[args.profile]['engine']
     direction = getattr(args, 'direction', None)
     eff_dir = direction or profile_direction(args.profile)
-    net = 'tcp' if (eng in ('backhaul', 'split-xhttp') or (eng in CORE_WRAPPED and eff_dir == 'direct')) else args.network
+    net = 'tcp' if (eng == 'split-xhttp' or (eng == 'backhaul' and eff_dir != 'direct')) else args.network
     maps = parse_maps(args.maps, net)
     carrier = 'wg' if eng == 'spoof' else ('ipip' if eng == 'native' and args.carrier == 'none' else args.carrier)
     spoof_raw = getattr(args, 'spoof_ip_file', None) or getattr(args, 'spoof_ips', None)
@@ -2645,7 +2643,7 @@ def configure_tunnel_wizard():
                 step = 8
             elif step == 8:
                 eng = PROFILES[state['profile']]['engine']
-                if eng in ('backhaul', 'split-xhttp') or (eng in CORE_WRAPPED and state['direction'] == 'direct'):
+                if eng == 'split-xhttp' or (eng == 'backhaul' and state['direction'] != 'direct'):
                     net = 'tcp'
                 else:
                     net_default = state.get('network', 'tcp' if eng == 'tuntunnel-core' else 'both')
