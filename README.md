@@ -13,7 +13,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.1.0.1)](#supported-protocols--transports-v3101)
+- [Supported Protocols & Transports (v3.1.2.0)](#supported-protocols--transports-v3120)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -129,7 +129,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.1.0.1)
+## Supported Protocols & Transports (v3.1.2.0)
 
 Choose from **91 transport entries** when creating a tunnel. An additional 25 entries are retained for legacy links and benchmark use.
 
@@ -143,7 +143,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 | **Quantum** | `tt-quantum`, `tt-reverse-quantum` | Direct & Reverse | Framed, multiplexed TCP over TLS with certificate pinning; not QUIC. |
 | **Kariz / PCAP** | `tt-pcap`, `tt-reverse-pcap` | Direct & Reverse | Paqet (KCP over raw TCP); requires IPv4 and raw-packet access. |
 | **TunTunnel Core / TUN** | `tt-tun`, `tt-reverse-tun` | Direct & Reverse | Layer 3 interface, not a regular port forward. Use the peer’s TUN IP. Requires `/dev/net/tun` and `CAP_NET_ADMIN`. `--tun-encap tcpraw` is default and unencrypted; `ipx-icmp` is experimental, IPv4 only, and not a secure channel. |
-| **Zero-DL Resilient Split-XHTTP** | `split-xhttp` (uplink: `reality` / `h2tls` / `carrier`; direct Foreign download) | Direct | Asymmetric XHTTP Split-Path relay: upload via Iran, download directly from Foreign; anti-DPI `404` filter, jittered H2 rotation, `tuntunnel share`, listed in the benchmark; this does not verify the direct download path. |
+| **Zero-DL Resilient Split-XHTTP** | `split-xhttp` (uplink: `reality` / `h2tls` / `carrier`; direct Foreign download) | Direct | Asymmetric XHTTP Split-Path relay: upload via Iran, download directly from Foreign; anti-DPI `404` filter, jittered H2 rotation, `tuntunnel share`, the benchmark measures upload using tuntunnel-core and checks the foreign listener; it does not measure end-user download speed. |
 | **Spoof (`spoof-wg`)** | `spoof-wg` (send/recv `tcp`/`udp`/`icmp` over WireGuard) | Direct | `ParsaKSH/spoof-tunnel` + auto WireGuard; includes feasibility tester (`spoof-test`), editable IP list (`spoof-ips`), and benchmark entry. Requires IPv4, root/`CAP_NET_RAW`, `wireguard-tools`. |
 | **sing-box** | `tcp-tls`, `smux-tls`, `yamux-tls`, `h2mux-tls`, `wss`, `wss-smux`, `grpc-tls`, `h2-tls`, `httpupgrade-tls`, `quic-tls`, `tuic-tls`, `tuic-udp`, `hysteria2-udp`, `vless-reality`, `shadowtls-v3` | Direct & Reverse | Full modern stack over TLS 1.3, QUIC/TUIC/Hysteria2, ShadowTLS v3, and REALITY. |
 | **Pango (sing-box)** | `pango-tcp`, `pango-ws`, `pango-tls`, `pango-grpc` | Direct & Reverse | Pangolin-compatible stream tunnels over TLS 1.3, `smux` WS/HTTPUpgrade, and gRPC. |

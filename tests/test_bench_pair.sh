@@ -87,9 +87,8 @@ if os.environ.get('TT_TEST_RELEASE') == '1':
     failures = [(r['profile'], way, m['status'], m.get('reason', '')) for r in rows
                 for way, c in r['connection'].items() if c['status'] != 'not-applicable'
                 for m in [r.get('speed_by_orientation', {}).get(way, r)]
-                if m['status'] != 'ok' or not m['runs'] or not all(
-                    run['direction'] == ('up' if way == 'direct' else 'down') and run.get('bytes_received', 0) > 0
-                    for run in m['runs'])]
+                if m['status'] != 'ok' or {run['direction'] for run in m['runs']} != ({'up'} if m.get('one_way') == 'up' else {'up', 'down'}) or not all(
+                    run.get('bytes_received', 0) > 0 for run in m['runs'])]
     assert not failures, failures
 if os.environ.get('TT_TEST_GRE') == '1':
     import cli
@@ -111,13 +110,12 @@ for r in rows:
     assert set(r.get('speed_by_orientation', {})) == expected, r['profile']
     for way, m in r.get('speed_by_orientation', {}).items():
         assert m['speed_orientation'] == way
-        assert all(z['direction'] == ('up' if way == 'direct' else 'down') for z in m['runs'])
+        assert {z['direction'] for z in m['runs']} == ({'up'} if m.get('one_way') == 'up' else {'up', 'down'})
 if os.environ.get('TT_TEST_PARALLEL') == '1':
     windows = []
     for r in rows:
-        run, = r['runs']
-        assert run['started'] < run['ended'] and run['bytes_received'] > 0, r['profile']
-        windows.append((run['started'], run['ended']))
+        assert {u['direction'] for u in r['runs']} == {'up', 'down'} and all(u['bytes_received'] > 0 for u in r['runs']), r['profile']
+        windows.append((min(u['started'] for u in r['runs']), max(u['ended'] for u in r['runs'])))
     assert len(windows) >= 2 and max(start for start, _ in windows) < min(end for _, end in windows), windows
     print('Parallel speed windows overlap across transports; measured flows moved bytes')
 for side in ('iran', 'abroad'):
@@ -125,7 +123,7 @@ for side in ('iran', 'abroad'):
     log = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', log).replace('\r', '')
     phases = re.findall(r'^(?:[12]/2  |     Passed:).*', log, re.M)
     assert phases == ['1/2  Connection checks', f'     Passed: {eligible}/{len(rows)} transports',
-                      f'2/2  Speed tests · {directions} directions'], (side, phases)
+                      f'2/2  Speed tests · {eligible} transports'], (side, phases)
     if os.environ.get('TT_TEST_TTY') == '1':
         assert f'Checking links  {checks}/{checks}' in log, side
         assert all(len(line) < 40 for line in log.splitlines()
@@ -165,8 +163,7 @@ if sys.argv[3] != 'none':
     else:
         assert row['connection']['reverse']['status'] == row['status'] == 'ok', row
         assert row['speed_orientation'] == 'reverse', row
-        down, = row['runs']
-        assert down['direction'] == 'down' and down['bytes_received'] > 0, row
+        assert {u['direction'] for u in row['runs']} == {'up', 'down'} and all(u['bytes_received'] > 0 for u in row['runs']), row
     print(f'{sys.argv[3]} blocked: {row["status"]}')
 PY
 exit "${rc:-0}"

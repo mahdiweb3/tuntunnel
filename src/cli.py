@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.1.0.1'
+VERSION = '3.1.2.0'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -186,6 +186,30 @@ PROFILES = {
     'tt-tun': dict(engine='tuntunnel-core', transport='tun', raw=True, direction='direct'),
     'tt-reverse-tun': dict(engine='tuntunnel-core', transport='tun', raw=True, direction='reverse'),
 }
+# ponytail: give every bidirectional single-ID transport its own opposite-direction profile ID (e.g. tcp-stealth-direct, smux-tls-reverse).
+_CLI_ALT_PAIRS = {'faketcp-pck': 'bp-direct-faketcp', 'bp-direct-faketcp': 'faketcp-pck', 'kcp-aes': 'bp-direct-kcp', 'bp-direct-kcp': 'kcp-aes'}
+def _cli_rev(p):
+    return p.get('direction') == 'reverse' or (p['engine'] in ('backpack', 'rathole', 'backhaul') and p.get('direction') != 'direct')
+def _cli_has_pair(pid, p):
+    if pid in _CLI_ALT_PAIRS and _CLI_ALT_PAIRS[pid] in PROFILES:
+        return True
+    if pid.startswith(('gost-relay-', 'gost-reverse-')):
+        return (pid.replace('gost-relay-', 'gost-reverse-', 1) if pid.startswith('gost-relay-') else pid.replace('gost-reverse-', 'gost-relay-', 1)) in PROFILES
+    pre, _, suf = pid.partition('-')
+    cands = [f'{pid}-direct', f'{pid}-reverse', f'{pre}-direct-{suf}', f'{pre}-reverse-{suf}']
+    for tag in ('direct-', 'reverse-'):
+        if suf.startswith(tag):
+            cands.append(f'{pre}-{suf[len(tag):]}')
+    for tag in ('-direct', '-reverse'):
+        if pid.endswith(tag):
+            cands.append(pid[:-len(tag)])
+    return any(c in PROFILES and _cli_rev(PROFILES[c]) != _cli_rev(p) for c in cands)
+for _pid, _p in list(PROFILES.items()):
+    if _p['engine'] in ('native', 'spoof', 'split-xhttp') or _cli_has_pair(_pid, _p):
+        continue
+    _opp = 'direct' if _cli_rev(_p) else 'reverse'
+    PROFILES[f'{_pid}-{_opp}'] = dict(_p, direction=_opp)
+
 CREATE_PROFILES = {
     name: p for name, p in PROFILES.items()
     if not (p['engine'] in ('backhaul', 'backpack', 'kariz') and
@@ -785,27 +809,27 @@ def make_config(d, role, directory):
                 cfg = dict(role='client', transport=transport, token=d['secret'], remote_addr=endpoint(remote, d['port']),
                            ports=mappings, accept_udp=has_udp,
                            connection_pool=max(1, min(d['pool'], 32)), retry_interval=1, dial_timeout=5, skip_optz=True,
-                           log_level='warn', nodelay=True, keepalive=60, mux_con=tune(d).get('mux', 8), mux_version=2, mux_framesize=32768,
+                           log_level='warn', nodelay=True, keepalive_period=60, mux_con=tune(d).get('mux', 8), mux_version=2, mux_framesize=32768,
                            mux_recievebuffer=16777216, mux_streambuffer=1048576)
             else:
                 cfg = dict(role='server', transport=transport, token=d['secret'], bind_addr=endpoint(listen, d['port']),
-                           skip_optz=True, log_level='warn', nodelay=True, keepalive=60,
+                           skip_optz=True, log_level='warn', nodelay=True, keepalive_period=60,
                            mux_con=tune(d).get('mux', 8), mux_version=2, mux_framesize=32768, mux_recievebuffer=16777216, mux_streambuffer=1048576,
                            channel_size=2048, heartbeat=20, web_port=0)
         else:
             if role == 'server':
                 cfg = dict(role='server', transport=transport, token=d['secret'], bind_addr=endpoint(listen, d['port']),
-                           ports=mappings, accept_udp=has_udp, skip_optz=True, log_level='warn', nodelay=True, keepalive=60,
+                           ports=mappings, accept_udp=has_udp, skip_optz=True, log_level='warn', nodelay=True, keepalive_period=60,
                            mux_con=tune(d).get('mux', 8), mux_version=2, mux_framesize=32768, mux_recievebuffer=16777216, mux_streambuffer=1048576,
                            channel_size=2048, heartbeat=20, web_port=0)
             else:
                 cfg = dict(role='client', transport=transport, token=d['secret'], remote_addr=endpoint(remote, d['port']),
                            connection_pool=max(1, min(d['pool'], 32)), retry_interval=1, dial_timeout=5, skip_optz=True,
-                           log_level='warn', nodelay=True, keepalive=60, mux_con=tune(d).get('mux', 8), mux_version=2, mux_framesize=32768,
+                           log_level='warn', nodelay=True, keepalive_period=60, mux_con=tune(d).get('mux', 8), mux_version=2, mux_framesize=32768,
                            mux_recievebuffer=16777216, mux_streambuffer=1048576)
-            if transport == 'stealth':
-                local_ip = abroad if direction == 'reverse' else iran
-                cfg['local_addr'] = '127.0.0.1' if ipaddress.ip_address(remote).is_loopback else local_ip
+                if transport == 'stealth':
+                    local_ip = abroad if direction == 'reverse' else iran
+                    cfg['local_addr'] = '127.0.0.1' if ipaddress.ip_address(remote).is_loopback else local_ip
         if transport in ('kcp', 'pck', 'xdi'):
             t = tune(d)
             fec = t.get('fec', 3)
@@ -1125,7 +1149,7 @@ def config_bundle(d, role, directory):
             elif uplink == 'carrier':
                 core_cfg['upload_target'] = f"http://{endpoint(abroad_addr, int(d['port']))}"
             else:
-                core_cfg['upload_target'] = f"https://{endpoint(abroad_addr, int(d['port']))}"
+                core_cfg['upload_target'] = f"https://{endpoint(abroad_addr, dl_port)}"
                 if d.get('certificate'):
                     der = base64.b64decode(''.join(ln for ln in d['certificate'].splitlines() if not ln.startswith('-----')))
                     core_cfg['pin'] = hashlib.sha256(der).hexdigest()
@@ -1159,8 +1183,7 @@ def config_bundle(d, role, directory):
             items.append(dict(engine='xray', name='reality-out.json', config=xray_cfg))
         elif uplink == 'carrier':
             exit_cfg['listen'] = endpoint(abroad_addr, int(d['port']))
-        else:
-            exit_cfg['listen'] = endpoint(listen_bind, int(d['port']))
+        # ponytail: h2tls shares TLS 1.3 download_listen; exit.listen in core/split_xhttp.go is plain h2c.
         items.append(dict(engine='tuntunnel-core', name='split-exit.json', config=exit_cfg))
         return items
     if engine == 'spoof':
@@ -1402,7 +1425,9 @@ def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_
     suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '') + ('-ext' if require_extra else '')
     target = BIN / f'tuntunnel-core-{VERSION}{suffix}'
     for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
-                 _self_path().parent / '.tools' / 'tuntunnel-core', target):
+                 _self_path().parent / '.tools' / 'tuntunnel-core', target,
+                 *(Path(p) for p in (shutil.which('tuntunnel-core'), '/usr/local/bin/tuntunnel-core') if p),
+                 *sorted(BIN.glob('tuntunnel-core-*'), reverse=True)):
         if supported(cand):
             if cand.resolve() != target.resolve():
                 BIN.mkdir(parents=True, exist_ok=True)
@@ -2611,7 +2636,7 @@ def configure_tunnel_wizard():
                 step = 2
             elif step == 2:
                 opts = [(k, f"{k} ({v.get('label', v['engine'])})") for k, v in CREATE_PROFILES.items()
-                        if state['direction'] != 'reverse' or v['engine'] not in ('native', 'spoof', 'split-xhttp')]
+                        if profile_direction(k) == state['direction']]
                 res = choose('Select Transport Method (All Transports — or paste tuntunnel:// setup link)', opts, default=state.get('profile', '1'), allow_link=True)
                 if isinstance(res, tuple) and res[0] == '__link__':
                     join(argparse.Namespace(code=res[1], side='abroad', role='auto', name=None, dry_run=False, yes=False))
@@ -3162,6 +3187,8 @@ def edit_tunnel(name, args=None):
     if args is not None and any(getattr(args, k, None) is not None for k in ('profile', 'direction', 'tunnel_port', 'maps', 'network', 'pool', 'tune', 'restart_hours', 'iran_ip', 'abroad_ip', 'target', 'entry_bind', 'proxy_protocol')):
         if getattr(args, 'profile', None):
             d['profile'] = args.profile
+            if getattr(args, 'direction', None) is None:
+                d['direction'] = profile_direction(args.profile)
         if getattr(args, 'direction', None):
             d['direction'] = args.direction
         if getattr(args, 'iran_ip', None):
@@ -3230,6 +3257,7 @@ def edit_tunnel(name, args=None):
                     d['port'] = prompt('Tunnel Port', str(d['port']), validator=lambda v: port(v, 'Tunnel port'))
                 elif field == 'profile':
                     d['profile'] = choose('Select Transport Method', [(k, f"{k:18} ({v['engine']})") for k, v in CREATE_PROFILES.items()], default=d['profile'])
+                    d['direction'] = profile_direction(d['profile'])
                     if PROFILES[d['profile']]['engine'] == 'native':
                         d['proxy_protocol'] = 'off'
                 elif field == 'direction':
@@ -3918,6 +3946,7 @@ def parser():
     lk.add_argument('--name')
     lk.add_argument('--side', default='abroad', choices=['iran', 'abroad'])
     lk.add_argument('--dry-run', action='store_true')
+    lk.add_argument('-y', '--yes', action='store_true')
     ed = sub.add_parser('edit', help='Edit existing tunnel configuration')
     ed.add_argument('name')
     ed.add_argument('--profile', choices=list(PROFILES))

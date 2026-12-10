@@ -248,9 +248,21 @@ def test_all_interactive_menus():
         assert run_inputs(bench.choose_objective, [inp])[0] == want
 
 
+def test_benchmark_rejects_stale_staged_core():
+    with TemporaryDirectory() as tmp:
+        core = Path(tmp) / 'tuntunnel-core'
+        core.symlink_to('/bin/false')
+        with patch.dict(bench.os.environ, {'TT_BIN_DIR': tmp}):
+            node = bench.Node('local')
+            try:
+                assert node.call('which', names=['tuntunnel-core'])['tuntunnel-core'] != str(core)
+            finally:
+                node.close()
+
+
 if __name__ == '__main__':
     import sys
-    for test in (test_exact_overlay, test_create_summary, test_beta, test_ipv6_pair_listener, test_choose_numeric_key_collision, test_all_interactive_menus):
+    for test in (test_exact_overlay, test_create_summary, test_beta, test_ipv6_pair_listener, test_choose_numeric_key_collision, test_all_interactive_menus, test_benchmark_rejects_stale_staged_core):
         if len(sys.argv) == 1 or test.__name__ in sys.argv:
             test()
     print('Management and beta checks passed')

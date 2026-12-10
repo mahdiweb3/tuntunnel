@@ -74,11 +74,11 @@ def test_text_report_keep3_and_table():
     )
     tbl = bench.format_saved_table(rep)
     assert 'Profile: Balance speed (balance-speed)' in tbl
-    assert 'tt-httpsmux' in tbl and '333.4 Mbps' in tbl and '362.5 Mbps' in tbl and 'BOTH' in tbl
-    assert 'gost-relay-h2' in tbl and '120.5 Mbps' in tbl and '✗' in tbl and '1-WAY' in tbl
+    assert 'tt-httpsmux' in tbl and '333.4 Mbps' in tbl and '362.5 Mbps' in tbl and 'OK' in tbl
+    assert 'gost-relay-h2' in tbl and '120.5 Mbps' in tbl and '✗' in tbl and 'PARTIAL' in tbl
     assert 'dead-proto' not in tbl and 'filt-proto' not in tbl
     assert 'link-only' in tbl and 'NO SPEED' in tbl and 'not-supported' in tbl and 'N/A' in tbl
-    assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 91
+    assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 121
     assert 'ONE-COMMAND SETUP' in tbl
     parsed = cli.parse_saved_setups(tbl)
     assert len(parsed) == 1 and parsed[0][0] == 'tt-httpsmux' and parsed[0][1].tune == 'balance-speed'
@@ -143,7 +143,12 @@ def test_live_metrics_and_direction():
     for direct, reverse in [('tt-tcp', 'tt-reverse-tcp'), ('gost-relay-tls', 'gost-reverse-tls')]:
         assert bench.benchmark_directions(profiles[direct]) == ('direct',)
         assert bench.benchmark_directions(profiles[reverse]) == ('reverse',)
-    assert set(bench.benchmark_directions(profiles['bp-quic'])) == {'direct', 'reverse'}
+    assert bench.benchmark_directions(profiles['bp-quic']) == ('reverse',)
+    assert bench.benchmark_directions(profiles['bp-quic-direct']) == ('direct',)
+    assert bench.benchmark_directions(profiles['tcp-stealth']) == ('reverse',)
+    assert bench.benchmark_directions(profiles['tcp-stealth-direct']) == ('direct',)
+    assert bench.benchmark_directions(profiles['smux-tls']) == ('direct',)
+    assert bench.benchmark_directions(profiles['smux-tls-reverse']) == ('reverse',)
     row = dict(status='ok', speed_orientation='direct', latency_ms=[20], loaded_latency_ms=[24],
                summary=dict(stability=1, throughput_cv=0))
     assert bench.display_metrics(row) == ('24.0', '10/10')
@@ -155,20 +160,15 @@ def test_live_metrics_and_direction():
 
 
 def test_matching_payload_and_profile_pairs():
-    profiles = {p['id']: p for p in bench.PROFILES}
-    for first, second in [('tt-tcp', 'tt-reverse-tcp'), ('gost-relay-tls', 'gost-reverse-tls'),
-                          ('rathole-tcp', 'rathole-direct-tcp'), ('kariz-quic', 'kariz-reverse-quic')]:
-        assert bench.include_direction_pairs({first}) == {first, second}
-        assert bench.include_direction_pairs({second}) == {first, second}
-        assert len(bench.benchmark_directions(profiles[first])) == 1
-    assert bench.include_direction_pairs({'bp-quic'}) == {'bp-quic'}
-    assert bench.payload_direction('direct', False) == ('up', False)
-    assert bench.payload_direction('reverse', False) == ('down', True)
-    assert bench.payload_direction('reverse', True) == ('down', False)
-    run = dict(direction='down', status='ok', mbps=100, interval_mbps=[100])
-    result = bench.summarize_directions([run], [], [10], [12], 1, expected='down')
-    assert result['status'] == 'ok' and result['summary']['stability'] == 1
-    assert result['direct']['status'] == 'not-applicable' and result['reverse']['mbps'] == 100
+    for p in bench.PROFILES:
+        assert len(bench.benchmark_directions(p)) == 1, p['id']
+        assert p['id'] in cli.PROFILES, p['id']
+        if p['engine'] not in ('native', 'spoof') and p['id'] != 'split-xhttp':
+            assert bench.direction_pair(p), p['id']
+    up = dict(direction='up', status='ok', mbps=80, interval_mbps=[80])
+    dn = dict(direction='down', status='ok', mbps=100, interval_mbps=[100])
+    result = bench.summarize_directions([up, dn], [], [10], [12], 1)
+    assert result['status'] == 'ok' and result['summary']['up_mbps'] == 80 and result['summary']['down_mbps'] == 100
 
 
 def test_core_wrapped_direct_udp():
@@ -219,4 +219,8 @@ if __name__ == '__main__':
     assert not bench.both_links_failed({'direct': {'status': 'failed'}})
     assert bench.both_links_failed({'direct': {'status': 'failed'}, 'reverse': {'status': 'failed'}})
 
+    d_st = cli.new_pair('st', 'tcp-stealth', '1.1.1.1', '2.2.2.2', 30443, [{'entry': 443, 'target': 443, 'network': 'both'}], direction='direct')
+    with tempfile.TemporaryDirectory() as td:
+        assert 'local_addr' not in cli.config_bundle(d_st, 'server', Path(td))[0]['config']
+        assert cli.config_bundle(d_st, 'client', Path(td))[0]['config']['local_addr'] == '1.1.1.1'
     print('ok')
