@@ -74,15 +74,6 @@ PROFILES = [
     dict(id='rathole-direct-tls', engine='rathole', transport='tls', direction='direct', crypto='Rathole TLS (Direct: IR->AB)', url=RH),
     dict(id='rathole-direct-ws', engine='rathole', transport='websocket', direction='direct', crypto='Rathole plain WebSocket (Direct: IR->AB)', url=RH),
 
-    *[dict(id='backhaul-' + prefix + t, engine='backhaul', transport=t, direction=direction,
-           crypto=f'Backhaul {t.upper()} ({direction})', url=BH)
-      for prefix, direction in (('', 'reverse'), ('direct-', 'direct'))
-      for t in ('tcp', 'tcpmux', 'ws', 'wsmux', 'wssmux')],
-
-    *[dict(id='kariz-' + prefix + t, engine='kariz', transport=t, direction=direction,
-           crypto=f'Kariz {t.upper()} ({direction})', url=KZ)
-      for prefix, direction in (('', 'direct'), ('reverse-', 'reverse'))
-      for t in ('tcp', 'tcpmux', 'ws', 'wss')],
     # === 7. Kariz: Native Binary Direct (Entry=IR -> Exit=AB) ===
     dict(id='kariz-quic', engine='kariz', transport='quic', direction='direct', udp=True, crypto='Kariz Native QUIC (Direct: IR->AB)', url=KZ),
     dict(id='kariz-kcp', engine='kariz', transport='kcp', direction='direct', udp=True, crypto='Kariz Native KCP/UDP (Direct: IR->AB)', url=KZ),
@@ -123,14 +114,10 @@ PROFILES = [
     dict(id='mkcp-aes', engine='xray', transport='kcp', cipher='aes-128-gcm', udp=True, crypto='VMess mKCP / AES-128-GCM', url=XR),
 
     # === 11. BackPack Direct Carriers ===
-    *[dict(id='bp-direct-' + t, engine='backpack', transport=t, direction='direct',
-           crypto=f'BackPack {t.upper()} (direct)', url=BP) for t in ('tcp', 'ws')],
     dict(id='bp-direct-faketcp', engine='backpack', transport='pck', direction='direct', raw=True, crypto='BackPack FakeTCP (Direct: IR->AB)', url=BP),
     dict(id='bp-direct-kcp', engine='backpack', transport='kcp', direction='direct', udp=True, crypto='BackPack KCP/UDP (Direct: IR->AB)', url=BP),
 
     # === 12. BackPack Reverse Carriers ===
-    *[dict(id='bp-' + t, engine='backpack', transport=t, crypto=f'BackPack {t.upper()}', url=BP)
-      for t in ('tcp', 'tcpmux', 'ws', 'wss', 'wssmux')],
     dict(id='tcp-stealth', engine='backpack', transport='stealth', crypto='BackPack Stealth Noise NNpsk0', url=BP),
     dict(id='faketcp-aes', engine='backpack', transport='pck', raw=True, crypto='BackPack FakeTCP AES-256', url=BP),
     dict(id='faketcp-pck', engine='backpack', transport='pck', raw=True, crypto='BackPack FakeTCP AES-256', url=BP),
@@ -165,11 +152,6 @@ PROFILES = [
     dict(id='tt-reverse-tun', engine='tuntunnel-core', transport='tun', raw=True, direction='reverse',
          crypto='TunTunnel L3 TUN + IPX (Reverse: AB->IR)', url=TT),
 ]
-# ponytail: gate, not delete. Backhaul/BackPack/Kariz clones of our own tt-* transports are hidden; set TT_BENCH_OVERLAP=1 to bring them back.
-_OVERLAP = re.compile(r'^(backhaul|backhaul-direct|bp|bp-direct|kariz|kariz-reverse)-(tcp|tcpmux|tcpraw|ws|wsmux|wss|wssmux)$')
-if os.environ.get('TT_BENCH_OVERLAP') != '1':
-    PROFILES = [p for p in PROFILES if not _OVERLAP.match(p['id'])]
-
 _ALT_PAIRS = {'faketcp-pck': 'bp-direct-faketcp', 'bp-direct-faketcp': 'faketcp-pck', 'kcp-aes': 'bp-direct-kcp', 'bp-direct-kcp': 'kcp-aes'}
 def carrier_reverse(p):
     return p.get('direction') == 'reverse' or (p['engine'] in ('backpack', 'rathole', 'backhaul')
@@ -1000,7 +982,7 @@ def draw_bench_board(out, shown, line=None, live=None, rows=None):
                 per = math.ceil(len(cells) / cols)
                 ch = f'{"#":>2} {"PROFILE":<15} {"DIR":>6}/{"REV":<6} {"ST":<5}'
                 if metrics:
-                    left, right = ('UP', 'DN') if 'UP (IR->AB)' in header else ('MODE', 'LN')
+                    left, right = ('UP', 'DN') if 'UPLOAD (DIR)' in header else ('MODE', 'LN')
                     ch = f'{"#":>2} {"PROFILE":<12} {left:>4}/{right:<4} {"ST":<4} {"RTT":>5} {"S":>2}'
                 g_hdr = ' | '.join([ch] * cols)
                 g_rule = '-' * len(g_hdr)
@@ -2458,7 +2440,7 @@ def display_metrics(row):
 
 def top_recommendations(report):
     rows = {r['profile']: r for r in report.get('results', [])}
-    labels = {'direct': 'Direct (IR->AB)', 'reverse': 'Reverse (AB->IR)', 'symmetric': 'Symmetric (IPIP)'}
+    labels = {'direct': 'Upload (DIR: IR->AB)', 'reverse': 'Download (REV: AB->IR)', 'symmetric': 'Symmetric (IPIP)'}
     return [(pid, labels.get(rows.get(pid, {}).get('carrier_direction') or
                              rows.get(pid, {}).get('speed_orientation'), 'Not recorded'))
             for pid in report.get('ranking', [])[:4]]
@@ -2502,7 +2484,7 @@ def print_results(report):
     path_line = selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {}))
     print(f'| {path_line[:141]:<141} |')
     print(line)
-    hdr = f'| {"#":>2} | {"PROFILE":<22} | {"MODE":<8} | {"STATUS":<8} | {"UP (IR->AB)":>15} | {"DOWN (AB->IR)":>16} | {"RTT p95":>9} | {"STABILITY":>9} | {"DETAILS / REASON":<25} |'
+    hdr = f'| {"#":>2} | {"PROFILE":<22} | {"MODE":<8} | {"STATUS":<8} | {"UPLOAD (DIR)":>15} | {"DOWNLOAD (REV)":>16} | {"RTT p95":>9} | {"STABILITY":>9} | {"DETAILS / REASON":<25} |'
     print(hdr)
     print(line)
     rank_idx = {pid: i + 1 for i, pid in enumerate(ranking)}
@@ -2603,7 +2585,7 @@ def format_saved_table(report):
     ))
 
     cols = [('#', 3, '>'), ('TRANSPORT', 24, '<'), ('ENGINE', 14, '<'),
-            ('UP (IR→AB)', 15, '>'), ('DOWN (AB→IR)', 15, '>'),
+            ('UPLOAD (DIR)', 15, '>'), ('DOWNLOAD (REV)', 15, '>'),
             ('PING p50', 9, '>'), ('PING p95', 9, '>'), ('STABILITY', 9, '>'), ('RAM', 8, '>'), ('STATUS', 8, '^')]
     bar = lambda l, m, r: l + m.join('─' * (w + 2) for _, w, _ in cols) + r
     row_line = lambda vals: '│' + '│'.join(f' {v:{al}{w}} ' for v, (_, w, al) in zip(vals, cols)) + '│'
@@ -2882,7 +2864,7 @@ def main():
                 except (RuntimeError, OSError, NameError): pass
 
         def table(progress, rows, snapshot=False, speed=False):
-            left, right = ('UP (IR->AB)', 'DOWN (AB->IR)') if speed else ('MODE', 'LINK')
+            left, right = ('UPLOAD (DIR)', 'DOWNLOAD (REV)') if speed else ('MODE', 'LINK')
             header = f'| {"#":>3} | {"PROFILE":<23} | {"ENGINE":<9} | {left:>16} | {right:>16} | {"STATUS":<10} | {"RTT ms":>7} | {"STAB":>5} |'
             rule = '+' + '-' * (len(header) - 2) + '+'
             lines = [rule, header, rule, *rows, rule]

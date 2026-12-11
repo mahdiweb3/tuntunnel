@@ -131,9 +131,9 @@ A setup link can contain sensitive connection material. Never publish it or shar
 
 ## Supported Protocols & Transports (v3.1.2.0)
 
-Choose from **91 transport entries** when creating a tunnel. An additional 25 entries are retained for legacy links and benchmark use.
+Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 
-TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups. Reverse-only engines (Backhaul, Rathole, BackPack) run in Direct mode via the supervised `tuntunnel-core` bridge.
+TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups. Reverse-only engines (Rathole, BackPack) run in Direct mode via the supervised `tuntunnel-core` bridge.
 
 | Engine | Protocols & Transports | Direction | Notes |
 | --- | --- | --- | --- |
@@ -150,9 +150,8 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 | **Xray** | `reality-grpc`, `reality-xhttp`, `xhttp-tls`, `xray-wss`, `xray-grpc`, `mkcp-chacha`, `mkcp-aes` | Direct & Reverse | Xray REALITY (gRPC/XHTTP), XHTTP/SplitHTTP, WS, gRPC, and mKCP transports. |
 | **GOST v3** | `gost-relay-{tls,ws,wss,kcp,quic,grpc,h2,pht}`, `gost-reverse-{tls,ws,wss,kcp,quic,grpc,h2,pht}` | Direct & Reverse | 16 relay and reverse proxy transports across TCP, UDP, HTTP/2, gRPC, QUIC, KCP, and PHT. |
 | **Rathole** | `rathole-{tcp,noise,tls,ws}`, `rathole-direct-{tcp,noise,tls,ws}` | Direct & Reverse | Noise/TLS encryption with low memory overhead. Direct mode bridged by `tuntunnel-core`. |
-| **Kariz** | Create: `kariz-{quic,kcp,paqet}`, `kariz-reverse-{quic,kcp,paqet}` — *(compat/bench: `tcp`, `tcpmux`, `ws`, `wss`)* | Direct & Reverse | `paqet` sends KCP over raw TCP (`IPPROTO_TCP`); requires IPv4 & root/`CAP_NET_RAW`. |
-| **BackPack** | Create: `bp-direct-faketcp`, `bp-direct-kcp`, `tcp-stealth`, `bp-quic`, `faketcp-aes`, `faketcp-pck`, `kcp-aes`, `icmp-aes` — *(compat/bench: `tcp`, `tcpmux`, `ws`, `wss`, `wssmux`)* | Direct & Reverse | Raw transports (FakeTCP/ICMP/Stealth) plus QUIC/KCP. Direct mode bridged by `tuntunnel-core`. |
-| **Backhaul** | *(benchmark & legacy links only: `tcp`, `tcpmux`, `ws`, `wsmux`, `wssmux`, direct & reverse)* | Direct & Reverse | Superseded in new creation by native `tt-*`; existing links still resolve. |
+| **Kariz** | `kariz-{quic,kcp,paqet}`, `kariz-reverse-{quic,kcp,paqet}` | Direct & Reverse | `paqet` sends KCP over raw TCP (`IPPROTO_TCP`); requires IPv4 & root/`CAP_NET_RAW`. |
+| **BackPack** | `bp-direct-faketcp`, `bp-direct-kcp`, `tcp-stealth`, `bp-quic`, `faketcp-aes`, `faketcp-pck`, `kcp-aes`, `icmp-aes` | Direct & Reverse | Raw transports (FakeTCP/ICMP/Stealth) plus QUIC/KCP. Direct mode bridged by `tuntunnel-core`. |
 | **Native Kernel** | `native-ipip` | Direct | Linux kernel IP-in-IP encapsulation (zero userspace overhead; requires IPv4 & `iptables`). |
 | **Private Overlays** | `GRE`, `GRETAP` (L2/ARP), `VXLAN`, `IPIP` | Bidirectional | Standalone in **Create Private Network** or as a carrier beneath tunnels. |
 

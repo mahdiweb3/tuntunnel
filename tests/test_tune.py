@@ -156,7 +156,7 @@ def test_live_metrics_and_direction():
     assert bench.display_metrics(dict(latency_ms=[12])) == ('12.0', '-')
     assert bench.display_metrics({}) == ('-', '-')
     report = dict(ranking=['bp-quic'], results=[dict(row, profile='bp-quic')])
-    assert bench.top_recommendations(report) == [('bp-quic', 'Direct (IR->AB)')]
+    assert bench.top_recommendations(report) == [('bp-quic', 'Upload (DIR: IR->AB)')]
 
 
 def test_matching_payload_and_profile_pairs():
@@ -172,7 +172,7 @@ def test_matching_payload_and_profile_pairs():
 
 
 def test_core_wrapped_direct_udp():
-    for prof in ('bp-quic', 'rathole-tcp', 'backhaul-tcp'):
+    for prof in ('bp-quic', 'rathole-tcp', 'rathole-direct-tcp'):
         d = cli.new_pair('t', prof, '192.0.2.1', '192.0.2.2', 30443,
                          [dict(entry=443, target=443, network='both')], direction='direct')
         cli.validate(d)

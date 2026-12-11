@@ -116,14 +116,7 @@ PROFILES = {
     'rathole-direct-tls': dict(engine='rathole', transport='tls', direction='direct'),
     'rathole-direct-ws': dict(engine='rathole', transport='websocket', direction='direct'),
 
-    # Compatibility: existing links and tunnel edits still resolve these engines.
-    **{'backhaul-' + prefix + t: dict(engine='backhaul', transport=t, direction=direction)
-       for prefix, direction in (('', 'reverse'), ('direct-', 'direct'))
-       for t in ('tcp', 'tcpmux', 'ws', 'wsmux', 'wssmux')},
     # --- Kariz Native ---
-    **{'kariz-' + prefix + t: dict(engine='kariz', transport=t, direction=direction)
-       for prefix, direction in (('', 'direct'), ('reverse-', 'reverse'))
-       for t in ('tcp', 'tcpmux', 'ws', 'wss')},
     'kariz-quic': dict(engine='kariz', transport='quic', udp=True, direction='direct'),
     'kariz-kcp': dict(engine='kariz', transport='kcp', udp=True, direction='direct'),
     'kariz-paqet': dict(engine='kariz', transport='paqet', raw=True, direction='direct'),
@@ -141,7 +134,6 @@ PROFILES = {
     'reality-xhttp': dict(engine='xray', transport='reality-xhttp'),
 
     # --- BackPack Direct ---
-    **{'bp-direct-' + t: dict(engine='backpack', transport=t, direction='direct') for t in ('tcp', 'ws')},
     'bp-direct-faketcp': dict(engine='backpack', transport='pck', raw=True, direction='direct'),
     'bp-direct-kcp': dict(engine='backpack', transport='kcp', udp=True, direction='direct'),
 
@@ -166,7 +158,6 @@ PROFILES = {
     'mkcp-chacha': dict(engine='xray', transport='kcp', cipher='chacha20-poly1305'),
     'mkcp-aes': dict(engine='xray', transport='kcp', cipher='aes-128-gcm'),
     'tcp-stealth': dict(engine='backpack', transport='stealth', raw=True),
-    **{'bp-' + t: dict(engine='backpack', transport=t) for t in ('tcp', 'tcpmux', 'ws', 'wss', 'wssmux')},
     'bp-quic': dict(engine='backpack', transport='quic', udp=True),
     'faketcp-aes': dict(engine='backpack', transport='pck', raw=True),
     'faketcp-pck': dict(engine='backpack', transport='pck', raw=True),

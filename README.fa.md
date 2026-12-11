@@ -42,7 +42,7 @@ TunTunnel تنظیمات و سرویس‌های اتصال را مدیریت م�
 | `Update TunTunnel` | دریافت آخرین نسخهٔ پایدار (`Latest stable version`)، بتا (`Latest beta version`) یا نسخهٔ دلخواه (`Manual version`) از گیت‌هاب، بررسی SHA256 و نصب با حفظ تنظیمات و تانل‌های فعال |
 | `Uninstall` | حذف محلی برنامه پس از تهیه و بررسی نسخه پشتیبان |
 
-پروتکل‌ها و ترانسپورت‌های موجود در نسخه ۳.۰.۲.۵ (۹۱ گزینه در ساخت تانل + ۲۵ گزینه سازگاری/بنچمارک):
+پروتکل‌ها و ترانسپورت‌های موجود در نسخه ۳.۱.۲.۰ (۱۲۱ گزینه؛ همان فهرست در ساخت تانل و بنچمارک):
 
 | موتور | پروتکل‌ها و ترانسپورت‌ها | جهت اتصال | توضیحات |
 | --- | --- | --- | --- |
@@ -59,9 +59,8 @@ TunTunnel تنظیمات و سرویس‌های اتصال را مدیریت م�
 | **Xray** | `reality-grpc`، `reality-xhttp`، `xhttp-tls`، `xray-wss`، `xray-grpc`، `mkcp-chacha`، `mkcp-aes` | مستقیم و معکوس | ترانسپورت‌های REALITY (gRPC/XHTTP)، XHTTP/SplitHTTP، WS، gRPC و mKCP. |
 | **GOST v3** | `gost-relay-{tls,ws,wss,kcp,quic,grpc,h2,pht}` و `gost-reverse-{tls,ws,wss,kcp,quic,grpc,h2,pht}` | مستقیم و معکوس | ۱۶ ترانسپورت رله و ریورس پروکسی GOST (TCP/UDP/HTTP2/gRPC/QUIC/KCP/PHT). |
 | **Rathole** | `rathole-{tcp,noise,tls,ws}` و `rathole-direct-{tcp,noise,tls,ws}` | مستقیم و معکوس | رمزنگاری Noise/TLS با مصرف حافظه پایین؛ حالت مستقیم با `tuntunnel-core`. |
-| **Kariz** | ساخت تانل: `kariz-{quic,kcp,paqet}` و `kariz-reverse-{quic,kcp,paqet}` — *(بنچمارک/سازگاری: `tcp`، `tcpmux`، `ws`، `wss`)* | مستقیم و معکوس | `paqet` پکت‌های KCP را درون TCP خام (`IPPROTO_TCP`) می‌فرستد؛ نیاز به IPv4 و root/`CAP_NET_RAW`. |
-| **BackPack** | ساخت تانل: `bp-direct-faketcp`، `bp-direct-kcp`، `tcp-stealth`، `bp-quic`، `faketcp-aes`، `faketcp-pck`، `kcp-aes`، `icmp-aes` — *(بنچمارک/سازگاری: `tcp`، `tcpmux`، `ws`، `wss`، `wssmux`)* | مستقیم و معکوس | ترانسپورت‌های خام (FakeTCP/ICMP/Stealth) و QUIC/KCP؛ حالت مستقیم با `tuntunnel-core`. |
-| **Backhaul** | *(فقط بنچمارک و لینک‌های قدیمی: `tcp`، `tcpmux`، `ws`، `wsmux`، `wssmux` در هر دو جهت)* | مستقیم و معکوس | در ساخت تانل جدید با هستهٔ بومی `tt-*` جایگزین شده؛ لینک‌های قدیمی همچنان پشتیبانی می‌شوند. |
+| **Kariz** | `kariz-{quic,kcp,paqet}` و `kariz-reverse-{quic,kcp,paqet}` | مستقیم و معکوس | `paqet` پکت‌های KCP را درون TCP خام (`IPPROTO_TCP`) می‌فرستد؛ نیاز به IPv4 و root/`CAP_NET_RAW`. |
+| **BackPack** | ساخت تانل: `bp-direct-faketcp`، `bp-direct-kcp`، `tcp-stealth`، `bp-quic`، `faketcp-aes`، `faketcp-pck`، `kcp-aes`، `icmp-aes` | مستقیم و معکوس | ترانسپورت‌های خام (FakeTCP/ICMP/Stealth) و QUIC/KCP؛ حالت مستقیم با `tuntunnel-core`. |
 | **Native Kernel** | `native-ipip` | مستقیم | تانل کرنل لینوکس IP-in-IP بدون سربار userspace (نیاز به IPv4 و `iptables`). |
 | **شبکه‌های خصوصی (Overlay)** | `GRE`، `GRETAP` (لایه ۲ / ARP)، `VXLAN`، `IPIP` | دوطرفه | قابل ساخت مستقل در منوی `Create Private Network` یا به عنوان کریر زیر تانل‌ها. |
 
