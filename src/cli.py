@@ -577,8 +577,9 @@ def addresses(d):
 
 
 def profile_direction(profile):
-    p = PROFILES.get(profile, {})
-    return p.get('direction', 'reverse' if p.get('engine') in ('backpack', 'backhaul', 'rathole') else 'direct')
+    """Direct/reverse label for a profile id; single rule shared with the catalog split above."""
+    p = PROFILES.get(profile)
+    return 'reverse' if p and _cli_rev(p) else 'direct'
 
 
 def direction_for(d):

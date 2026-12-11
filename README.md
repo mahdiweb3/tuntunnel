@@ -165,7 +165,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 1. Open **Find Best Tunnel Method** on the Iran server and choose **Iran Server**.
 2. Review the prerequisite prompt. Approve installation only if you trust the downloaded components. Keep the pairing listener running and copy its one-use key.
 3. On the foreign server choose the same menu, select **Foreign Server**, and enter the Iran address and one-use key.
-4. Select the intended network addresses and test options. Review any additional installation prompt.
+4. Select the intended network addresses and test options. Parallel transports default to **25** (maximum 64) and can be changed in the prompt or with `--concurrency`; batch spacing keeps the link from saturating mid-test. Review any additional installation prompt.
 5. Compare measured throughput and latency in both directions. Keep firewall and provider limitations in mind; unsupported or unavailable engines may be skipped.
 
 The benchmark attempts to remove engines it installed for the test while preserving existing installations. Cleanup can fail after abrupt termination, power loss, or loss of remote connectivity: inspect both servers if interrupted. Other prerequisite packages may be installed through the system package manager and may persist.

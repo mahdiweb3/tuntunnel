@@ -6,7 +6,6 @@ No SSH, installs, firewall/sysctl edits, production restarts, or plaintext basel
 import re
 import argparse
 import base64
-import getpass
 import hashlib
 import ipaddress
 import json
@@ -172,8 +171,9 @@ if os.environ.get('TT_BENCH_OVERLAP') != '1':
     PROFILES = [p for p in PROFILES if not _OVERLAP.match(p['id'])]
 
 _ALT_PAIRS = {'faketcp-pck': 'bp-direct-faketcp', 'bp-direct-faketcp': 'faketcp-pck', 'kcp-aes': 'bp-direct-kcp', 'bp-direct-kcp': 'kcp-aes'}
-def _is_rev(p):
-    return p.get('direction') == 'reverse' or (p['engine'] in ('backpack', 'rathole', 'backhaul') and p.get('direction') != 'direct')
+def carrier_reverse(p):
+    return p.get('direction') == 'reverse' or (p['engine'] in ('backpack', 'rathole', 'backhaul')
+                                               and p.get('direction') != 'direct')
 def _find_pair(p, pool):
     pid = p['id']
     by_id = {q['id']: q for q in pool}
@@ -190,14 +190,14 @@ def _find_pair(p, pool):
     for tag in ('-direct', '-reverse'):
         if pid.endswith(tag):
             cands.append(pid[:-len(tag)])
-    return next((c for c in cands if c in by_id and _is_rev(by_id[c]) != _is_rev(p)), None)
+    return next((c for c in cands if c in by_id and carrier_reverse(by_id[c]) != carrier_reverse(p)), None)
 # ponytail: split every bidirectional single-ID transport into separate direct and reverse catalog entries.
 _expanded = []
 for _p in PROFILES:
     _expanded.append(_p)
     if _p['engine'] in ('native', 'spoof') or _p['id'] == 'split-xhttp' or _find_pair(_p, PROFILES):
         continue
-    _opp = 'direct' if _is_rev(_p) else 'reverse'
+    _opp = 'direct' if carrier_reverse(_p) else 'reverse'
     _tag = 'Direct: IR->AB' if _opp == 'direct' else 'Reverse: AB->IR'
     _expanded.append(dict(_p, id=f"{_p['id']}-{_opp}", direction=_opp, crypto=f"{_p['crypto']} ({_tag})"))
 PROFILES = _expanded
@@ -217,6 +217,22 @@ OBJECTIVES = {
                     streams=2, seconds=3, rounds=1, mux=2, tick=50, window=256, fec=0,
                     pad_max=32, quantum_size=8192, quantum_flush_ms=1),
 }
+
+
+DEFAULT_WORKERS = 25
+MAX_WORKERS = 64
+
+
+def worker_count(requested, total):
+    return max(1, min(total, requested or DEFAULT_WORKERS, MAX_WORKERS))
+
+
+def choose_workers(default=DEFAULT_WORKERS):
+    while True:
+        raw = input(f'  {B_TITLE}Parallel transports [{default}]:{B_RST} ').strip() or str(default)
+        if raw.isdecimal() and 1 <= int(raw) <= MAX_WORKERS:
+            return int(raw)
+        print(f'  {B_ERR}Choose 1-{MAX_WORKERS}.{B_RST}')
 
 
 def choose_objective():
@@ -304,13 +320,6 @@ CORE_TOOLS = {'ip': {'apt-get': 'iproute2', 'dnf': 'iproute', 'yum': 'iproute',
               'iperf3': {m: 'iperf3' for m in ('apt-get', 'dnf', 'yum', 'apk', 'zypper')},
               'openssl': {m: 'openssl' for m in ('apt-get', 'dnf', 'yum', 'apk', 'zypper')}}
 ENGINE_TOOLS = ('backpack', 'sing-box', 'xray', 'kariz', 'gost', 'rathole', 'backhaul')
-
-
-def ensure_prerequisites(which=shutil.which, runner=subprocess.run, uid=None):
-    missing = [tool for tool in CORE_TOOLS if not which(tool)]
-    if missing:
-        raise RuntimeError('Prerequisites must be installed inside agent session: ' + ', '.join(missing))
-    return []
 
 
 B_LINE = '\033[38;5;33m' + ('─' * 58) + '\033[0m'
@@ -435,20 +444,6 @@ def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
         print(f'  {B_OK}✓ [{label}] Ready cores:{B_RST} {", ".join(ready)}')
     print(B_LINE)
     return True
-
-
-def cleanup_test_cores(nodes_with_labels):
-    any_removed = False
-    for label, node in nodes_with_labels:
-        try:
-            removed = node.call('cleanup_installed')
-            if removed:
-                any_removed = True
-                print(f'  {B_OK}✓ [{label}] Removed temporary test cores:{B_RST} {", ".join(removed)}')
-        except Exception:
-            pass
-    if any_removed:
-        print(B_LINE)
 
 
 def match_iran_network(node, abroad_row, iran_rows):
@@ -1800,10 +1795,6 @@ def profile_engines(p):
     return engines
 
 
-def carrier_reverse(p):
-    return p.get('direction') == 'reverse' or (
-        p['engine'] in ('backpack', 'rathole', 'backhaul') and p.get('direction') != 'direct')
-
 
 def direction_pair(p):
     return _find_pair(p, PROFILES)
@@ -2358,13 +2349,6 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
     return result
 
 
-def progress_bar(done, total, width=20):
-    total = max(1, total)
-    filled = int(round(width * done / total))
-    pct = int(round(100 * done / total))
-    return f'[{"#" * filled}{"." * (width - filled)}] {pct:3d}%'
-
-
 SCRIPT_GUIDE = {
     'gost': {
         'short': 'GOST v3',
@@ -2716,10 +2700,11 @@ def save_report(path, report):
     return path
 
 
-def benchmark_batches(tasks, size):
+def benchmark_batches(tasks, size, pause=8):
+    """Split tasks into worker-sized batches, pausing so the link settles between them."""
     for start in range(0, len(tasks), size):
-        if start:
-            time.sleep(8)
+        if start and pause:
+            time.sleep(pause)
         yield tasks[start:start + size]
 
 
@@ -2734,7 +2719,7 @@ def main():
     parser.add_argument('--b-ip', help='Explicit selected source IP on abroad server')
     parser.add_argument('--inventory', action='store_true', help='List networks only; no traffic/processes')
     parser.add_argument('--list', action='store_true', help='List encrypted transport+crypto+tool matrix')
-    parser.add_argument('--concurrency', type=int, default=0, help='Transports per batch (default: 12, maximum: 12; 8s between batches)')
+    parser.add_argument('--concurrency', type=int, default=0, help='Parallel transports per batch (default: 25, maximum: 64; 8s between batches)')
     parser.add_argument('--profiles', help='Comma-separated IDs; default all (missing tools recorded skipped)')
     parser.add_argument('--camouflage', default='microsoft.com:443', help='TLS1.3 host:port for ShadowTLS/REALITY (HTTP/2 for gRPC/XHTTP)')
     parser.add_argument('--objective', choices=OBJECTIVES, help='Usage profile; interactive selector after network selection')
@@ -2745,7 +2730,6 @@ def main():
     parser.add_argument('--maps', default='443=443', help='Port maps put into the printed one-command setups (entry=target,...)')
     parser.add_argument('--omit', type=int, default=1, help='iperf warmup seconds')
     parser.add_argument('--start-timeout', type=int, default=12)
-    parser.add_argument('--allow-raw', action='store_true', default=True, help='Opt in to IPv4 ICMP raw sockets; root required. (Default: True)')
     parser.add_argument('--udp', action='store_true', help='Measure UDP app payload (not merely UDP carrier); TCP ranking is separate')
     parser.add_argument('--udp-rate', default='20M', help='iperf3 offered UDP rate PER STREAM')
     parser.add_argument('--yes', action='store_true', help='Confirm ephemeral benchmark; requires explicit IPs')
@@ -2798,10 +2782,12 @@ def main():
     pair_key = (opts.pair_key or input(f'  {B_TITLE}One-use key from Iran (0 to go back):{B_RST} ')).strip()
     if pair_key.lower() in ('0', 'b', 'back'):
         return 0
-    if not (all(value is None or 1 <= value <= maximum for value, maximum in
-                [(opts.seconds, 600), (opts.rounds, 20), (opts.streams, 128)])
-            and 1 <= opts.pool <= 256 and 0 <= opts.omit <= 30 and 1 <= opts.start_timeout <= 120):
-        parser.error('invalid duration/rounds/streams/pool/omit/start-timeout')
+    for flag, value, low, high in [('--seconds', opts.seconds, 1, 600), ('--rounds', opts.rounds, 1, 20),
+                                   ('--streams', opts.streams, 1, 128), ('--pool', opts.pool, 1, 256),
+                                   ('--omit', opts.omit, 0, 30), ('--start-timeout', opts.start_timeout, 1, 120),
+                                   ('--concurrency', opts.concurrency, 0, MAX_WORKERS)]:
+        if value is not None and not low <= value <= high:
+            parser.error(f'{flag} must be {low}..{high}, got {value}')
     if opts.yes and (not opts.a_ip or not opts.b_ip):
         parser.error('--yes requires --a-ip and --b-ip; never auto-select a network')
     if opts.yes and not opts.objective and not opts.inventory:
@@ -2854,7 +2840,9 @@ def main():
             if getattr(opts, name) is None:
                 setattr(opts, name, tuning[name])
         print(f'Profile: {tuning["name"]}')
-        print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams}')
+        if not opts.yes and not opts.concurrency:
+            opts.concurrency = choose_workers()
+        print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(PROFILES))}')
         print('Speed is measured only in the tunnel initiation direction.')
         print('No service, firewall or sysctl changes.')
         if not opts.yes and input('Start benchmark? [y/N] ').strip().lower() not in ('y', 'yes'):
@@ -2863,7 +2851,7 @@ def main():
                       objective=opts.objective,
                       a=dict(host='Iran (paired agent)', chosen=aa, inventory=ai),
                       b=dict(host='Abroad (local)', chosen=bb, inventory=bi),
-                      settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'udp', 'udp_rate', 'maps']},
+                      settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'concurrency', 'udp', 'udp_rate', 'maps']},
                       results=[], ranking=[], notes=[
                           'Direct measures Iran to Abroad; Reverse measures Abroad to Iran; received application goodput',
                           'connection keys refer to which host initiates the carrier; IPIP uses the sending host',
@@ -2883,9 +2871,7 @@ def main():
         except Exception:
             pass
         import concurrent.futures
-        concurrency = min(total, opts.concurrency or 12, 12)
-        if concurrency < 1:
-            parser.error('--concurrency must be nonnegative and at least one profile must be selected')
+        concurrency = worker_count(opts.concurrency, total)
         started = time.monotonic()
         shown = 0
         def ui(line=None, live=None, rows=None):
@@ -2967,7 +2953,7 @@ def main():
             except (RuntimeError, ValueError, OSError) as exc:
                 return dict(profile=p['id'], engine=p['engine'], status='failed', reason=str(exc))
 
-        def phase(executor, tasks, name, worker, board):
+        def phase(executor, tasks, name, worker, board, pause=8):
             futures = {}
             pending = set()
             done = submitted = 0
@@ -2979,7 +2965,7 @@ def main():
                 board(f'{name}  {done}/{len(tasks)}', states)
 
             try:
-                for batch in benchmark_batches(tasks, concurrency):
+                for batch in benchmark_batches(tasks, concurrency, pause):
                     futures = {executor.submit(worker, *task): task for task in batch}
                     pending = set(futures)
                     submitted += len(batch)
@@ -3012,8 +2998,10 @@ def main():
             # ponytail: probe supported orientations, then measure each reachable orientation.
             # This keeps open test processes bounded by workers, not catalog size.
             tasks = [(p, False) for p in run_list]
+            # ponytail: connectivity probes measure nothing, so they skip the settle pause.
             for p, swapped, r in phase(executor, tasks, '  Checking links',
-                                      lambda p, swapped: run(p, swapped, probe_only=True), connection_board):
+                                      lambda p, swapped: run(p, swapped, probe_only=True), connection_board,
+                                      pause=0):
                 way = direction(p, swapped)
                 check = {k: r[k] for k in ('status', 'reason', 'latency_ms') if k in r}
                 checks[p['id']][way] = check
