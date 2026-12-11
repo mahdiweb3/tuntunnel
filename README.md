@@ -13,7 +13,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.1.2.0)](#supported-protocols--transports-v3120)
+- [Supported Protocols & Transports (v3.1.3.1)](#supported-protocols--transports-v3131)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -129,7 +129,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.1.2.0)
+## Supported Protocols & Transports (v3.1.3.1)
 
 Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 

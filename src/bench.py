@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.1.2.0'
+TT_VERSION = '3.1.3.1'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -2825,7 +2825,7 @@ def main():
         if not opts.yes and not opts.concurrency:
             opts.concurrency = choose_workers()
         print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(PROFILES))}')
-        print('Speed is measured only in the tunnel initiation direction.')
+        print('Every transport gets a connection check; reachable ones are speed-tested and iperf3 --bidir measures both UPLOAD and DOWNLOAD.')
         print('No service, firewall or sysctl changes.')
         if not opts.yes and input('Start benchmark? [y/N] ').strip().lower() not in ('y', 'yes'):
             return 0
