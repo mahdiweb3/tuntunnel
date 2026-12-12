@@ -104,6 +104,12 @@ if os.environ.get('TT_TEST_GRE') == '1':
         subprocess.run(['ip', 'netns', 'exec', 'tt-'+side, 'python3', '-c', code], check=True)
     assert all(max(r['summary']['up_mbps'], r['summary']['down_mbps']) > 0 for r in rows)
 assert rows and all(set(r['connection']) == {'direct', 'reverse'} for r in rows)
+for r in rows:
+    if r['profile'] == 'split-xhttp' and r['status'] in ('ok', 'partial'):
+        dl = r.get('foreign_download', {})
+        assert dl.get('status') == 'ok' and dl['origin'] == 'abroad' and dl['mbps'] > 0, dl
+        assert all(run['bytes_received'] > 0 for run in dl['runs']), dl
+        assert r['summary']['down_mbps'] == 0 and {u['direction'] for u in r['runs']} == {'up'}, r
 checks = sum(c['status'] != 'not-applicable' for r in rows for c in r['connection'].values())
 eligible = sum('speed_orientation' in r for r in rows)
 directions = sum(len(r.get('speed_by_orientation', {})) for r in rows)

@@ -192,7 +192,7 @@ OBJECTIVES = {
     'ultra-speed': dict(name='Ultra speed', description='Highest speed in either direction, then the other direction',
                         streams=16, seconds=4, rounds=1, mux=16, tick=20, window=4096, fec=0,
                         pad_max=32, quantum_size=65536, quantum_flush_ms=2),
-    'balance-speed': dict(name='Balance speed', description='Highest speed in either direction, then lowest p95 RTT',
+    'balance-speed': dict(name='Balance speed', description='Highest speed in the slower direction, then lowest p95 RTT',
                           streams=4, seconds=4, rounds=1, mux=8, tick=30, window=2048, fec=3,
                           pad_max=64, quantum_size=16384, quantum_flush_ms=1),
     'balance': dict(name='Balance', description='Most stable transfers, then lowest p95 RTT',
@@ -520,7 +520,7 @@ def rank_key(result, objective='balance-speed'):
     if not latency:
         return (0,)
     if objective == 'balance-speed':
-        return (1, fast, -latency)
+        return (1, other, -latency, fast)
     stability = metric('stability')
     if stability is None or not 0 < stability <= 1:
         return (0,)
@@ -2077,7 +2077,7 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             started.append((b, echo_name))
             b.call('echo', name=echo_name, ip=loop, port=echo_backend)
         elif p.get('transport') == 'split-xhttp':
-            # ponytail: Zero-DL downloads go Foreign->end-user directly, so 2-node bench tests real IR->AB H2/TLS upload + 404 filter + Foreign download listener.
+            # Measure upload across Iran-Abroad, and direct download locally on Abroad.
             if opts.udp or opts.objective == 'gaming':
                 result.update(status='unsupported', reason='split-xhttp carries TCP/HTTP upload only')
                 return result
@@ -2108,7 +2108,8 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 " protocol_version = 'HTTP/1.1'\n"
                 " def log_message(self, *a): pass\n"
                 " def do_GET(self):\n"
-                "  self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')\n"
+                "  body = b'0' * 262144 if self.path.endswith('/down') else b'ok'\n"
+                "  self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
                 " def do_POST(self):\n"
                 "  rem = int(self.headers.get('Content-Length','0')); t0 = time.monotonic(); got = 0\n"
                 "  while rem > 0:\n"
@@ -2183,17 +2184,25 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             result['latency_failures'] = pr4['failures']
             result['download_listener_ok'] = True
             up_code = (
-                "import concurrent.futures, http.client, json, ssl, sys, time\n"
+                "import concurrent.futures, hashlib, http.client, json, ssl, sys, time\n"
                 "port, xpath, secs, streams = int(sys.argv[1]), sys.argv[2], float(sys.argv[3]), int(sys.argv[4])\n"
+                "download = len(sys.argv) > 5; host = sys.argv[5] if download else '127.0.0.1'\n"
                 "ctx = ssl._create_unverified_context(); payload = b'0' * 262144; stop = time.monotonic() + secs\n"
                 "buckets = {}\n"
                 "def worker():\n"
-                " tot = 0; c = http.client.HTTPSConnection('127.0.0.1', port, timeout=10, context=ctx)\n"
+                " tot = 0; c = http.client.HTTPSConnection(host, port, timeout=10, context=ctx)\n"
                 " while time.monotonic() < stop:\n"
-                "  c.request('POST', xpath + '/up', body=payload, headers={'Content-Length': str(len(payload))})\n"
+                "  if download:\n"
+                "   if c.sock is None:\n"
+                "    c.connect()\n"
+                "    if hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest() != sys.argv[6]: raise RuntimeError('download TLS pin mismatch')\n"
+                "   c.request('GET', xpath + '/down')\n"
+                "  else: c.request('POST', xpath + '/up', body=payload)\n"
                 "  r = c.getresponse(); raw = r.read()\n"
-                "  if r.status != 200: raise RuntimeError(f'up status={r.status}')\n"
-                "  got = json.loads(raw)['bytes']; tot += got\n"
+                "  if r.status != 200: raise RuntimeError(f'HTTP status={r.status}')\n"
+                "  got = len(raw) if download else json.loads(raw)['bytes']\n"
+                "  if got != len(payload): raise RuntimeError('incomplete transfer')\n"
+                "  tot += got\n"
                 "  sec = int(time.monotonic()); buckets[sec] = buckets.get(sec, 0) + got\n"
                 " c.close(); return tot\n"
                 "t0 = time.monotonic()\n"
@@ -2204,6 +2213,8 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 "print(json.dumps({'bytes_received': total, 'mbps': round(total * 8 / dt / 1e6, 3), 'interval_mbps': ivs, 'retransmits': 0}))\n"
             )
             a_up = a.write(f"{p['id']}-up.py", up_code)
+            b_down = b.write(f"{p['id']}-down.py", up_code)
+            foreign_runs = []
             for node in (a, b):
                 names = [name for n, name in started if n is node and not name.endswith('-sink')]
                 node.call('resources_start', id=p['id'], names=names)
@@ -2225,6 +2236,17 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                     li = json.loads(lr['stdout'])
                     result['loaded_latency_ms'].extend(li['ms'])
                     result['loaded_failures'] += li['failures']
+                dr = b.call('run', argv=['python3', b_down, str(dl_port), xpath, str(opts.seconds),
+                                        str(opts.streams), br['ip'], pin], timeout=opts.seconds + 25)
+                dl = json.loads(dr['stdout']) if dr.get('code') == 0 and dr.get('stdout') else {}
+                if dl.get('bytes_received', 0) > 0 and dl.get('mbps', 0) > 0:
+                    foreign_runs.append(dict(round=trial+1, status='ok', **dl))
+                else:
+                    foreign_runs.append(dict(round=trial+1, status='failed', reason='no complete Foreign download'))
+            foreign_rates = [r['mbps'] for r in foreign_runs if r['status'] == 'ok']
+            result['foreign_download'] = dict(origin='abroad', scope='local-exit', runs=foreign_runs,
+                status='ok' if len(foreign_rates) == opts.rounds else 'partial' if foreign_rates else 'failed',
+                mbps=statistics.median(foreign_rates) if foreign_rates else None)
             resources = [node.call('resources_end', id=p['id']) for node in metered]
             metered.clear()
             split = summarize_directions(result['runs'], [], result['latency_ms'], result['loaded_latency_ms'], opts.rounds, expected='up')
@@ -2236,7 +2258,10 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                                cpu_seconds=sum(r['cpu_seconds'] for r in resources),
                                cpu_seconds_per_gib=sum(r['cpu_seconds'] for r in resources)/(transferred/2**30) if transferred else None)
                 result['summary'] = summary
+                if result['foreign_download']['status'] != 'ok':
+                    result['reason'] = 'Foreign local download incomplete'
                 result['status'] = 'ok' if (split['status'] == 'ok' and summary['stability'] == 1
+                                            and result['foreign_download']['status'] == 'ok'
                                             and not result['latency_failures'] and not result['loaded_failures']) else 'partial'
             else:
                 result['status'] = 'failed'
@@ -2540,6 +2565,16 @@ def report_rates(row):
             s.get('down_mbps', (row.get('reverse') or {}).get('mbps')))
 
 
+def download_label(row, fallback):
+    if row.get('one_way') != 'up':
+        return fallback
+    dl = row.get('foreign_download')
+    if dl is None:
+        return 'DIRECT AB'
+    value = dl.get('mbps')
+    return f'{value:.2f} AB' if value else 'FAILED AB'
+
+
 def print_results(report):
     results = report.get('results', [])
     ranking = report.get('ranking', [])
@@ -2566,7 +2601,7 @@ def print_results(report):
         s = r.get('summary') or {}
         d_mbps, rev_mbps = report_rates(r)
         d_str = f'{d_mbps:.2f} Mbps' if isinstance(d_mbps, (int, float)) and d_mbps > 0 else '-'
-        r_str = 'DIRECT AB' if r.get('one_way') == 'up' else (f'{rev_mbps:.2f} Mbps' if isinstance(rev_mbps, (int, float)) and rev_mbps > 0 else '-')
+        r_str = download_label(r, f'{rev_mbps:.2f} Mbps' if isinstance(rev_mbps, (int, float)) and rev_mbps > 0 else '-')
         ping, score = display_metrics(r)
         rtt_str = f'{ping} ms' if ping != '-' else '-'
         checks = r.get('connection', {})
@@ -2582,6 +2617,8 @@ def print_results(report):
             note = r.get('speed_orientation', 'measured')
         print(f'| {i:>2} | {pid:<22} | {scr:<8} | {st:<8} | {d_str:>15} | {r_str:>16} | {rtt_str:>9} | {score:>9} | {note[:25]:<25} |')
     print(line)
+    if any(r.get('foreign_download') for r in results):
+        print('AB = Mbps measured locally at the Foreign exit; not used for ranking.')
     if ranking:
         winner = next((r for r in results if r.get('profile') == ranking[0]), None)
         if winner:
@@ -2593,7 +2630,7 @@ def print_results(report):
             if ws.get('up_mbps'):
                 print(f'|   Upload  (Iran -> Abroad) : {ws.get("up_mbps", 0):.2f} Mbps (floor {wd.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wd.get("retransmits", ws.get("retransmits", 0))})')
             if winner.get('one_way') == 'up':
-                print('|   Download (Direct Foreign): Direct from Foreign to client (not routed via Iran; exit listener verified)')
+                print(f'|   Download (Direct Foreign): {download_label(winner, "-")} (Mbps at Foreign exit; Iran not measured)')
             elif ws.get('down_mbps'):
                 print(f'|   Download (Abroad -> Iran) : {ws.get("down_mbps", 0):.2f} Mbps (floor {wr.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wr.get("retransmits", 0)})')
             print(f'|   Latency & Stability      : p50={ws.get("rtt_p50_ms", 0):.2f} ms | p95={ws.get("rtt_p95_ms", 0):.2f} ms | stability={ws.get("stability", 0)*100:.0f}% | RAM={ws.get("rss_peak_mib", 0):.1f} MiB')
@@ -2676,7 +2713,7 @@ def format_saved_table(report):
                 if value is not None:
                     return f'{value:.1f} Mbps'
                 return '-' if connection else '✗'
-            status = 'OK' if (d is not None and (rv is not None or r.get('one_way') == 'up')) else 'PARTIAL'
+            status = 'OK' if r.get('status') == 'ok' else 'PARTIAL'
             if d is None and rv is None:
                 status = ('NO SPEED' if any(c.get('status') == 'ok' for c in connection.values()) else
                           {'filtered': 'FILTERED', 'failed': 'FAILED'}.get(r.get('status'), 'N/A'))
@@ -2685,7 +2722,7 @@ def format_saved_table(report):
                 (r.get('profile') or '-')[:24],
                 (r.get('engine') or '-')[:14],
                 rate(d),
-                'DIRECT AB' if r.get('one_way') == 'up' else rate(rv),
+                download_label(r, rate(rv)),
                 f'{p50:.1f} ms' if isinstance(p50, (int, float)) and p50 > 0 else '✗',
                 f'{ping} ms' if ping != '-' else '-',
                 score,
@@ -2694,6 +2731,8 @@ def format_saved_table(report):
             ]
             out.append(row_line(vals))
     out.append(bar('└', '┴', '┘'))
+    if any(r.get('foreign_download') for r in all_rows):
+        out.append('AB = Mbps measured locally at the Foreign exit; not used for ranking.')
     out.append(selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {})))
 
     for i, (pid, way) in enumerate(top_recommendations(report), 1):
@@ -2935,7 +2974,7 @@ def main():
                           'each reachable orientation is measured independently; parallel profiles share bandwidth',
                           'rtt=TCP connect plus verified random echo from remote backend, not ICMP ping',
                           'stability score: 10 × transfer completion × echo success / (1 + throughput CV); null if not tested',
-                          'rank by the selected objective; speed profiles may rank one-way transfers'])
+                          'Balance Speed ranks slower inter-host direction first, then p95 and faster direction; Foreign local exit is excluded'])
         run_list = [p for p in PROFILES if p['id'] in selected]
         total = len(run_list)
         try:
@@ -3002,7 +3041,7 @@ def main():
                 if row:
                     up_r, dn_r = report_rates(row)
                     up_s = f'{up_r:.2f} Mbps' if isinstance(up_r, (int, float)) and up_r > 0 else '✗'
-                    dn_s = 'DIRECT AB' if row.get('one_way') == 'up' else (f'{dn_r:.2f} Mbps' if isinstance(dn_r, (int, float)) and dn_r > 0 else '✗')
+                    dn_s = download_label(row, f'{dn_r:.2f} Mbps' if isinstance(dn_r, (int, float)) and dn_r > 0 else '✗')
                     st = 'NO SPEED' if row['status'] == 'failed' else row['status'].upper()
                 elif check['status'] == 'ok':
                     st = tasks.get((pid, way), 'QUEUED')
