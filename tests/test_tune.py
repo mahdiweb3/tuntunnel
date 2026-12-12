@@ -76,7 +76,8 @@ def test_text_report_keep3_and_table():
     assert 'Profile: Balance speed (balance-speed)' in tbl
     assert 'tt-httpsmux' in tbl and '333.4 Mbps' in tbl and '362.5 Mbps' in tbl and 'OK' in tbl
     assert 'gost-relay-h2' in tbl and '120.5 Mbps' in tbl and '✗' in tbl and 'PARTIAL' in tbl
-    assert 'dead-proto' not in tbl and 'filt-proto' not in tbl
+    for pid in ('dead-proto', 'filt-proto', 'link-only'):
+        assert any(pid in line and '0/10' in line for line in tbl.splitlines())
     assert 'link-only' in tbl and 'NO SPEED' in tbl and 'not-supported' in tbl and 'N/A' in tbl
     assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 121
     assert 'ONE-COMMAND SETUP' in tbl
@@ -153,6 +154,9 @@ def test_live_metrics_and_direction():
                summary=dict(stability=1, throughput_cv=0))
     assert bench.display_metrics(row) == ('24.0', '10/10')
     assert bench.display_metrics(dict(row, loaded_failures=1)) == ('24.0', '7/10')
+    assert bench.display_metrics(dict(row, latency_ms=[], loaded_latency_ms=[])) == ('-', '0/10')
+    assert bench.display_metrics(dict(status='filtered')) == ('-', '0/10')
+    assert bench.display_metrics(dict(status='unsupported')) == ('-', '-')
     assert bench.display_metrics(dict(latency_ms=[12])) == ('12.0', '-')
     assert bench.display_metrics({}) == ('-', '-')
     report = dict(ranking=['bp-quic'], results=[dict(row, profile='bp-quic')])

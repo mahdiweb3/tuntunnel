@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Encrypted, bidirectional Linux tunnel benchmark; Python stdlib only.
 Run once on each server. Iran displays a one-use key; abroad enters it and runs the test.
-No SSH, installs, firewall/sysctl edits, production restarts, or plaintext baseline.
+Control uses pinned TLS; optional trusted SSH or preconfigured carrier endpoints.
 """
 import re
 import argparse
@@ -1578,6 +1578,42 @@ def run_pair_server(bind='0.0.0.0', port=47321, timeout=15):
     return 0
 
 
+class PairTransportError(RuntimeError):
+    """TCP or TLS transport failed before peer authentication."""
+
+
+PAIR_CARRIERS = ('reality', 'stealth', 'udp', 'xhttp', 'http')
+
+
+def pair_endpoint(value):
+    kind, sep, address = value.partition('=')
+    host, colon, port = address.rpartition(':')
+    if (not sep or kind not in PAIR_CARRIERS or not colon or not host or
+            any(c.isspace() for c in host) or not re.fullmatch(r'[0-9]{1,5}', port) or
+            not 1 <= int(port) <= 65535):
+        raise argparse.ArgumentTypeError('expected (reality|stealth|udp|xhttp|http)=HOST:PORT')
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    if not host or any(c in host for c in '[]/=@'):
+        raise argparse.ArgumentTypeError('invalid fallback host')
+    return kind, host, int(port)
+
+
+def pair_connect(host, port, key, overrides, timeout, fallbacks):
+    paths = [('TCP/TLS', host, port), *sorted(fallbacks, key=lambda x: PAIR_CARRIERS.index(x[0]))]
+    for i, (kind, addr, number) in enumerate(paths):
+        try:
+            node = PairedNode(addr, number, key, overrides, timeout=timeout)
+        except PairTransportError as exc:
+            if i + 1 == len(paths):
+                raise
+            print(f'Pairing {kind} unavailable: {exc}; trying {paths[i+1][0]}', file=sys.stderr)
+        else:
+            if i:
+                print(f'Pairing connected via {kind} (pinned TLS)')
+            return node
+
+
 class PairedNode:
     def __init__(self, host, port, code, overrides=None, timeout=15):
         try: raw = base64.urlsafe_b64decode(code + '=' * (-len(code) % 4))
@@ -1590,14 +1626,14 @@ class PairedNode:
         try:
             sock = socket.create_connection((host, port), timeout=timeout)
         except OSError as exc:
-            raise RuntimeError(f'Pairing TCP connection failed to {endpoint}: {exc}. Check listener, port and route.') from exc
+            raise PairTransportError(f'Pairing TCP connection failed to {endpoint}: {exc}. Check listener, port and route.') from exc
         context = ssl.create_default_context(); context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE  # Authenticate the peer by pin before sending the token.
         try:
             self.sock = context.wrap_socket(sock, server_hostname='tunnel-bench-pair')
         except OSError as exc:
             sock.close()
-            raise RuntimeError(f'Pairing TLS handshake failed to {endpoint}: {exc}. Check that the port serves TunTunnel TLS.') from exc
+            raise PairTransportError(f'Pairing TLS handshake failed to {endpoint}: {exc}. Check that the port serves TunTunnel TLS.') from exc
         try:
             cert = self.sock.getpeercert(binary_form=True)
             if not cert or not secrets.compare_digest(hashlib.sha256(cert).digest(), self.pin):
@@ -2449,14 +2485,24 @@ def display_metrics(row):
     samples = loaded or idle
     rtt = summary.get('loaded_rtt_p95_ms') or summary.get('rtt_p95_ms') or (percentile(samples, .95) if samples else None)
     ping = f'{rtt:.1f}' if rtt is not None else '-'
+    score = row['stability_score'] if 'stability_score' in row else stability_score(row)
+    return ping, '-' if score is None else f'{score}/10'
+
+
+def stability_score(row):
+    status = row.get('status')
+    if status in ('filtered', 'failed'):
+        return 0
+    if status not in ('ok', 'partial'):
+        return None
+    summary = row.get('summary') or {}
     stability, cv = summary.get('stability'), summary.get('throughput_cv')
-    if stability is None or cv is None or not samples or cv < 0 or not math.isfinite(cv):
-        return ping, '-'
-    # Transfer completion × echo success × throughput consistency, not a long-term uptime estimate.
-    echo_ok = len(idle) + len(loaded)
+    echo_ok = len(row.get('latency_ms', [])) + len(row.get('loaded_latency_ms', []))
+    if stability is None or not math.isfinite(stability) or cv is None or not math.isfinite(cv) or cv < 0 or not echo_ok:
+        return 0
+    # Short-run completion × echo success × throughput consistency, not uptime.
     echo_total = echo_ok + row.get('latency_failures', 0) + row.get('loaded_failures', 0)
-    score = 1 + 9 * max(0, min(1, stability)) * (echo_ok / echo_total) / (1 + cv)
-    return ping, f'{round(score)}/10'
+    return round(10 * max(0, min(1, stability)) * (echo_ok / echo_total) / (1 + cv))
 
 
 def top_recommendations(report):
@@ -2495,7 +2541,7 @@ def report_rates(row):
 
 
 def print_results(report):
-    results = [r for r in report.get('results', []) if r.get('status') != 'filtered']
+    results = report.get('results', [])
     ranking = report.get('ranking', [])
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
@@ -2578,7 +2624,7 @@ def both_links_failed(connection):
 
 
 def format_saved_table(report):
-    """Show connection survivors even when throughput could not be measured."""
+    """Report all selected transports, including failed and unmeasured rows."""
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
     a_ip = (report.get('a') or {}).get('chosen', {}).get('ip') or '-'
@@ -2594,9 +2640,7 @@ def format_saved_table(report):
         d, rv = report_rates(r)
         d_ok = isinstance(d, (int, float)) and d > 0
         r_ok = isinstance(rv, (int, float)) and rv > 0
-        connection = r.get('connection', {})
-        if r.get('status') != 'filtered' and not both_links_failed(connection) and (d_ok or r_ok or connection):
-            passed.append((r, d if d_ok else None, rv if r_ok else None, s))
+        passed.append((r, d if d_ok else None, rv if r_ok else None, s))
 
     rank_idx = {pid: i for i, pid in enumerate(report.get('ranking', []))}
     passed.sort(key=lambda x: (
@@ -2634,7 +2678,8 @@ def format_saved_table(report):
                 return '-' if connection else '✗'
             status = 'OK' if (d is not None and (rv is not None or r.get('one_way') == 'up')) else 'PARTIAL'
             if d is None and rv is None:
-                status = 'NO SPEED' if any(c.get('status') == 'ok' for c in connection.values()) else 'N/A'
+                status = ('NO SPEED' if any(c.get('status') == 'ok' for c in connection.values()) else
+                          {'filtered': 'FILTERED', 'failed': 'FAILED'}.get(r.get('status'), 'N/A'))
             vals = [
                 str(i),
                 (r.get('profile') or '-')[:24],
@@ -2716,6 +2761,8 @@ def main():
     parser.add_argument('--role', choices=('iran', 'abroad'), help='Host role; omit for interactive choice')
     parser.add_argument('--iran-host', help='Iran pairing IP/DNS (abroad role only)')
     parser.add_argument('--iran-ssh', help='Use an authenticated SSH alias/user@host instead of TLS pairing (abroad role only)')
+    parser.add_argument('--pair-via', type=pair_endpoint, action='append', default=[],
+                        help='Fallback carrier ingress for pinned TLS: (reality|stealth|udp|xhttp|http)=HOST:PORT; repeatable')
     parser.add_argument('--pair-key', help='One-use pairing key from Iran server (prompted if omitted)')
     parser.add_argument('--pair-bind', default='0.0.0.0', help='Iran listener bind address')
     parser.add_argument('--pair-port', type=int, default=47321, help='one-use pairing port; allow TCP from abroad host')
@@ -2781,21 +2828,26 @@ def main():
             if not opts.iran_ssh:
                 opts.pair_port = int(input(f'Pairing TCP port [{opts.pair_port}]: ').strip() or opts.pair_port)
                 opts.pair_timeout = int(input(f'Pairing timeout seconds [{opts.pair_timeout}]: ').strip() or opts.pair_timeout)
+                if opts.role == 'abroad':
+                    paths = input('Optional fallback carrier endpoints (type=host:port, comma-separated): ').strip()
+                    opts.pair_via = [pair_endpoint(path.strip()) for path in paths.split(',')] if paths else []
         except EOFError:
             return 0
         except ValueError:
             parser.error('Pairing port and timeout must be integers')
+        except argparse.ArgumentTypeError as exc:
+            parser.error(str(exc))
     if not 1 <= opts.pair_port <= 65535:
         parser.error('--pair-port must be between 1 and 65535')
     if not 1 <= opts.pair_timeout <= 300:
         parser.error('--pair-timeout must be between 1 and 300')
     if opts.role == 'iran':
-        if opts.a_ip or opts.b_ip or opts.yes or opts.inventory or opts.iran_ssh:
+        if opts.a_ip or opts.b_ip or opts.yes or opts.inventory or opts.iran_ssh or opts.pair_via:
             parser.error('Iran role only starts the one-use paired agent; choose networks on abroad server')
         return run_pair_server(opts.pair_bind, opts.pair_port, opts.pair_timeout)
     if opts.iran_ssh:
-        if opts.iran_host or opts.pair_key or opts.iran_ssh == 'local':
-            parser.error('--iran-ssh requires a remote SSH target and cannot be combined with --iran-host or --pair-key')
+        if opts.iran_host or opts.pair_key or opts.pair_via or opts.iran_ssh == 'local':
+            parser.error('--iran-ssh requires a remote SSH target and cannot be combined with --iran-host, --pair-key or --pair-via')
         iran_host = opts.iran_ssh
     else:
         iran_host = opts.iran_host or input(f'  {B_TITLE}Iran server IP/DNS (0 to go back):{B_RST} ').strip()
@@ -2829,7 +2881,7 @@ def main():
     try:
         overrides = {t: getattr(opts, 'a_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')}
         a = (Node(iran_host, overrides) if opts.iran_ssh else
-             PairedNode(iran_host, opts.pair_port, pair_key, overrides, timeout=opts.pair_timeout))
+             pair_connect(iran_host, opts.pair_port, pair_key, overrides, opts.pair_timeout, opts.pair_via))
         nodes.append(a)
         b = Node('local', {t: getattr(opts, 'b_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
         nodes.append(b)
@@ -2882,7 +2934,7 @@ def main():
                           'connection keys refer to which host initiates the carrier; IPIP uses the sending host',
                           'each reachable orientation is measured independently; parallel profiles share bandwidth',
                           'rtt=TCP connect plus verified random echo from remote backend, not ICMP ping',
-                          'stability score: 1 + 9 × transfer completion × echo success / (1 + throughput CV)',
+                          'stability score: 10 × transfer completion × echo success / (1 + throughput CV); null if not tested',
                           'rank by the selected objective; speed profiles may rank one-way transfers'])
         run_list = [p for p in PROFILES if p['id'] in selected]
         total = len(run_list)
@@ -3042,7 +3094,8 @@ def main():
                 status = 'filtered' if both_links_failed(connection) else 'unsupported' if statuses <= {'unsupported', 'not-applicable'} else 'skipped'
                 reason = '; '.join(f'{way}: {check.get("reason", check["status"])}' for way, check in sorted(connection.items()))
                 report['results'].append(dict(profile=p['id'], engine=p['engine'], status=status,
-                                              connection=connection, reason=reason, runs=[], udp_runs=[]))
+                                              connection=connection, reason=reason, runs=[], udp_runs=[],
+                                              stability_score=0 if status == 'filtered' else None))
 
             passed = len({p['id'] for p, _ in eligible})
             ui(f'     Passed: {passed}/{total} transports')
@@ -3050,9 +3103,9 @@ def main():
             speed_results.clear()
             for p, swapped, r in phase(executor, eligible, '  Measured', run, speed_board):
                 r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped))
-                score = display_metrics(r)[1]
-                if score != '-':
-                    r['summary']['stability_score'] = int(score.split('/')[0])
+                r['stability_score'] = stability_score(r)
+                if r.get('summary') is not None:
+                    r['summary']['stability_score'] = r['stability_score']
                 speed_results[p['id'], direction(p, swapped)] = r
             for p in run_list:
                 pid = p['id']

@@ -45,11 +45,26 @@ try:
         assert 'Pairing authentication failed' in str(exc) and wrong not in str(exc)
     else:
         raise AssertionError('wrong token was accepted')
-    node = bench.PairedNode('127.0.0.1', server.server_address[1], server.code, timeout=3)
-    try:
-        assert node.call('inventory')['tools']['ip']
-    finally:
-        node.close()
+    with socket.socket() as unused:
+        unused.bind(('127.0.0.1', 0))
+        failed_port = unused.getsockname()[1]
+        cmd = [sys.executable, str(src / 'bench.py'), '--role', 'abroad',
+               '--iran-host', '127.0.0.1', '--pair-port', str(failed_port),
+               '--pair-timeout', '3', '--pair-via', f'reality=127.0.0.1:{server.server_address[1]}', '--inventory']
+        attempt = subprocess.run(cmd, input=wrong + '\n', capture_output=True, text=True, timeout=15)
+        assert attempt.returncode == 1 and 'Pairing authentication failed' in attempt.stderr, attempt.stderr
+        assert 'TCP/TLS' in attempt.stderr and 'reality' in attempt.stderr and wrong not in attempt.stderr
+        # Real closed TCP endpoints exercise the configured attempt order;
+        # the last endpoint is pinned TLS, not an engine provisioning test.
+        last = cmd.index('--pair-via')
+        cmd[last:] = ['--inventory', '--pair-via', f'http=127.0.0.1:{server.server_address[1]}']
+        for kind in ('xhttp', 'udp', 'stealth', 'reality', 'reality'):
+            cmd += ['--pair-via', f'{kind}=127.0.0.1:{failed_port}']
+        attempt = subprocess.run(cmd, input=server.code + '\n', capture_output=True, text=True, timeout=15)
+        assert attempt.returncode == 0 and 'Pairing connected via http' in attempt.stdout, attempt.stderr
+        order = [line.rsplit('trying ', 1)[-1] for line in attempt.stderr.splitlines() if '; trying ' in line]
+        assert order == ['reality', 'reality', 'stealth', 'udp', 'xhttp', 'http'], order
+    assert server.consumed
 finally:
     server.shutdown()
     thread.join(3)
