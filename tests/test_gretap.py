@@ -30,6 +30,8 @@ def main():
             run('ip', '-n', ns, 'link', 'set', 'lo', 'up')
             run('ip', '-n', ns, 'addr', 'add', public + '/24', 'dev', 'wire')
             run('ip', '-n', ns, 'link', 'set', 'wire', 'up')
+            # Match the GRE fixture: veth offloads distort same-kernel overlay traffic.
+            run('ip', 'netns', 'exec', ns, 'ethtool', '-K', 'wire', 'tso', 'off', 'gso', 'off', 'gro', 'off')
             run('ip', 'netns', 'exec', ns, 'python3', '-c', f'import cli; cli.link_action({data!r}, {role!r})')
             assert 'mtu 1458' in run('ip', '-n', ns, 'link', 'show', 'dev', dev)
         for ns, peer in zip(sides, reversed(cli.addresses(data))):

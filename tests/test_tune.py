@@ -73,6 +73,7 @@ def test_text_report_keep3_and_table():
         ],
     )
     tbl = bench.format_saved_table(rep)
+    assert all(label in tbl for label in ('UPLOAD (IR-AB)', 'DOWNLOAD (AB-IR)')), 'payload directions mislabeled as carrier modes'
     assert 'Profile: Balance speed (balance-speed)' in tbl
     assert 'tt-httpsmux' in tbl and '333.4 Mbps' in tbl and '362.5 Mbps' in tbl and 'OK' in tbl
     assert 'gost-relay-h2' in tbl and '120.5 Mbps' in tbl and '✗' in tbl and 'PARTIAL' in tbl
@@ -85,6 +86,10 @@ def test_text_report_keep3_and_table():
     assert len(parsed) == 1 and parsed[0][0] == 'tt-httpsmux' and parsed[0][1].tune == 'balance-speed'
 
     with tempfile.TemporaryDirectory() as tmp:
+        import json
+        invalid = dict(results=[dict(cv=float('inf'), loss=float('nan'), ping=3.0)])
+        output = bench.save_report(Path(tmp) / 'test.json', invalid)
+        assert json.loads(output.read_text()) == dict(results=[dict(cv=None, loss=None, ping=3.0)]), 'report contains invalid JSON numbers'
         rdir = Path(tmp) / 'tuntunnel'
         saved = []
         for i in range(4):
@@ -164,7 +169,7 @@ def test_live_metrics_and_direction():
     assert bench.display_metrics(dict(latency_ms=[12])) == ('12.0', '-')
     assert bench.display_metrics({}) == ('-', '-')
     report = dict(ranking=['bp-quic'], results=[dict(row, profile='bp-quic')])
-    assert bench.top_recommendations(report) == [('bp-quic', 'Upload (DIR: IR->AB)')]
+    assert bench.top_recommendations(report) == [('bp-quic', 'Direct (Iran initiates)')]
 
 
 def test_matching_payload_and_profile_pairs():

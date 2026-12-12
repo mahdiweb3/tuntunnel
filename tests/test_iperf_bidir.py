@@ -17,6 +17,27 @@ def test_both_versions_split_directions():
         assert up['bytes_received'] != down['bytes_received'], ver  # not the same mixed sum twice
 
 
+def test_reject_short_receiver_sample():
+    import copy
+    for doc in FIXTURE.values():
+        for reverse in (False, True):
+            bench.iperf_result(doc, reverse=reverse)
+            short = copy.deepcopy(doc)
+            end = short['end']
+            for key, sample in end.items():
+                if key.startswith('sum_received'):
+                    sample.update(seconds=.0001, bytes=2752512, bits_per_second=275251200000)
+            for stream in end['streams']:
+                stream['receiver']['seconds'] = .0001
+            try:
+                bench.iperf_result(short, reverse=reverse)
+            except ValueError as exc:
+                assert 'receiver duration' in str(exc), exc
+            else:
+                raise AssertionError('short receiver sample accepted')
+
+
 if __name__ == '__main__':
+    test_reject_short_receiver_sample()
     test_both_versions_split_directions()
     print('ok')

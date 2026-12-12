@@ -7,6 +7,7 @@ mount -t tmpfs tmpfs /run/netns
 ip netns add tt-ir
 ip netns add tt-ab
 scratch=$(mktemp -d)
+report=${TT_TEST_REPORT:-$scratch/report.json}
 trap 'ip netns pids tt-ir | xargs -r kill; ip netns pids tt-ab | xargs -r kill; ip netns del tt-ir; ip netns del tt-ab; rm -rf "$scratch"' EXIT
 ip link add tt-ir netns tt-ir type veth peer name tt-ab netns tt-ab
 ip -n tt-ir link set tt-ir up
@@ -73,10 +74,10 @@ case "${TT_TEST_BLOCK:-none}" in
     direct|reverse|both) set -- "$@" --profiles tt-tcp,tt-reverse-tcp ;;
 esac
 if [ "${TT_TEST_RELEASE:-0}" = 1 ]; then seconds=5 omit=1; fi
-run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
+run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 "$@" --output "$report" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
-python3 - "$scratch/iran.log" "$scratch/report.json" "${TT_TEST_BLOCK:-none}" <<'PY'
+python3 - "$scratch/iran.log" "$report" "${TT_TEST_BLOCK:-none}" <<'PY'
 from pathlib import Path
 import json, os, re, sys
 

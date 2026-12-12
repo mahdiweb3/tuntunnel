@@ -461,7 +461,7 @@ def camouflage(value='microsoft.com:443'):
     return host, int(port)
 
 
-def iperf_result(doc, reverse=False):
+def iperf_result(doc, reverse=False, min_seconds=.5):
     if doc.get('error'):
         raise ValueError(doc['error'])
     end = doc.get('end', {})
@@ -473,16 +473,19 @@ def iperf_result(doc, reverse=False):
         # sender=false, and only then do the forward sums exclude it.
         rev = [s for s in end.get('streams', []) if not s.get('sender', {}).get('sender', True)]
         if rev:
-            secs = max(s['receiver'].get('seconds') or 0 for s in rev) or 1
+            secs = max(s['receiver'].get('seconds') or 0 for s in rev)
             byts = sum(s['receiver'].get('bytes', 0) for s in rev)
-            recv = dict(bytes=byts, bits_per_second=byts * 8 / secs)
+            recv = dict(bytes=byts, seconds=secs, bits_per_second=byts * 8 / secs if secs > 0 else 0)
             sent = dict(retransmits=sum(s['sender'].get('retransmits') or 0 for s in rev))
     elif not reverse and end.get('streams') and 'sum_received_bidir_reverse' not in end:
         fwd = [s for s in end['streams'] if s.get('sender', {}).get('sender', True)]
         if fwd and len(fwd) < len(end['streams']):
-            secs = max(s['receiver'].get('seconds') or 0 for s in fwd) or 1
+            secs = max(s['receiver'].get('seconds') or 0 for s in fwd)
             byts = sum(s['receiver'].get('bytes', 0) for s in fwd)
-            recv = dict(recv, bytes=byts, bits_per_second=byts * 8 / secs)
+            recv = dict(recv, bytes=byts, seconds=secs, bits_per_second=byts * 8 / secs if secs > 0 else 0)
+    seconds = recv.get('seconds')
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < min_seconds:
+        raise ValueError(f'iperf3 receiver duration {seconds!r}s is below {min_seconds:g}s')
     rate = recv.get('bits_per_second')
     if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
         raise ValueError('iperf3 returned no positive received throughput')
@@ -982,7 +985,7 @@ def draw_bench_board(out, shown, line=None, live=None, rows=None):
                 per = math.ceil(len(cells) / cols)
                 ch = f'{"#":>2} {"PROFILE":<15} {"DIR":>6}/{"REV":<6} {"ST":<5}'
                 if metrics:
-                    left, right = ('UP', 'DN') if 'UPLOAD (DIR)' in header else ('MODE', 'LN')
+                    left, right = ('UP', 'DN') if 'UPLOAD (IR-AB)' in header else ('MODE', 'LN')
                     ch = f'{"#":>2} {"PROFILE":<12} {left:>4}/{right:<4} {"ST":<4} {"RTT":>5} {"S":>2}'
                 g_hdr = ' | '.join([ch] * cols)
                 g_rule = '-' * len(g_hdr)
@@ -1964,7 +1967,8 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
         for row in rows:
             row.update(started=raw['started'], ended=raw['ended'])
             try:
-                row.update(iperf_result(doc, reverse=(row['direction'] == 'down') != swapped), status='ok')
+                row.update(iperf_result(doc, reverse=(row['direction'] == 'down') != swapped,
+                                        min_seconds=opts.seconds / 2), status='ok')
             except ValueError as exc:
                 row.update(status='failed', error=str(exc).replace(token, '[REDACTED]')[-1200:])
         return rows
@@ -2532,7 +2536,7 @@ def stability_score(row):
 
 def top_recommendations(report):
     rows = {r['profile']: r for r in report.get('results', [])}
-    labels = {'direct': 'Upload (DIR: IR->AB)', 'reverse': 'Download (REV: AB->IR)', 'symmetric': 'Symmetric (IPIP)'}
+    labels = {'direct': 'Direct (Iran initiates)', 'reverse': 'Reverse (Foreign initiates)', 'symmetric': 'Symmetric (IPIP)'}
     return [(pid, labels.get(rows.get(pid, {}).get('carrier_direction') or
                              rows.get(pid, {}).get('speed_orientation'), 'Not recorded'))
             for pid in report.get('ranking', [])[:4]]
@@ -2586,7 +2590,7 @@ def print_results(report):
     path_line = selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {}))
     print(f'| {path_line[:141]:<141} |')
     print(line)
-    hdr = f'| {"#":>2} | {"PROFILE":<22} | {"MODE":<8} | {"STATUS":<8} | {"UPLOAD (DIR)":>15} | {"DOWNLOAD (REV)":>16} | {"RTT p95":>9} | {"STABILITY":>9} | {"DETAILS / REASON":<25} |'
+    hdr = f'| {"#":>2} | {"PROFILE":<22} | {"MODE":<8} | {"STATUS":<8} | {"UPLOAD (IR-AB)":>15} | {"DOWNLOAD (AB-IR)":>16} | {"RTT p95":>9} | {"STABILITY":>9} | {"DETAILS / REASON":<25} |'
     print(hdr)
     print(line)
     rank_idx = {pid: i + 1 for i, pid in enumerate(ranking)}
@@ -2687,7 +2691,7 @@ def format_saved_table(report):
     ))
 
     cols = [('#', 3, '>'), ('TRANSPORT', 24, '<'), ('ENGINE', 14, '<'),
-            ('UPLOAD (DIR)', 15, '>'), ('DOWNLOAD (REV)', 15, '>'),
+            ('UPLOAD (IR-AB)', 15, '>'), ('DOWNLOAD (AB-IR)', 16, '>'),
             ('PING p50', 9, '>'), ('PING p95', 9, '>'), ('STABILITY', 9, '>'), ('RAM', 8, '>'), ('STATUS', 8, '^')]
     bar = lambda l, m, r: l + m.join('─' * (w + 2) for _, w, _ in cols) + r
     row_line = lambda vals: '│' + '│'.join(f' {v:{al}{w}} ' for v, (_, w, al) in zip(vals, cols)) + '│'
@@ -2780,9 +2784,16 @@ def save_report(path, report):
     # Temp configs/tokens stay on hosts and are removed on EOF; report contains no secrets.
     path = pathlib.Path(path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
+    def json_value(value):
+        if isinstance(value, dict):
+            return {k: json_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [json_value(v) for v in value]
+        return None if isinstance(value, float) and not math.isfinite(value) else value
+
     temporary = path.with_suffix(path.suffix + '.tmp')
     with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
+        json.dump(json_value(report), f, ensure_ascii=False, indent=2, allow_nan=False)
     temporary.replace(path)
     return path
 
@@ -2959,7 +2970,7 @@ def main():
         if not opts.yes and not opts.concurrency:
             opts.concurrency = choose_workers()
         print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(PROFILES))}')
-        print('Every transport gets a connection check; reachable ones are speed-tested and iperf3 --bidir measures both UPLOAD and DOWNLOAD.')
+        print('Selected transports get a connection check. Reachable transports are speed-tested in both payload directions except Split-XHTTP, whose download is measured at the Foreign exit.')
         print('No service, firewall or sysctl changes.')
         if not opts.yes and input('Start benchmark? [y/N] ').strip().lower() not in ('y', 'yes'):
             return 0
@@ -2969,7 +2980,7 @@ def main():
                       b=dict(host='Abroad (local)', chosen=bb, inventory=bi),
                       settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'concurrency', 'udp', 'udp_rate', 'maps']},
                       results=[], ranking=[], notes=[
-                          'Direct measures Iran to Abroad; Reverse measures Abroad to Iran; received application goodput',
+                          'Upload is Iran to Abroad; download is Abroad to Iran; received application goodput',
                           'connection keys refer to which host initiates the carrier; IPIP uses the sending host',
                           'each reachable orientation is measured independently; parallel profiles share bandwidth',
                           'rtt=TCP connect plus verified random echo from remote backend, not ICMP ping',
@@ -2998,7 +3009,7 @@ def main():
                 except (RuntimeError, OSError, NameError): pass
 
         def table(progress, rows, snapshot=False, speed=False):
-            left, right = ('UPLOAD (DIR)', 'DOWNLOAD (REV)') if speed else ('MODE', 'LINK')
+            left, right = ('UPLOAD (IR-AB)', 'DOWNLOAD (AB-IR)') if speed else ('MODE', 'LINK')
             header = f'| {"#":>3} | {"PROFILE":<23} | {"ENGINE":<9} | {left:>16} | {right:>16} | {"STATUS":<10} | {"RTT ms":>7} | {"STAB":>5} |'
             rule = '+' + '-' * (len(header) - 2) + '+'
             lines = [rule, header, rule, *rows, rule]
