@@ -58,9 +58,11 @@ done
 # Opt-in fixture, confined to these test namespaces. Keep the pairing listener reachable.
 case "${TT_TEST_BLOCK:-none}" in
     none) ;;
-    direct|both)
-        ip netns exec tt-ab iptables -A INPUT -i tt-ab -p tcp --syn -j REJECT --reject-with tcp-reset
-        if [ "$TT_TEST_BLOCK" = both ]; then
+    direct|reverse|both)
+        if [ "$TT_TEST_BLOCK" != reverse ]; then
+            ip netns exec tt-ab iptables -A INPUT -i tt-ab -p tcp --syn -j REJECT --reject-with tcp-reset
+        fi
+        if [ "$TT_TEST_BLOCK" != direct ]; then
             ip netns exec tt-ir iptables -A INPUT -i tt-ir -p tcp --syn ! --dport 47321 -j REJECT --reject-with tcp-reset
         fi ;;
     *) exit 1 ;;
@@ -68,7 +70,7 @@ esac
 # Smoke checks UI; release QA measures steady-state payload without changing runtime defaults.
 seconds=1 omit=0
 case "${TT_TEST_BLOCK:-none}" in
-    direct|both) set -- "$@" --profiles tt-tcp,tt-reverse-tcp ;;
+    direct|reverse|both) set -- "$@" --profiles tt-tcp,tt-reverse-tcp ;;
 esac
 if [ "${TT_TEST_RELEASE:-0}" = 1 ]; then seconds=5 omit=1; fi
 run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 --output "$scratch/report.json" "$@" >"$scratch/abroad.log" 2>&1 || rc=$?
@@ -154,16 +156,16 @@ for side in ('iran', 'abroad'):
 print(f'Both UIs: one final table each, {checks} connection checks, {eligible} speed candidates')
 if sys.argv[3] != 'none':
     by_id = {r['profile']: r for r in rows}
-    direct, row = by_id['tt-tcp'], by_id['tt-reverse-tcp']
-    assert direct['connection']['direct']['status'] == 'failed' and direct['status'] == 'filtered', direct
-    assert direct['connection']['reverse']['status'] == 'not-applicable', direct
-    assert row['connection']['direct']['status'] == 'not-applicable', row
-    if sys.argv[3] == 'both':
-        assert row['connection']['reverse']['status'] == 'failed' and row['status'] == 'filtered' and not row['runs'], row
-    else:
-        assert row['connection']['reverse']['status'] == row['status'] == 'ok', row
-        assert row['speed_orientation'] == 'reverse', row
-        assert {u['direction'] for u in row['runs']} == {'up', 'down'} and all(u['bytes_received'] > 0 for u in row['runs']), row
-    print(f'{sys.argv[3]} blocked: {row["status"]}')
+    blocked = sys.argv[3]
+    for name, way, opposite in (('tt-tcp', 'direct', 'reverse'), ('tt-reverse-tcp', 'reverse', 'direct')):
+        row = by_id[name]
+        assert row['connection'][opposite]['status'] == 'not-applicable', row
+        if blocked in (way, 'both'):
+            assert row['connection'][way]['status'] == 'failed' and row['status'] == 'filtered' and not row['runs'], row
+        else:
+            assert row['connection'][way]['status'] == row['status'] == 'ok', row
+            assert row['speed_orientation'] == way, row
+            assert {u['direction'] for u in row['runs']} == {'up', 'down'} and all(u['bytes_received'] > 0 for u in row['runs']), row
+    print(f'{blocked} blocked: no fallback to opposite initiation; surviving profile carries traffic both ways')
 PY
 exit "${rc:-0}"
