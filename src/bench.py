@@ -192,7 +192,7 @@ OBJECTIVES = {
     'ultra-speed': dict(name='Ultra speed', description='Highest speed in either direction, then the other direction',
                         streams=16, seconds=4, rounds=1, mux=16, tick=20, window=4096, fec=0,
                         pad_max=32, quantum_size=65536, quantum_flush_ms=2),
-    'balance-speed': dict(name='Balance speed', description='Highest speed in the slower direction, then lowest p95 RTT',
+    'balance-speed': dict(name='Balance speed', description='Highest speed in either direction, then lowest p95 RTT',
                           streams=4, seconds=4, rounds=1, mux=8, tick=30, window=2048, fec=3,
                           pad_max=64, quantum_size=16384, quantum_flush_ms=1),
     'balance': dict(name='Balance', description='Most stable transfers, then lowest p95 RTT',
@@ -520,7 +520,7 @@ def rank_key(result, objective='balance-speed'):
     if not latency:
         return (0,)
     if objective == 'balance-speed':
-        return (1, other, -latency, fast)
+        return (1, fast, -latency)
     stability = metric('stability')
     if stability is None or not 0 < stability <= 1:
         return (0,)
@@ -2974,7 +2974,7 @@ def main():
                           'each reachable orientation is measured independently; parallel profiles share bandwidth',
                           'rtt=TCP connect plus verified random echo from remote backend, not ICMP ping',
                           'stability score: 10 × transfer completion × echo success / (1 + throughput CV); null if not tested',
-                          'Balance Speed ranks slower inter-host direction first, then p95 and faster direction; Foreign local exit is excluded'])
+                          'Balance Speed ranks fastest inter-host direction first, then lowest p95 RTT; Foreign local exit is excluded'])
         run_list = [p for p in PROFILES if p['id'] in selected]
         total = len(run_list)
         try:
