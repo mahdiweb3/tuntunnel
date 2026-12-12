@@ -2246,6 +2246,8 @@ def _run_benchmark_engine():
     os.environ['TE_SUBPROCESS'] = '1'
     try: sys.argv = ['tunnel-bench']; ns['main']()
     except (SystemExit, KeyboardInterrupt): pass
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f'Benchmark error: {exc}', file=sys.stderr)
     finally:
         sys.argv = old_argv
         if old_subprocess is None:

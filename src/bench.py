@@ -1474,9 +1474,9 @@ while True:
 class PairHandler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
-            self.request.settimeout(15)
+            self.request.settimeout(self.server.pair_timeout)
             tls = self.server.context.wrap_socket(self.request, server_side=True)
-            tls.settimeout(15)
+            tls.settimeout(self.server.pair_timeout)
             reader, writer = tls.makefile('rb'), tls.makefile('wb')
             auth = json.loads(reader.readline(1024))
             try: supplied = bytes.fromhex(auth.get('token', ''))
@@ -1523,7 +1523,8 @@ class PairServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, bind, port):
+    def __init__(self, bind, port, timeout=15):
+        self.pair_timeout = timeout
         if ':' in bind:
             self.address_family = socket.AF_INET6
         self.pair_lock = threading.Lock()
@@ -1558,8 +1559,11 @@ class PairServer(socketserver.ThreadingTCPServer):
         self.temp.cleanup()
 
 
-def run_pair_server(bind='0.0.0.0', port=47321):
-    server = PairServer(bind, port)
+def run_pair_server(bind='0.0.0.0', port=47321, timeout=15):
+    try:
+        server = PairServer(bind, port, timeout)
+    except OSError as exc:
+        raise RuntimeError(f'Pairing listener failed on {bind}:{port}: {exc}') from exc
     host, actual_port = server.server_address[:2]
     print(f'\n{B_LINE}')
     print(f'  {B_TITLE}◆ Iran Pairing Listener Ready{B_RST}')
@@ -1575,28 +1579,41 @@ def run_pair_server(bind='0.0.0.0', port=47321):
 
 
 class PairedNode:
-    def __init__(self, host, port, code, overrides=None):
+    def __init__(self, host, port, code, overrides=None, timeout=15):
         try: raw = base64.urlsafe_b64decode(code + '=' * (-len(code) % 4))
         except Exception as exc: raise ValueError('invalid pairing key format') from exc
         if len(raw) != 64: raise ValueError('invalid pairing key length')
         self.token, self.pin = raw[:32], raw[32:]
         self.target, self.overrides = 'Iran (paired TLS agent)', overrides or {}
         self.lock = threading.Lock()
-        sock = socket.create_connection((host, port), timeout=12)
+        endpoint = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+        except OSError as exc:
+            raise RuntimeError(f'Pairing TCP connection failed to {endpoint}: {exc}. Check listener, port and route.') from exc
         context = ssl.create_default_context(); context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        self.sock = context.wrap_socket(sock, server_hostname='tunnel-bench-pair')
-        self.sock.settimeout(15)
-        cert = self.sock.getpeercert(binary_form=True)
-        if not secrets.compare_digest(hashlib.sha256(cert).digest(), self.pin):
-            self.sock.close(); raise RuntimeError('pairing certificate pin mismatch')
-        self.reader, self.writer = self.sock.makefile('rb'), self.sock.makefile('wb')
-        reply = self._exchange(dict(op='pair', token=self.token.hex()))
-        if not reply.get('ok'):
-            self.reader.close(); self.writer.close(); self.sock.close()
-            raise RuntimeError(reply.get('error', 'pairing rejected'))
-        self.sock.settimeout(None)
-        try: self.root = self.call('root')
+        context.verify_mode = ssl.CERT_NONE  # Authenticate the peer by pin before sending the token.
+        try:
+            self.sock = context.wrap_socket(sock, server_hostname='tunnel-bench-pair')
+        except OSError as exc:
+            sock.close()
+            raise RuntimeError(f'Pairing TLS handshake failed to {endpoint}: {exc}. Check that the port serves TunTunnel TLS.') from exc
+        try:
+            cert = self.sock.getpeercert(binary_form=True)
+            if not cert or not secrets.compare_digest(hashlib.sha256(cert).digest(), self.pin):
+                raise RuntimeError('Pairing certificate pin mismatch. Copy the key from the current Iran listener.')
+            self.reader, self.writer = self.sock.makefile('rb'), self.sock.makefile('wb')
+            try:
+                reply = self._exchange(dict(op='pair', token=self.token.hex()))
+                if not isinstance(reply, dict) or reply.get('ok') is not True:
+                    raise RuntimeError('key rejected; use a fresh key from the current Iran listener')
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError(f'Pairing authentication failed: {exc}') from exc
+            try:
+                self.root = self.call('root')
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError(f'Pairing agent startup failed: {exc}') from exc
+            self.sock.settimeout(None)
         except BaseException:
             self.close()
             raise
@@ -1631,7 +1648,11 @@ class PairedNode:
         if not hasattr(self, 'sock') or self.sock.fileno() < 0: return
         try: self.sock.shutdown(socket.SHUT_RDWR)
         except OSError: pass
-        self.reader.close(); self.writer.close(); self.sock.close()
+        for name in ('reader', 'writer', 'sock'):
+            stream = getattr(self, name, None)
+            if stream is not None:
+                try: stream.close()
+                except OSError: pass
 
 
 class Node:
@@ -2693,10 +2714,12 @@ def benchmark_batches(tasks, size, pause=8):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--role', choices=('iran', 'abroad'), help='Host role; omit for interactive choice')
-    parser.add_argument('--iran-host', help='Iran server public IP/DNS (abroad role only; no SSH)')
+    parser.add_argument('--iran-host', help='Iran pairing IP/DNS (abroad role only)')
+    parser.add_argument('--iran-ssh', help='Use an authenticated SSH alias/user@host instead of TLS pairing (abroad role only)')
     parser.add_argument('--pair-key', help='One-use pairing key from Iran server (prompted if omitted)')
     parser.add_argument('--pair-bind', default='0.0.0.0', help='Iran listener bind address')
     parser.add_argument('--pair-port', type=int, default=47321, help='one-use pairing port; allow TCP from abroad host')
+    parser.add_argument('--pair-timeout', type=int, default=15, help='Pairing TCP, TLS and authentication timeout in seconds (both hosts)')
     parser.add_argument('--a-ip', help='Explicit selected source IP on Iran')
     parser.add_argument('--b-ip', help='Explicit selected source IP on abroad server')
     parser.add_argument('--inventory', action='store_true', help='List networks only; no traffic/processes')
@@ -2730,7 +2753,8 @@ def main():
             sys.stdin = open('/dev/tty', 'r')
         except OSError:
             pass
-    if opts.role is None:
+    interactive = opts.role is None
+    if interactive:
         print(f'\n{B_LINE}')
         print(f'  {B_TITLE}◆ Find Best Tunnel Method (Auto-Benchmark All Transports){B_RST}')
         print(B_LINE)
@@ -2750,20 +2774,38 @@ def main():
             if role in ('2', 'abroad', 'foreign'):
                 opts.role = 'abroad'; break
             print(f'  {B_ERR}Invalid value: choose 1 (Iran), 2 (Abroad), or 0 (Back).{B_RST}')
+    if interactive:
+        try:
+            if opts.role == 'abroad':
+                opts.iran_ssh = input('Iran SSH alias/user@host (Enter for TLS pairing): ').strip() or None
+            if not opts.iran_ssh:
+                opts.pair_port = int(input(f'Pairing TCP port [{opts.pair_port}]: ').strip() or opts.pair_port)
+                opts.pair_timeout = int(input(f'Pairing timeout seconds [{opts.pair_timeout}]: ').strip() or opts.pair_timeout)
+        except EOFError:
+            return 0
+        except ValueError:
+            parser.error('Pairing port and timeout must be integers')
     if not 1 <= opts.pair_port <= 65535:
         parser.error('--pair-port must be between 1 and 65535')
+    if not 1 <= opts.pair_timeout <= 300:
+        parser.error('--pair-timeout must be between 1 and 300')
     if opts.role == 'iran':
-        if opts.a_ip or opts.b_ip or opts.yes or opts.inventory:
+        if opts.a_ip or opts.b_ip or opts.yes or opts.inventory or opts.iran_ssh:
             parser.error('Iran role only starts the one-use paired agent; choose networks on abroad server')
-        return run_pair_server(opts.pair_bind, opts.pair_port)
-    iran_host = opts.iran_host or input(f'  {B_TITLE}Iran server IP/DNS (0 to go back):{B_RST} ').strip()
-    if iran_host.lower() in ('0', 'b', 'back'):
-        return 0
-    if not iran_host or any(c.isspace() for c in iran_host):
-        parser.error('valid --iran-host is required')
-    pair_key = (opts.pair_key or input(f'  {B_TITLE}One-use key from Iran (0 to go back):{B_RST} ')).strip()
-    if pair_key.lower() in ('0', 'b', 'back'):
-        return 0
+        return run_pair_server(opts.pair_bind, opts.pair_port, opts.pair_timeout)
+    if opts.iran_ssh:
+        if opts.iran_host or opts.pair_key or opts.iran_ssh == 'local':
+            parser.error('--iran-ssh requires a remote SSH target and cannot be combined with --iran-host or --pair-key')
+        iran_host = opts.iran_ssh
+    else:
+        iran_host = opts.iran_host or input(f'  {B_TITLE}Iran server IP/DNS (0 to go back):{B_RST} ').strip()
+        if iran_host.lower() in ('0', 'b', 'back'):
+            return 0
+        if not iran_host or any(c.isspace() for c in iran_host):
+            parser.error('valid --iran-host is required')
+        pair_key = (opts.pair_key or input(f'  {B_TITLE}One-use key from Iran (0 to go back):{B_RST} ')).strip()
+        if pair_key.lower() in ('0', 'b', 'back'):
+            return 0
     for flag, value, low, high in [('--seconds', opts.seconds, 1, 600), ('--rounds', opts.rounds, 1, 20),
                                    ('--streams', opts.streams, 1, 128), ('--pool', opts.pool, 1, 256),
                                    ('--omit', opts.omit, 0, 30), ('--start-timeout', opts.start_timeout, 1, 120),
@@ -2785,8 +2827,9 @@ def main():
         parser.error('unknown profiles: ' + ', '.join(sorted(unknown)))
     nodes = []
     try:
-        a = PairedNode(iran_host, opts.pair_port, pair_key,
-                       {t: getattr(opts, 'a_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
+        overrides = {t: getattr(opts, 'a_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')}
+        a = (Node(iran_host, overrides) if opts.iran_ssh else
+             PairedNode(iran_host, opts.pair_port, pair_key, overrides, timeout=opts.pair_timeout))
         nodes.append(a)
         b = Node('local', {t: getattr(opts, 'b_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
         nodes.append(b)
