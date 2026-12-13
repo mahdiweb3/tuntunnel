@@ -1482,8 +1482,8 @@ class PairHandler(socketserver.StreamRequestHandler):
             tls.settimeout(self.server.pair_timeout)
             reader, writer = tls.makefile('rb'), tls.makefile('wb')
             auth = json.loads(reader.readline(1024))
-            try: supplied = bytes.fromhex(auth.get('token', ''))
-            except (TypeError, ValueError): supplied = b''
+            try: supplied = bytes.fromhex(auth['token']) if isinstance(auth, dict) and auth.get('op') == 'pair' else b''
+            except (KeyError, TypeError, ValueError): supplied = b''
             with self.server.pair_lock:
                 accepted = (not self.server.consumed and
                             secrets.compare_digest(supplied, self.server.token))
@@ -1585,7 +1585,8 @@ class PairTransportError(RuntimeError):
     """TCP or TLS transport failed before peer authentication."""
 
 
-PAIR_CARRIERS = ('reality', 'stealth', 'udp', 'xhttp', 'http')
+PAIR_CARRIERS = ('reality', 'stealth', 'udp', 'xhttp', 'http', 'ws', 'tcpraw', 'paqet')
+PAIR_ENDPOINT_FORMAT = f"({'|'.join(PAIR_CARRIERS)})=HOST:PORT"
 
 
 def pair_endpoint(value):
@@ -1594,7 +1595,7 @@ def pair_endpoint(value):
     if (not sep or kind not in PAIR_CARRIERS or not colon or not host or
             any(c.isspace() for c in host) or not re.fullmatch(r'[0-9]{1,5}', port) or
             not 1 <= int(port) <= 65535):
-        raise argparse.ArgumentTypeError('expected (reality|stealth|udp|xhttp|http)=HOST:PORT')
+        raise argparse.ArgumentTypeError(f'expected {PAIR_ENDPOINT_FORMAT}')
     if host.startswith('[') and host.endswith(']'):
         host = host[1:-1]
     if not host or any(c in host for c in '[]/=@'):
@@ -1619,6 +1620,8 @@ def pair_connect(host, port, key, overrides, timeout, fallbacks):
 
 class PairedNode:
     def __init__(self, host, port, code, overrides=None, timeout=15):
+        if not re.fullmatch(r'[A-Za-z0-9_-]+={0,2}', code):
+            raise ValueError('invalid pairing key format')
         try: raw = base64.urlsafe_b64decode(code + '=' * (-len(code) % 4))
         except Exception as exc: raise ValueError('invalid pairing key format') from exc
         if len(raw) != 64: raise ValueError('invalid pairing key length')
@@ -2812,7 +2815,7 @@ def main():
     parser.add_argument('--iran-host', help='Iran pairing IP/DNS (abroad role only)')
     parser.add_argument('--iran-ssh', help='Use an authenticated SSH alias/user@host instead of TLS pairing (abroad role only)')
     parser.add_argument('--pair-via', type=pair_endpoint, action='append', default=[],
-                        help='Fallback carrier ingress for pinned TLS: (reality|stealth|udp|xhttp|http)=HOST:PORT; repeatable')
+                        help=f'Preconfigured TCP stream ingress for pinned TLS: {PAIR_ENDPOINT_FORMAT}; repeatable')
     parser.add_argument('--pair-key', help='One-use pairing key from Iran server (prompted if omitted)')
     parser.add_argument('--pair-bind', default='0.0.0.0', help='Iran listener bind address')
     parser.add_argument('--pair-port', type=int, default=47321, help='one-use pairing port; allow TCP from abroad host')
@@ -2879,7 +2882,7 @@ def main():
                 opts.pair_port = int(input(f'Pairing TCP port [{opts.pair_port}]: ').strip() or opts.pair_port)
                 opts.pair_timeout = int(input(f'Pairing timeout seconds [{opts.pair_timeout}]: ').strip() or opts.pair_timeout)
                 if opts.role == 'abroad':
-                    paths = input('Optional fallback carrier endpoints (type=host:port, comma-separated): ').strip()
+                    paths = input(f'Optional preconfigured TCP ingresses ({PAIR_ENDPOINT_FORMAT}, comma-separated): ').strip()
                     opts.pair_via = [pair_endpoint(path.strip()) for path in paths.split(',')] if paths else []
         except EOFError:
             return 0

@@ -37,6 +37,18 @@ server = bench.PairServer('127.0.0.1', 0, timeout=3)
 thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 try:
+    try:
+        bench.PairedNode('127.0.0.1', server.server_address[1], '!!!!' + server.code, timeout=3)
+    except ValueError as exc:
+        assert 'invalid pairing key format' in str(exc), exc
+    else:
+        raise AssertionError('malformed key encoding accepted')
+    context = bench.ssl._create_unverified_context()  # Local fixture only.
+    with context.wrap_socket(socket.create_connection(server.server_address), server_hostname='localhost') as conn:
+        conn.settimeout(3)
+        conn.sendall(b'[]\n')
+        with conn.makefile('rb') as reply:
+            assert reply.readline() == b'{"ok": false, "error": "invalid pairing key"}\n', 'malformed authentication did not receive a rejection'
     raw = bench.base64.urlsafe_b64decode(server.code + '==')
     wrong = bench.base64.urlsafe_b64encode(bytes(x ^ 255 for x in raw[:32]) + raw[32:]).decode().rstrip('=')
     try:
@@ -57,13 +69,13 @@ try:
         # Real closed TCP endpoints exercise the configured attempt order;
         # the last endpoint is pinned TLS, not an engine provisioning test.
         last = cmd.index('--pair-via')
-        cmd[last:] = ['--inventory', '--pair-via', f'http=127.0.0.1:{server.server_address[1]}']
-        for kind in ('xhttp', 'udp', 'stealth', 'reality', 'reality'):
+        cmd[last:] = ['--inventory', '--pair-via', f'paqet=127.0.0.1:{server.server_address[1]}']
+        for kind in ('tcpraw', 'xhttp', 'ws', 'udp', 'stealth', 'http', 'reality', 'reality'):
             cmd += ['--pair-via', f'{kind}=127.0.0.1:{failed_port}']
         attempt = subprocess.run(cmd, input=server.code + '\n', capture_output=True, text=True, timeout=15)
-        assert attempt.returncode == 0 and 'Pairing connected via http' in attempt.stdout, attempt.stderr
+        assert attempt.returncode == 0 and 'Pairing connected via paqet' in attempt.stdout, attempt.stderr
         order = [line.rsplit('trying ', 1)[-1] for line in attempt.stderr.splitlines() if '; trying ' in line]
-        assert order == ['reality', 'reality', 'stealth', 'udp', 'xhttp', 'http'], order
+        assert order == ['reality', 'reality', 'stealth', 'udp', 'xhttp', 'http', 'ws', 'tcpraw', 'paqet'], order
     assert server.consumed
 finally:
     server.shutdown()
