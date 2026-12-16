@@ -2145,7 +2145,79 @@ def prompt(label, default=None, validator=None, allow_back=True, *, zero_is_valu
         return raw
 
 
+def compact_transport(key):
+    aliases = {'gost':'G', 'relay':'L', 'reverse':'R', 'direct':'D', 'rathole':'RH',
+               'kariz':'KZ', 'hysteria2':'Hy2', 'reality':'Re', 'vless':'VL', 'shadowtls':'ST',
+               'httpupgrade':'Up', 'faketcp':'FT', 'pango':'P', 'xhttp':'XH', 'native':'N',
+               'httpsmux':'HSM', 'httpmux':'HM', 'wssmux':'WSM', 'quantum':'Q', 'tcpmux':'TM',
+               'mkcp':'MK', 'chacha':'Cha', 'stealth':'St', 'tcpraw':'Raw', 'split':'Split', 'yamux':'Ya', 'h2mux':'H2M', 'xray':'XR', 'tt':'TT'}
+    return ''.join(aliases.get(part, part) for part in key.split('-'))
+
+
+def transport_grid(keys, default, allow_link):
+    page = 0
+    invalid = False
+    preview = ''
+    while True:
+        width, height = shutil.get_terminal_size()
+        rows = max(1, height - 2)
+        cols = (len(keys) + rows - 1) // rows
+        digits = len(str(len(keys)))
+        names = keys
+        if (max(map(len, keys)) + digits + 2) * cols > width:
+            names = [compact_transport(k) for k in keys]
+        cols = min(cols, max(1, width // (max(map(len, names)) + digits + 2)))
+        size = rows * cols
+        pages = (len(keys) + size - 1) // size
+        page %= pages
+        start = page * size
+        stop = min(start + size, len(keys))
+        rows = (stop - start + cols - 1) // cols
+        cell = width // cols - digits - 2
+        header = f'Transports ({len(keys)}) | 0 Back'
+        if pages > 1:
+            header += f' | {page+1}/{pages} n/p'
+        if allow_link:
+            header += ' | Paste link'
+        header += ' | ?# Name'
+        if sys.stdout.isatty():
+            print('\033[2J\033[H', end='')
+        print(f'{B_BRIGHT}{header[:width-1]}{C_RST}')
+        for row in range(rows):
+            cells = []
+            for i in range(start + row, stop, rows):
+                name = keys[i] if len(keys[i]) <= cell else names[i]
+                cells.append(f'{B_CYAN}{i+1:>{digits}}{C_RST} {name:<{cell}}')
+            print(' '.join(cells).rstrip())
+        hint = 'Invalid. ' if invalid else preview
+        hint += f'Select [{default}]: ' if default else 'Select: '
+        try:
+            raw = input(hint[:max(1, width-6)]).strip() or str(default or '')
+        except EOFError:
+            raise Back()
+        low = raw.lower()
+        if low in ('0', 'b', 'back', 'exit', 'q', 'quit'):
+            raise Back()
+        clean = raw.strip("'\"")
+        if allow_link and clean.startswith(('tuntunnel://', 'TE1:')):
+            return ('__link__', clean)
+        preview = ''
+        if low.startswith('?') and low[1:].isdecimal() and len(low) <= digits + 1 and 1 <= int(low[1:]) <= len(keys):
+            preview = keys[int(low[1:])-1] + ' | '
+            invalid = False
+            continue
+        if low in keys:
+            return low
+        if low.isdecimal() and len(low) <= digits and 1 <= int(low) <= len(keys):
+            return keys[int(low)-1]
+        invalid = not (pages > 1 and low in ('n', 'p'))
+        if not invalid:
+            page += 1 if low == 'n' else -1
+
+
 def choose(title, options, default=None, allow_back=True, exit_label='Back', allow_link=False):
+    if title.startswith('Select Transport Method') and options:
+        return transport_grid([k for k, _ in options], default, allow_link)
     print(f'\n{B_LINE}')
     print(f'  {B_BRIGHT}◆ {title}{C_RST}')
     print(B_LINE)
