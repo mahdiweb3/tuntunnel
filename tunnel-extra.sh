@@ -3245,7 +3245,7 @@ def edit_tunnel(name, args=None):
             if non_native and cur_net != 'udp':
                 e_opts.append(('pp', f"Proxy Protocol ({d.get('proxy_protocol', 'off')})"))
             if non_native:
-                e_opts.append(('restart_hours', f"Auto-Restart ({int(d.get('restart_hours') or 0)}h; 0 = off)"))
+                e_opts.append(('restart_hours', f"Auto-Restart ({int(d.get('restart_hours') or 0)}h)"))
             e_opts.append(('save', 'Save & Apply Changes' + (' *' if d != original else '')))
             try:
                 field = choose(f"Edit Tunnel: {name}", e_opts, exit_label='Cancel')
@@ -3532,7 +3532,7 @@ def single_tunnel_menu(tname):
                 ('restart', 'Restart Service'),
             ]
             if PROFILES[d['profile']]['engine'] != 'native':
-                opts.append(('auto_restart', f"Auto-Restart ({d.get('restart_hours', 0)}h; 0 = off)"))
+                opts.append(('auto_restart', f"Auto-Restart ({d.get('restart_hours', 0)}h)"))
             opts += [
                 ('logs', 'Logs (last 80 lines)'),
                 ('delete', 'Delete Tunnel'),
