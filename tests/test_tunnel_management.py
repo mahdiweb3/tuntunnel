@@ -235,7 +235,8 @@ def test_all_interactive_menus():
 
     cfg_created = []
     with patch.object(cli, 'create', side_effect=lambda ns: cfg_created.append(ns)):
-        run_inputs(cli.configure_tunnel_wizard, ['1', '2', 'tt-tcp', 'mygre', '192.0.2.1', '192.0.2.2', '30443', '1', '443=443', '2', '10.10.0.0/30', '100', '1', '4'])
+        direct = [k for k in cli.CREATE_PROFILES if cli.profile_direction(k) == 'direct']
+        run_inputs(cli.configure_tunnel_wizard, ['1', '2', str(direct.index('tt-tcp') + 1), 'mygre', '192.0.2.1', '192.0.2.2', '30443', '1', '443=443', '2', '10.10.0.0/30', '100', '1', '4'])
     assert len(cfg_created) == 1 and cfg_created[0].profile == 'tt-tcp' and cfg_created[0].carrier == 'gre' and cfg_created[0].restart_hours == 4
 
     def missing_engine(action, **kw):

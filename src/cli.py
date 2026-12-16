@@ -2155,12 +2155,13 @@ def compact_transport(key):
 
 
 def transport_grid(keys, default, allow_link):
+    current = keys.index(default) + 1 if default in keys else None
     page = 0
     invalid = False
     preview = ''
     while True:
         width, height = shutil.get_terminal_size()
-        rows = max(1, height - 2)
+        rows = max(1, height - 3)
         cols = (len(keys) + rows - 1) // rows
         digits = len(str(len(keys)))
         names = keys
@@ -2174,7 +2175,7 @@ def transport_grid(keys, default, allow_link):
         stop = min(start + size, len(keys))
         rows = (stop - start + cols - 1) // cols
         cell = width // cols - digits - 2
-        header = f'Transports ({len(keys)}) | 0 Back'
+        header = f'Transports ({len(keys)})'
         if pages > 1:
             header += f' | {page+1}/{pages} n/p'
         if allow_link:
@@ -2189,10 +2190,12 @@ def transport_grid(keys, default, allow_link):
                 name = keys[i] if len(keys[i]) <= cell else names[i]
                 cells.append(f'{B_CYAN}{i+1:>{digits}}{C_RST} {name:<{cell}}')
             print(' '.join(cells).rstrip())
+        footer = '[0] Back' + (f' | Current: [{current}]' if current else '')
+        print(f'{C_RED}{footer[:width-1]}{C_RST}')
         hint = 'Invalid. ' if invalid else preview
-        hint += f'Select [{default}]: ' if default else 'Select: '
+        hint += f'Enter number (1-{len(keys)}): '
         try:
-            raw = input(hint[:max(1, width-6)]).strip() or str(default or '')
+            raw = input(hint[:max(1, width-6)]).strip()
         except EOFError:
             raise Back()
         low = raw.lower()
@@ -2206,8 +2209,6 @@ def transport_grid(keys, default, allow_link):
             preview = keys[int(low[1:])-1] + ' | '
             invalid = False
             continue
-        if low in keys:
-            return low
         if low.isdecimal() and len(low) <= digits and 1 <= int(low) <= len(keys):
             return keys[int(low)-1]
         invalid = not (pages > 1 and low in ('n', 'p'))

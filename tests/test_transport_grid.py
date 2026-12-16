@@ -20,6 +20,15 @@ def check(app):
             assert len(set(name for _,name in cells)) == len(keys)
             if w == 180:
                 assert all(keys[int(i)-1] == name for i,name in cells)
+    with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=[keys[0], '', '2', '0']):
+        assert app.transport_grid(keys, keys[0], False) == keys[1]
+        try:
+            app.transport_grid(keys, None, False)
+        except app.Back:
+            pass
+        else:
+            raise AssertionError('missing Back')
+        assert '[0] Back' in out.getvalue()
     print('PASS transport grid', len(keys))
 
 if __name__ == '__main__':
