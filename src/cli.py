@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.2.1.1'
+VERSION = '3.5.1.0'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -63,6 +63,29 @@ BANNER = (
     f'{B_ICE}  /_/  \\__,_/_/ /_/ /_/  \\__,_/_/ /_/_/ /_/\\___/_/   {C_RST}\n\n'
     f'  {B_SOFT}Multi-Core Tunnel & Transport Benchmark Tool •{C_RST} {B_BRIGHT}v{VERSION}{C_RST}'
 )
+
+
+class MainMenu(Exception):
+    pass
+
+
+def menu_input(label):
+    value = input(label)
+    if value.strip() == '00':
+        raise MainMenu()
+    return value
+
+
+def menu_width():
+    return max(24, min(86, shutil.get_terminal_size().columns - 1))
+
+
+def divider(title=''):
+    width = menu_width()
+    if len(title) + 6 > width:
+        title = title.split(' (', 1)[0].split(' — ', 1)[0]
+    label = f'  ◆ {title}  ' if title else ''
+    print(f'{B_BRIGHT}{label}{B_MAIN}{"─" * (width - len(label))}{C_RST}')
 
 
 class Back(Exception):
@@ -526,6 +549,8 @@ def validate(d):
 
 
 def encode_code(d):
+    d = dict(d)
+    d.pop('local_bbr3', None)
     validate(d)
     raw = json.dumps(d, separators=(',', ':'), sort_keys=True).encode()
     return 'TE1:' + base64.urlsafe_b64encode(raw).decode().rstrip('=')
@@ -550,6 +575,7 @@ def decode_code(code):
         raise ValueError('Connection code is corrupted or invalid.') from exc
     if not isinstance(data, dict):
         raise ValueError('Connection settings must be an object.')
+    data.pop('local_bbr3', None)
     if 'direction' not in data:
         data['direction'] = profile_direction(data.get('profile'))
     if 'adapter_port' not in data:
@@ -667,6 +693,10 @@ def make_config(d, role, directory):
     validate(d)
     side_for(d, role)
     directory = Path(directory)
+    want_cc = d.get('local_bbr3') and bbr_eligible(d)
+    cc = bbr3_name() if want_cc else None
+    if want_cc and not cc:
+        raise ValueError('BBRv3 not verified on this kernel. Restore engine default in Optimize.')
     p = PROFILES[d['profile']]
     iran, abroad = addresses(d)
     direction = direction_for(d)
@@ -758,6 +788,8 @@ def make_config(d, role, directory):
         real = p['transport'].startswith('reality-')
         net = p['transport'].split('-', 1)[1] if real else p['transport']
         stream = dict(network=net, security='reality' if real else 'none' if kcp else 'tls')
+        if cc:
+            stream['sockopt'] = dict(tcpCongestion=cc)
         if real:
             host = camouflage(d).rpartition(':')[0]
             priv, pub, sid = reality_keys(d['secret'])
@@ -969,7 +1001,7 @@ def make_config(d, role, directory):
                             pool=pool, token=token, maps=maps, **pp_kw)
             return dict(peer=endpoint(remote, d['port']), connect=True, mode=direction, transport=tr,
                         cdn=d['cdn'], ws_path=ws_path, pool=pool, token=token, maps=maps, **pp_kw)
-        extra_kw = {}
+        extra_kw = {'congestion': cc} if cc else {}
         if tr in ('httpmux', 'httpsmux'):
             extra_kw.update(
                 mimic_domain=d.get('mimic_domain', 'www.cloudflare.com'),
@@ -1257,6 +1289,8 @@ def config_bundle(d, role, directory):
 
 
 def device(d):
+    if d['carrier'] in PRIVATE_KINDS:
+        return 'tn-' + hashlib.sha256(d['name'].encode()).hexdigest()[:12]
     if d['carrier'] == 'gretap':
         return 'gt-' + hashlib.sha256(d['name'].encode()).hexdigest()[:12]
     if d['carrier'] == 'wg':
@@ -1402,7 +1436,7 @@ def _link_action(d, role, up):
                      '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
 
 
-def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_split_xhttp=False, require_extra=False):
+def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_split_xhttp=False, require_extra=False, require_cc=False):
     """tuntunnel-core: local build first, else the checksummed asset of this tuntunnel release."""
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
     if not arch:
@@ -1410,11 +1444,11 @@ def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_
     flags = [flag for required, flag in ((require_cdn, '-cdn-support'), (require_udp, '-udp-support'),
                                          (require_pp, '-proxy-protocol-support'),
                                          (require_split_xhttp, '-split-xhttp-support'),
-                                         (require_extra, '-extra-transports-support')) if required]
+                                         (require_extra, '-extra-transports-support'), (require_cc, '-socket-cc-support')) if required]
     def supported(path):
         return path.is_file() and os.access(path, os.X_OK) and all(
             run([str(path), flag], check=False, timeout=5).returncode == 0 for flag in flags)
-    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '') + ('-ext' if require_extra else '')
+    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '') + ('-ext' if require_extra else '') + ('-cc' if require_cc else '')
     target = BIN / f'tuntunnel-core-{VERSION}{suffix}'
     for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
                  _self_path().parent / '.tools' / 'tuntunnel-core', target,
@@ -1661,7 +1695,7 @@ def stage_bundle(d, role, directory):
     primary = None
     for item in config_bundle(d, role, directory):
         if item['engine'] == 'tuntunnel-core':
-            binary = core_binary(require_cdn=bool(d.get('cdn')),
+            binary = core_binary(require_cdn=bool(d.get('cdn')), require_cc=bool(item['config'].get('congestion')),
                                  require_udp=any(m.get('network') in ('udp', 'both') for m in item['config'].get('maps', [])),
                                  require_pp=item['config'].get('proxy_protocol', 'off') in ('v1', 'v2'),
                                  require_split_xhttp=item['config'].get('mode') in ('split-xhttp-iran', 'split-xhttp-exit'),
@@ -1782,10 +1816,33 @@ def install(d, role, staged, binary):
             raise
 
 
+def go_memory_policy(d, live_mib=0):
+    # Soft GC target per process, not a hard cgroup cap. Leave room above the live heap.
+    if PROFILES[d['profile']]['engine'] == 'native':
+        return ''
+    count = max(1, sum(PROFILES.get(t.get('profile'), {}).get('engine') != 'native' for t in all_tunnels()))
+    total = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') >> 20
+    budget = min(384, max(128, total // (4 * count)))
+    return f'Environment=GOMEMLIMIT={max(budget, (live_mib * 3 + 1) // 2)}MiB'
+
+
+def live_heap_mib(folder, role):
+    path = folder / f'{role}.metrics.json'
+    try:
+        if 0 <= time.time() - path.stat().st_mtime < 60:
+            size = int(json.loads(path.read_text())['runtime']['heap_bytes'])
+            if 0 < size <= os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'):
+                return (size + (1 << 20) - 1) >> 20
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return 0
+
+
 def _install(d, role, staged, binary):
     root_required()
     install_manager()
     folder = ROOT / 'tunnels' / d['name']
+    heap = live_heap_mib(folder, role)
     if folder.exists():
         shutil.rmtree(folder)
     folder.parent.mkdir(parents=True, exist_ok=True)
@@ -1875,8 +1932,7 @@ ExecStart={command}
 Restart=always
 RestartSec=2
 {f"RuntimeMaxSec={int(d['restart_hours'])}h" + chr(10) if int(d.get('restart_hours') or 0) > 0 else ""}LimitNOFILE=1048576
-# ponytail: soft GC target for Go engines (ignored by Rust ones); stops idle heap creep without hard OOM kills.
-Environment=GOMEMLIMIT=384MiB
+{go_memory_policy(d, heap)}
 NoNewPrivileges=true
 PrivateTmp=true
 {hardening}
@@ -1901,7 +1957,7 @@ ExecStart={acommand}
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
-Environment=GOMEMLIMIT=256MiB
+{go_memory_policy(d)}
 NoNewPrivileges=true
 PrivateTmp=true
 
@@ -1941,6 +1997,8 @@ def show(d, role, status='active', *, include_link=True):
         print(f"Client link: tuntunnel share {d['name']} <CLIENT_UUID>")
     for m in d['maps']:
         print(f"Forward: {d['entry_bind']}:{m['entry']} -> {d['target']}:{m['target']} ({m['network']})")
+    if d.get('local_bbr3'):
+        print('Local TCP policy: BBRv3 requested' + ('' if bbr3_name() else ' (kernel support not verified)'))
     print(f'Service: {unit_name(d["name"])} ({status})')
     if not include_link:
         return
@@ -1960,7 +2018,10 @@ def restart_interval(value):
 def confirm_install(yes):
     if yes:
         return
-    answer = input('Install and start systemd service now? [y/N]: ').strip().lower()
+    try:
+        answer = menu_input('Install and start systemd service now? [y/N]  [00] Main Menu: ').strip().lower()
+    except EOFError:
+        answer = 'n'
     if answer not in ('y', 'yes'):
         raise RuntimeError('Cancelled by user.')
 
@@ -2111,24 +2172,29 @@ def show_system_header():
     items = all_tunnels()
     active_cnt = sum(1 for d in items if subprocess.run(['systemctl', 'is-active', unit_name(d['name'])], capture_output=True, text=True, check=False).stdout.strip() == 'active')
     priv_str = ', '.join(priv_ips[:2]) if priv_ips else '-'
-    print(f'\n{BANNER}')
-    print(B_LINE)
-    print(f'  {B_SOFT}Host     :{C_RST} {C_WHITE}{host}{C_RST}  {C_DIM}({distro} • linux/{arch}){C_RST}')
-    print(f'  {B_SOFT}Network  :{C_RST} {B_BRIGHT}IPv4:{C_RST} {pub_v4} {B_MAIN}|{C_RST} {B_BRIGHT}Private:{C_RST} {priv_str}')
-    print(f'  {B_SOFT}Status   :{C_RST} {B_BRIGHT}Cores:{C_RST} {" ".join(cores)} {B_MAIN}|{C_RST} {B_BRIGHT}Active Tunnels:{C_RST} {C_GREEN if active_cnt else C_WHITE}{active_cnt}/{len(items)}{C_RST}')
-    print(B_LINE)
+    width = menu_width()
+    if width >= 59 and shutil.get_terminal_size().lines >= 23:
+        print(BANNER.rstrip().replace('\n\n', '\n'))
+    else:
+        print(f'{B_BRIGHT}  TunTunnel  {B_SOFT}v{VERSION}{C_RST}')
+    divider()
+    def info(key, value, extra):
+        pad = width - 13 - len(re.sub(r'\033\[[0-9;]*m', '', value + extra))
+        print(f'  {B_SOFT}{key:<9}{C_RST}{value}', end='')
+        print((' ' * (pad + 2) if pad >= 0 else '\n           ') + extra)
+    info('Host', f'{C_WHITE}{host}{C_RST}', f'{C_DIM}{distro} • linux/{arch}{C_RST}')
+    info('Network', f'{B_BRIGHT}IPv4{C_RST} {pub_v4}', f'{B_BRIGHT}Private{C_RST} {priv_str}')
+    info('Cores', '  '.join(cores), f'Active tunnels  {C_GREEN if active_cnt else C_WHITE}{active_cnt}/{len(items)}{C_RST}')
+    return len(items)
 
 
 def prompt(label, default=None, validator=None, allow_back=True, *, zero_is_value=False):
     suffix = f' {B_SOFT}[{default}]{C_RST}' if default not in (None, '') else ''
     while True:
         try:
-            raw = input(f'  {B_BRIGHT}• {label}{C_RST}{suffix}{B_BRIGHT}:{C_RST} ').strip()
+            raw = menu_input(f'  {B_BRIGHT}• {label}{C_RST}{suffix}{B_BRIGHT}:{C_RST} ').strip()
         except EOFError:
-            if default not in (None, ''):
-                raw = str(default)
-            else:
-                raise Back()
+            raise Back()
         if allow_back and (raw.lower() in ('b', 'back') or (raw == '0' and not zero_is_value)):
             raise Back()
         if not raw and default not in (None, ''):
@@ -2190,12 +2256,12 @@ def transport_grid(keys, default, allow_link):
                 name = keys[i] if len(keys[i]) <= cell else names[i]
                 cells.append(f'{B_CYAN}{i+1:>{digits}}{C_RST} {name:<{cell}}')
             print(' '.join(cells).rstrip())
-        footer = '[0] Back' + (f' | Current: [{current}]' if current else '')
+        footer = '[0] Back  [00] Main Menu' + (f' | Current: [{current}]' if current else '')
         print(f'{C_RED}{footer[:width-1]}{C_RST}')
         hint = 'Invalid. ' if invalid else preview
         hint += f'Enter number (1-{len(keys)}): '
         try:
-            raw = input(hint[:max(1, width-6)]).strip()
+            raw = menu_input(hint[:max(1, width-6)]).strip()
         except EOFError:
             raise Back()
         low = raw.lower()
@@ -2219,21 +2285,37 @@ def transport_grid(keys, default, allow_link):
 def choose(title, options, default=None, allow_back=True, exit_label='Back', allow_link=False):
     if title.startswith('Select Transport Method') and options:
         return transport_grid([k for k, _ in options], default, allow_link)
-    print(f'\n{B_LINE}')
-    print(f'  {B_BRIGHT}◆ {title}{C_RST}')
-    print(B_LINE)
-    for idx, (_, text) in enumerate(options, 1):
-        print(f'  {B_BRIGHT}[{idx}]{C_RST} {B_CYAN}•{C_RST} {C_WHITE}{text}{C_RST}')
+    width = menu_width()
+    if title != 'Main Menu':
+        print()
+    divider(title)
+    digits = len(str(len(options)))
+    rows = []
+    for idx, (key, text) in enumerate(options, 1):
+        if width < 58 and title in ('Main Menu', 'Manage Tunnels') and key != 'update':
+            if len(re.sub(r'\033\[[0-9;]*m', '', text)) + digits + 7 > width:
+                text = text.split(' (', 1)[0].split(B_SOFT, 1)[0].rstrip()
+        label = f'[{idx}]'.ljust(digits + 2)
+        rows.append(f'  {B_BRIGHT}{label}{C_RST} {B_CYAN}•{C_RST} {C_WHITE}{text}{C_RST}')
+    if title == 'Private Network Management' and width >= 76:
+        for left, right in zip(rows[::2], rows[1::2]):
+            size = len(re.sub(r'\033\[[0-9;]*m', '', left))
+            print(left + ' ' * max(1, width // 2 - size) + right)
+        if len(rows) % 2:
+            print(rows[-1])
+    else:
+        print(*rows, sep='\n')
+    divider()
     if allow_back:
-        print(f'\n  {C_RED}[0]{C_RST} {B_CYAN}•{C_RST} \033[38;5;252m{exit_label}{C_RST}')
-    print(B_LINE)
+        home = '' if title == 'Main Menu' else f'    {B_CYAN}[00]{C_RST} Main Menu'
+        print(f'  {C_RED}[0]{C_RST} {B_CYAN}•{C_RST} \033[38;5;252m{exit_label}{C_RST}{home}')
     valid_keys = {str(i): k for i, (k, _) in enumerate(options, 1)}
     for k, _ in options:
         valid_keys.setdefault(str(k).lower(), k)
     suffix = f' {B_SOFT}[{default}]{C_RST}' if default not in (None, '') else ''
     while True:
         try:
-            raw = input(f'  {B_BRIGHT}Select an option{C_RST}{suffix}{B_BRIGHT}:{C_RST} ').strip()
+            raw = menu_input(f'  {B_BRIGHT}Select an option{C_RST}{suffix}{B_BRIGHT}:{C_RST} ').strip()
         except EOFError:
             raise Back()
         if not raw and default not in (None, ''):
@@ -2313,7 +2395,7 @@ def saved_benchmarks(limit=3, directory=None):
 
 def _run_benchmark_engine():
     src = zlib.decompress(base64.b64decode(BENCH_ZLIB_B64)).decode()
-    ns = {'__name__': '__bench__', '__file__': str(SELF)}
+    ns = {'__name__': '__bench__', '__file__': str(SELF), 'input': menu_input}
     exec(compile(src, 'tunnel_bench.py', 'exec'), ns)
     old_argv, old_subprocess = sys.argv[:], os.environ.get('TE_SUBPROCESS')
     os.environ['TE_SUBPROCESS'] = '1'
@@ -2360,7 +2442,7 @@ def configure_from_benchmark(text):
     setups = parse_saved_setups(text)
     if not setups:
         try:
-            input('Press Enter to return to benchmark menu...')
+            menu_input('Press Enter to return to benchmark menu...')
         except (EOFError, KeyboardInterrupt):
             pass
         return
@@ -2874,11 +2956,397 @@ def configure_tunnel_wizard():
             step = {1: 0, 4: 0 if state.get('mode') == 'join' else 2}.get(step, step - 1)
 
 
+# Private networks are standalone interfaces, not port-forwarding profiles.
+PRIVATE_KINDS = {
+    'sit': ('SIT / 6to4 (IPv6 over IPv4)', 0, 1480),
+    'ip6gre': ('GRE6 (IPv6 endpoints)', 0, 1440),
+    'ip6gretap': ('GRE6TAP Ethernet (IPv6)', 0, 1420),
+    'ip6ip6': ('IP6IP6 (IPv6 over IPv6)', 0, 1440),
+    'geneve': ('GENEVE Ethernet', 6081, 1450),
+    'isatap': ('ISATAP (IPv6 over IPv4)', 0, 1480),
+    'eoip': ('EoIP Ethernet', 0, 1458),
+    'l2tp-ip': ('L2TPv3 Ethernet over IP', 0, 1440),
+    'l2tp-udp': ('L2TPv3 Ethernet over UDP', 55555, 1440),
+    'easytier': ('EasyTier private network', 2070, 1380),
+    'wireguard': ('WireGuard', 51820, 1420),
+    'ipip-fou': ('IPIP over UDP (FOU)', 5555, 1472),
+    'erspan': ('ERSPAN (IPv4 endpoints)', 0, 1440),
+    'ip6erspan': ('IP6ERSPAN (IPv6 endpoints)', 0, 1400),
+}
+V6_INSIDE = ('sit', 'isatap', 'ip6ip6')
+
+
+def private_args(r):
+    kind = r['carrier']
+    if kind not in PRIVATE_KINDS or name_ok(r['name']) != r['name'] or r['side'] not in ('iran', 'abroad'):
+        raise ValueError('Invalid private network.')
+    outer = [ipaddress.ip_address(r[key]) for key in ('iran_ip', 'abroad_ip')]
+    version = 6 if kind.startswith('ip6') else 4
+    if outer[0] == outer[1] or any(ip.version != version or ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.is_link_local or '%' in str(ip) for ip in outer):
+        raise ValueError(f'Two distinct unicast IPv{version} host addresses required.')
+    net = ipaddress.ip_network(r['subnet'])
+    v6 = kind in V6_INSIDE
+    if v6:
+        if net.version != 6 or net.prefixlen != 64 or not net.subnet_of(ipaddress.ip_network('fc00::/7')):
+            raise ValueError('Use a private IPv6 ULA /64 prefix.')
+    elif net.version != 4 or net.prefixlen != 30 or not any(net.subnet_of(ipaddress.ip_network(c)) for c in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):
+        raise ValueError('Use an RFC1918 IPv4 /30 subnet.')
+    if any(ip in net for ip in outer):
+        raise ValueError('Private subnet overlaps a public endpoint.')
+    if not 1 <= r['link_id'] <= 1023 or not (1280 if v6 else 576) <= r['mtu'] <= PRIVATE_KINDS[kind][2]:
+        raise ValueError('Invalid link ID or MTU.')
+    if PRIVATE_KINDS[kind][1]:
+        port(r['port'])
+    inner = [net[1], net[2]]
+    if kind == 'isatap':
+        inner = [net[(0x5efe << 32) | int(ip)] for ip in outer]
+    if r['side'] == 'abroad':
+        outer.reverse()
+        inner.reverse()
+    return (device(r), *map(str, outer + inner))
+
+
+def native_extra(r, dev, local, peer, addr, other, up):
+    c = r['carrier']
+    key, port = str(r['link_id']), str(r['port'])
+    fou = ['port', port, 'local', local, 'peer', peer, 'peer_port', port]
+    if not up:
+        cmds = [['ip', 'link', 'del', 'dev', dev]]
+        if c == 'ipip-fou':
+            cmds.append(['ip', 'fou', 'del', *fou])
+        return cmds
+
+    cmds = []
+    kind = {'isatap': 'sit', 'ipip-fou': 'ipip', 'ip6ip6': 'ip6tnl'}.get(c, c)
+    link = ['ip', 'link', 'add', 'dev', dev, 'type', kind]
+    if c == 'geneve':
+        link += ['id', key, 'remote', peer, 'dstport', port]
+    elif c == 'isatap':
+        link += ['local', local, 'isatap', 'ttl', '64']
+    else:
+        link += ['local', local, 'remote', peer]
+        if c == 'ipip-fou':
+            cmds.append(['ip', 'fou', 'add', *fou, 'ipproto', '4'])
+            link += ['encap', 'fou', 'encap-sport', port, 'encap-dport', port]
+        elif c == 'ip6ip6':
+            link += ['mode', 'ip6ip6']
+        elif c in ('ip6gre', 'ip6gretap'):
+            link += ['key', key]
+        elif c in ('erspan', 'ip6erspan'):
+            link += ['seq', 'key', key, 'erspan_ver', '1', 'erspan', key]
+    prefix = '/64' if ':' in addr else '/30'
+    cmds += [link, ['ip', 'addr', 'add', addr + prefix, 'dev', dev],
+             ['ip', 'link', 'set', 'dev', dev, 'mtu', str(r['mtu']), 'up']]
+    return cmds
+
+
+def secure_extra(r, dev, local, peer, addr, other, up):
+    """Build commands for matching link IDs on separate endpoints.
+
+    >>> down = secure_extra({"carrier": "l2tp-ip", "link_id": 1}, "tt0", "", "", "", "", False)
+    >>> [cmd[3] for cmd in down]
+    ['session', 'tunnel']
+    """
+    carrier = r["carrier"]
+    if carrier == "wireguard":
+        if not up:
+            return [["ip", "link", "del", "dev", dev]]
+        port = str(r["port"])
+        commands = [
+            ["ip", "link", "add", "name", dev, "type", "wireguard"],
+            ["wg", "set", dev, "private-key", r["private_file"], "listen-port", port,
+             "peer", r["peer_key"], "allowed-ips", other + "/32",
+             "endpoint", peer + ":" + port, "persistent-keepalive", "25"],
+        ]
+    elif carrier in ("l2tp-ip", "l2tp-udp"):
+        encap = carrier[5:]
+        # Reserve separate ID ranges per encapsulation, including namespace-wide session IDs.
+        tid = str((0x54540000 if encap == "ip" else 0x54541000) + int(r["link_id"]))
+        if not up:
+            return [["ip", "l2tp", "del", "session", "tunnel_id", tid, "session_id", tid],
+                    ["ip", "l2tp", "del", "tunnel", "tunnel_id", tid]]
+        tunnel = ["ip", "l2tp", "add", "tunnel", "tunnel_id", tid, "peer_tunnel_id", tid,
+                  "encap", encap, "local", local, "remote", peer]
+        if encap == "udp":
+            port = str(r["port"])
+            tunnel.extend(["udp_sport", port, "udp_dport", port, "udp_csum", "on"])
+        commands = [tunnel, ["ip", "l2tp", "add", "session", "name", dev,
+                             "tunnel_id", tid, "session_id", tid, "peer_session_id", tid]]
+    else:
+        raise ValueError("Unsupported carrier: " + carrier)
+    commands.extend([["ip", "addr", "add", addr + "/30", "dev", dev],
+                     ["ip", "link", "set", "dev", dev, "mtu", str(r["mtu"]), "up"]])
+    return commands
+
+
+
+def prepare_daemon(r, dev, local, peer, addr, other):
+    import json
+    import os
+    import tempfile
+
+    link = r['link_id']
+    if r['carrier'] == 'eoip':
+        config = f'[{dev}]\nid={link}\nbind={local}\ndst={peer}\n'
+    else:
+        with open(r['secret_file'], encoding='utf-8') as f:
+            secret = f.read().strip()
+        if not secret:
+            raise ValueError('empty EasyTier secret')
+        port = r['port']
+        if r['side'] == 'abroad':
+            endpoint = f'listeners = ["udp://{local}:{port}"]'
+        else:
+            endpoint = f'listeners = []\n[[peer]]\nuri = "udp://{peer}:{port}"'
+        config = f'''ipv4 = "{addr}/30"
+stun_servers = []
+stun_servers_v6 = []
+{endpoint}
+[network_identity]
+network_name = "tt-{link}"
+network_secret = {json.dumps(secret, ensure_ascii=False)}
+[flags]
+dev_name = {json.dumps(dev)}
+# EasyTier 2.6.4 subtracts 20 bytes for encryption.
+mtu = {r['mtu'] + 20}
+private_mode = true
+enable_ipv6 = false
+disable_upnp = true
+disable_tcp_hole_punching = true
+disable_udp_hole_punching = true
+'''
+    path = r['config_file']
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=os.path.dirname(path), delete=False) as f:
+        try:
+            f.write(config)
+            f.flush()
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
+
+
+def daemon_extra(r, dev, local, peer, addr, other, up):
+    # Nonpersistent TAP/TUN disappears when parent stops foreground process.
+    if not up:
+        return []
+    if r['carrier'] == 'easytier':
+        return [['@spawn', 'easytier-core', '--disable-env-parsing', '-c', r['config_file']]]
+    return [['@spawn', 'meoip', '-F', '-f', r['config_file']],
+            ['ip', 'addr', 'replace', f'{addr}/30', 'dev', dev],
+            ['ip', 'link', 'set', 'dev', dev, 'mtu', str(r['mtu']), 'up']]
+
+
+def private_plan(r):
+    args = private_args(r)
+    kind = r['carrier']
+    if kind in ('wireguard','l2tp-ip','l2tp-udp'):
+        adapter = secure_extra
+    elif kind in ('eoip','easytier'):
+        adapter = daemon_extra
+    else:
+        adapter = native_extra
+    return adapter, args
+
+
+def private_secret(path):
+    f = Path(path)
+    if not f.is_absolute() or f.is_symlink() or not f.is_file() or f.stat().st_mode & 0o077 or f.stat().st_uid != os.geteuid():
+        raise ValueError('Use an absolute path to a private, owner-only key file (0600).')
+    return f
+
+
+def check_private_keys(r):
+    if r['carrier'] == 'wireguard':
+        private = private_secret(r['private_file']).read_text().strip()
+        for key in (private, r['peer_key']):
+            if len(key) != 44 or not re.fullmatch('[A-Za-z0-9+/]{43}=', key) or not any(base64.b64decode(key)):
+                raise ValueError('Invalid WireGuard key.')
+    if r['carrier'] == 'easytier':
+        secret = private_secret(r['secret_file']).read_text().strip()
+        if len(secret) < 16 or not secret.isprintable():
+            raise ValueError('Use a single-line network secret of at least 16 characters.')
+
+
+def private_link(r, up):
+    import signal
+    import fcntl
+    adapter, args = private_plan(r)
+    dev, local, peer, addr, other = args
+    kind = r['carrier']
+    runtime = ROOT / 'networks' / '.runtime'
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    r = dict(r, config_file=str(runtime / (dev + '.toml')))
+    record = runtime / (dev + '.state')
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+    def ifindex():
+        info = run(['ip','-j','link','show','dev',dev],check=False)
+        return None if info.returncode else json.loads(info.stdout)[0]['ifindex']
+
+    def started(pid):
+        try:
+            fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+            return None if fields[0] == 'Z' else fields[19]
+        except FileNotFoundError:
+            return None
+
+    def stop(state):
+        pid = state.get('pid')
+        if pid and state.get('started') and started(pid) == state['started']:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(60):
+                if child is not None:
+                    child.poll()
+                if started(pid) != state['started']:
+                    break
+                time.sleep(.05)
+            else:
+                if started(pid) == state['started']:
+                    os.kill(pid, signal.SIGKILL)
+        failures = []
+        for cmd in adapter(r, *args, False):
+            if cmd[:3] == ['ip','link','del'] and not ifindex():
+                continue
+            res = run(cmd,check=False)
+            if res.returncode and not any(msg in res.stderr.lower() for msg in ('not found','no such','cannot find','does not exist')):
+                failures.append(res.stderr.strip()[:150])
+        if failures:
+            raise RuntimeError('Network cleanup: ' + '; '.join(failures))
+        Path(r['config_file']).unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
+
+    child = None
+    with (runtime / '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(record.read_text()) if record.exists() else {}
+        if state.get('boot') != boot:
+            state = {}
+        idx = ifindex()
+        if idx and idx != state.get('index'):
+            raise RuntimeError('Interface belongs to another network; refusing to modify it.')
+        if not up:
+            if state:
+                stop(state)
+            return
+        if idx:
+            return
+        if state:
+            stop(state)
+        check_private_keys(r)
+        commands = adapter(r, *args, True)
+        if kind == 'ipip-fou' and run(['ip','fou','show'],check=False).returncode:
+            run(['modprobe','fou'])
+        for cmd in commands:
+            exe = cmd[1] if cmd[0] == '@spawn' else cmd[0]
+            if not shutil.which(exe):
+                raise RuntimeError(f'Missing dependency: {exe}')
+        state = {'boot':boot}
+        owned = False
+        try:
+            if kind in ('eoip','easytier'):
+                prepare_daemon(r,*args)
+            for cmd in commands:
+                if cmd[0] == '@spawn':
+                    child = subprocess.Popen(cmd[1:], stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    state.update(pid=child.pid, started=started(child.pid))
+                    owned = True
+                    for _ in range(160):
+                        if child.poll() is not None:
+                            raise RuntimeError(f'{kind} stopped at startup (exit {child.returncode}).')
+                        if ifindex():
+                            break
+                        time.sleep(.05)
+                    else:
+                        raise RuntimeError(f'{kind} interface timed out.')
+                else:
+                    result = run(cmd,check=False)
+                    if result.returncode:
+                        raise RuntimeError(f'{kind}: {result.stderr.strip()[:200] or "setup failed"}')
+                    owned = True
+            state['index'] = ifindex()
+            if not state['index']:
+                raise RuntimeError('Network device not created.')
+            write(record,json.dumps(state))
+        except BaseException:
+            if owned:
+                stop(state)
+            else:
+                Path(r['config_file']).unlink(missing_ok=True)
+            raise
+
+
+def create_private(kind):
+    title, default_port, mtu = PRIVATE_KINDS[kind]
+    divider(title)
+    print('  Match subnet, ID and port on both hosts.')
+    print(f'  {C_RED}[0]{C_RST} Back    {B_CYAN}[00]{C_RST} Main Menu')
+    side = choose('Current Server Location', [('iran','Iran'),('abroad','Foreign')])
+    version = 6 if kind.startswith('ip6') else 4
+    r = dict(carrier=kind, side=side, name=prompt('Network name','net1',validator=name_ok),
+             iran_ip=prompt(f'Iran IPv{version}'), abroad_ip=prompt(f'Foreign IPv{version}'),
+             subnet=prompt('Private subnet','fd42:203:88::/64' if kind in V6_INSIDE else '10.203.88.0/30'),
+             link_id=100, port=default_port)
+    if kind not in ('sit','ip6ip6','isatap','wireguard','ipip-fou'):
+        r['link_id'] = prompt('Network ID (1-1023)', '100', validator=int)
+    if default_port:
+        r['port'] = prompt('Port', str(default_port), validator=port)
+    r['mtu'] = prompt('MTU', str(mtu), validator=int)
+    dev, local, peer, addr, other = private_args(r)
+    if kind == 'wireguard':
+        r['private_file'] = prompt('Local WireGuard private key FILE (0600)')
+        r['peer_key'] = prompt('Peer public key')
+    if kind == 'easytier':
+        r['secret_file'] = prompt('Shared network secret FILE (0600)')
+    check_private_keys(r)
+    print(f'{title} | {dev} | {local} <-> {peer} | Private: {addr} <-> {other} | MTU {r["mtu"]}')
+    if prompt('Apply and enable at boot on this host? [y/N]','n').lower() not in ('y','yes'):
+        return
+    root_required()
+    name = r['name']
+    unit = network_unit(name)
+    record = ROOT / 'networks' / (name + '.json')
+    if unit.exists() or record.exists() or not run(['ip','link','show','dev',dev], check=False).returncode:
+        raise ValueError('Network name, service or device already exists.')
+    net = ipaddress.ip_network(r['subnet'])
+    for other_net in saved_networks():
+        if net.overlaps(ipaddress.ip_network(other_net['subnet'], strict=False)):
+            raise ValueError('Subnet overlaps an existing private network.')
+    install_manager()
+    write(record,json.dumps(r,indent=2))
+    try:
+        write(unit,f'''[Unit]
+Description=TunTunnel {kind} network {name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart={SELF} net-up {name}
+ExecStop={SELF} net-down {name}
+
+[Install]
+WantedBy=multi-user.target
+''',0o644)
+        run(['systemctl','daemon-reload'])
+        run(['systemctl','enable','--now',unit.name])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        run(['systemctl','disable','--now',unit.name],check=False)
+        private_link(r,False)
+        unit.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
+        run(['systemctl','daemon-reload'],check=False)
+        raise RuntimeError(f'Network setup failed; check journalctl -u {unit.name}')
+    print(f'Network {dev} is up. Local {addr}, peer {other}.')
+
+
 def saved_networks():
     records = []
     for path in sorted((ROOT / 'networks').glob('*.json')):
         data = json.loads(path.read_text())
-        if name_ok(data['name']) != path.stem or data['carrier'] not in CARRIERS:
+        if name_ok(data['name']) != path.stem or (data['carrier'] not in CARRIERS and data['carrier'] not in PRIVATE_KINDS):
             raise ValueError(f'Invalid network record: {path.name}')
         records.append(data)
     return records
@@ -2899,6 +3367,8 @@ def net_link(name, up):
     rec = next((r for r in saved_networks() if r['name'] == name), None)
     if not rec or rec.get('side') not in ('iran', 'abroad'):
         raise ValueError('Network not found (or created by an older version without boot persistence).')
+    if rec['carrier'] in PRIVATE_KINDS:
+        return private_link(rec,up)
     data = network_data(rec)
     link_action(data, 'server' if side_for(data, 'server') == rec['side'] else 'client', up=up)
 
@@ -2930,11 +3400,14 @@ def delete_network():
     root_required()
     unit = network_unit(name)
     if unit.exists():
-        run(['systemctl', 'disable', '--now', unit.name], check=False)
+        run(['systemctl','disable','--now',unit.name],check=data['carrier'] in PRIVATE_KINDS)
+    if data['carrier'] in PRIVATE_KINDS:
+        private_link(data,False)
+    elif run(['ip','link','show','dev',device(data)],check=False).returncode == 0:
+        run(['ip','link','del','dev',device(data)])
+    if unit.exists():
         unit.unlink()
-        run(['systemctl', 'daemon-reload'], check=False)
-    if run(['ip', 'link', 'show', 'dev', device(data)], check=False).returncode == 0:
-        run(['ip', 'link', 'del', 'dev', device(data)])
+        run(['systemctl','daemon-reload'],check=False)
     (ROOT / 'networks' / f'{name}.json').unlink()
     print(f'Network {name} deleted on this host. Peer host is unchanged.')
 
@@ -2952,7 +3425,17 @@ def create_network_wizard():
                     ('ipip', 'IPIP Point-to-Point Tunnel'),
                     ('list', 'List Networks'),
                     ('delete', 'Delete Network'),
+                    *((k,v[0]) for k,v in PRIVATE_KINDS.items()),
                 ], default='1')
+                if state['carrier'] in PRIVATE_KINDS:
+                    try:
+                        create_private(state['carrier'])
+                        return
+                    except Back:
+                        continue
+                    except (ValueError,RuntimeError,OSError) as exc:
+                        print(f'  {C_RED}Error: {exc}{C_RST}')
+                        continue
                 if state['carrier'] == 'list':
                     try:
                         list_networks()
@@ -3253,7 +3736,12 @@ def edit_tunnel(name, args=None):
     here_side = side_for(d, role)
     cur_maps = ','.join(f"{m['entry']}={m['target']}" for m in d['maps'])
     cur_net = d['maps'][0].get('network', 'both') if d.get('maps') else 'both'
-    if args is not None and any(getattr(args, k, None) is not None for k in ('profile', 'direction', 'tunnel_port', 'maps', 'network', 'pool', 'tune', 'restart_hours', 'iran_ip', 'abroad_ip', 'target', 'entry_bind', 'proxy_protocol')):
+    if args is not None and any(getattr(args, k, None) is not None for k in ('profile', 'direction', 'tunnel_port', 'maps', 'network', 'pool', 'tune', 'restart_hours', 'iran_ip', 'abroad_ip', 'target', 'entry_bind', 'proxy_protocol', 'local_bbr3')):
+        if getattr(args, 'local_bbr3', None) is not None:
+            if args.local_bbr3:
+                d['local_bbr3'] = True
+            else:
+                d.pop('local_bbr3', None)
         if getattr(args, 'profile', None):
             d['profile'] = args.profile
             if getattr(args, 'direction', None) is None:
@@ -3347,6 +3835,8 @@ def edit_tunnel(name, args=None):
                 print(f'Invalid settings: {exc}')
     role = 'server' if side_for(d, 'server') == here_side else 'client'
     d['role'] = role
+    if not bbr_eligible(d):
+        d.pop('local_bbr3', None)
     validate(d)
     if args is not None and getattr(args, 'dry_run', False):
         print(setup_link(d))
@@ -3364,7 +3854,10 @@ def edit_tunnel(name, args=None):
             d['key'] = (staged / 'key.pem').read_text()
         write(staged / 'pair.json', json.dumps(dict(d, role=role), indent=2))
         install(d, role, staged, stage_bundle(d, role, staged))
-        show(d, role)
+        if getattr(args, 'local_bbr3', None) is not None:
+            show(d, role, include_link=False)
+        else:
+            show(d, role)
 
 def restart_all():
     root_required()
@@ -3497,6 +3990,31 @@ def matching_benchmark_for_tunnel(d, directory=None, *, purpose=None):
     return None
 
 
+def bbr_eligible(d):
+    p = PROFILES[d['profile']]
+    return not d.get('cdn') and (
+        (p['engine'] == 'tuntunnel-core' and p.get('transport') in
+         ('tcp','tcpmux','tcpraw','ws','wss','wsmux','wssmux','httpmux','httpsmux','quantum')) or
+        (p['engine'] == 'xray' and p.get('transport') in ('grpc','ws','xhttp','reality-grpc','reality-xhttp')))
+
+
+def is_bbr3(info):
+    # Google BBR v3 inet_diag.h: nine u32 fields, mode, phase, padding, version.
+    return len(info) >= 40 and info[39] == 3
+
+
+def bbr3_name():
+    for name in ('bbr', 'bbr3'):
+        try:
+            with socket.socket() as sock:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, name.encode())
+                if is_bbr3(sock.getsockopt(socket.IPPROTO_TCP, 26, 128)):
+                    return name
+        except (OSError, AttributeError):
+            continue
+    return None
+
+
 def optimize_tunnel_wizard(tname, matched=None):
     """Apply optimal tested parameters (--tune + pool) to an existing tunnel without changing its transport."""
     d = load(tname)
@@ -3506,10 +4024,36 @@ def optimize_tunnel_wizard(tname, matched=None):
     tested = next((ns for pid, ns, _ in matched[1]
                    if pid == d['profile'] and (ns.direction or profile_direction(pid)) == direction_for(d)), None) if matched else None
     default_tune = (tested.tune if tested else None) or d.get('tune') or 'balance-speed'
-    goal = choose(f"Optimize '{tname}' ({d['profile']}) — Select Profile", [
+    options = [
         (key, key.replace('-', ' ').title() + (' [benchmark-tested]' if tested and tested.tune == key else ' [preset]'))
         for key in TUNES
-    ], default=default_tune)
+    ]
+    if bbr_eligible(d):
+        active = bool(d.get('local_bbr3'))
+        cc = bbr3_name()
+        already = cc and Path('/proc/sys/net/ipv4/tcp_congestion_control').read_text().strip() == cc
+        if active:
+            status = 'Restore engine default'
+        elif not cc:
+            status = 'Unavailable on this kernel'
+        elif already:
+            status = 'Already the system default'
+        else:
+            status = 'Try on this host'
+        options.append(('bbr3', f'BBRv3  |  {status}'))
+    goal = choose(f"Optimize '{tname}' ({d['profile']}) — Select Profile", options, default=default_tune)
+    if goal == 'bbr3':
+        if not active and not cc:
+            print('BBRv3 not verified. Standard BBR is not BBRv3. No changes made.')
+            return
+        if not active and already:
+            print('New TCP connections already use BBRv3. No restart needed.')
+            return
+        print('Local TCP carrier only. Compare transfer speed and latency before keeping this change.')
+        action = 'Restore engine default' if active else 'Enable BBRv3'
+        if prompt(f'{action} and restart only {tname} on this host? [y/N]', 'n').lower() in ('y','yes'):
+            edit_tunnel(tname, argparse.Namespace(local_bbr3=not active))
+        return
     measured = tested and tested.tune == goal
     best_pool = tested.pool if measured else d.get('pool', 48)
     print('Benchmark-tested on this path.' if measured else 'Preset only; no matching measurements for this goal.')
@@ -3677,7 +4221,7 @@ def uninstall():
     print('private engines and installed commands. Other tools and peer hosts are unchanged.')
     print('Untracked interfaces and shared binaries in /usr/local/bin are preserved.')
     print(f'Configured tunnels: {len(items)}; tracked networks: {len(networks)}; units: {len(units)}')
-    if prompt('Type UNINSTALL to confirm', '').strip() != 'UNINSTALL':
+    if prompt('Type UNINSTALL to confirm ([00] Main Menu)', '').strip() != 'UNINSTALL':
         print('Uninstall cancelled.')
         return False
     backup_dir = Path('/var/backups/tuntunnel')
@@ -3692,6 +4236,9 @@ def uninstall():
     print(f'Backup saved: {backup}')
     for unit in sorted(units, key=lambda p: (p.suffix != '.timer', p.name)):
         run(['systemctl', 'disable', '--now', unit.name])
+    for data in networks:
+        if data.get('carrier') in PRIVATE_KINDS:
+            private_link(data, False)
     for data in items + networks:
         if data.get('carrier') in CARRIERS:
             interface = device(data)
@@ -3864,18 +4411,19 @@ def wizard():
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         pass  # Update discovery is optional; the menu still works offline.
     while True:
-        show_system_header()
-        t_cnt = len(all_tunnels())
+        t_cnt = show_system_header()
         try:
             choice = choose('Main Menu', [
-                ('bench', f'Find Best Tunnel Method  {B_SOFT}(Auto-Benchmark All Transports){C_RST}'),
+                ('bench', f'Find Best Tunnel Method  {B_SOFT}(All transports){C_RST}'),
                 ('config', 'Install / Configure Tunnel'),
-                ('spoof_test', f'Spoof Tunnel Test  {B_SOFT}(Feasibility & Best Route/IP){C_RST}'),
-                ('network', f'Create Private Network  {B_SOFT}(GRE / GRETAP / VXLAN / IPIP){C_RST}'),
+                ('spoof_test', f'Spoof Tunnel Test  {B_SOFT}(Route & IP){C_RST}'),
+                ('network', f'Create Private Network  {B_SOFT}({len(CARRIERS) + len(PRIVATE_KINDS)} methods){C_RST}'),
                 ('manage', f'Tunnel Management  {B_SOFT}({t_cnt} configured){C_RST}'),
                 ('update', update_label),
                 ('uninstall', 'Uninstall'),
             ], allow_back=True, exit_label='Exit', allow_link=True)
+        except MainMenu:
+            continue
         except Back:
             print(f'  {B_BRIGHT}Exiting TunTunnel.{C_RST}')
             return
@@ -3897,8 +4445,10 @@ def wizard():
             elif choice == 'uninstall':
                 if uninstall():
                     return
-        except Back:
+        except (Back, MainMenu):
             continue
+        except subprocess.TimeoutExpired:
+            print(f'  {C_RED}Operation timed out.{C_RST}')
         except (RuntimeError, ValueError, OSError) as exc:
             print(f'  {C_RED}Error: {exc}{C_RST}')
 
@@ -4132,7 +4682,10 @@ if __name__ == '__main__':
     except OSError:
         pass
     try:
-        main()
+        try:
+            main()
+        except MainMenu:
+            wizard()
     except KeyboardInterrupt:
         print('\nCancelled.', file=sys.stderr)
         sys.exit(130)

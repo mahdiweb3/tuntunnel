@@ -21,7 +21,9 @@ for answer, failure in [('no', ''), ('UNINSTALL', 'backup'), ('UNINSTALL', 'serv
         ns['prompt'] = lambda *a: answer
         data = {'name': 'test', 'carrier': 'gre'}
         ns['all_tunnels'] = lambda: [data]
-        ns['saved_networks'] = lambda: [data]
+        ns['saved_networks'] = lambda: [data, {'name':'private','carrier':'geneve'}]
+        removed = []
+        ns['private_link'] = lambda d, up: removed.append((d['name'],up))
         ns['device'] = lambda d: 'te-test'
         for p in [ns['ROOT'], ns['BIN'], ns['SELF'].parent, ns['UNITS'], sandbox('/usr/local/bin')]:
             p.mkdir(parents=True, exist_ok=True)
@@ -54,6 +56,7 @@ for answer, failure in [('no', ''), ('UNINSTALL', 'backup'), ('UNINSTALL', 'serv
         finally:
             if failure == 'backup':
                 ns['tarfile'].open = original_open
+        assert removed == ([('private',False)] if answer == 'UNINSTALL' and not failure else [])
         assert unrelated.exists() and shared.exists()
         if answer != 'UNINSTALL' or failure:
             assert ns['ROOT'].exists() and alias.is_symlink() and all(u.exists() for u in units)
