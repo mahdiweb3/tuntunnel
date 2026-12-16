@@ -19,6 +19,21 @@ def row(inside, local, remote):
     return bench.addresses([link])[0]
 
 
+def test_missing_tunnel():
+    with TemporaryDirectory() as tmp, patch.object(cli, 'ROOT', Path(tmp)):
+        folder = Path(tmp) / 'tunnels' / 'old.bak'
+        folder.mkdir(parents=True)
+        (folder / 'pair.json').write_text(json.dumps({'name': 'old'}))
+        with patch.object(cli, 'choose', side_effect=['tunnels', cli.Back()]) as menu, \
+             patch.object(cli, 'select_tunnel_prompt', return_value='old'), \
+             patch('builtins.print', side_effect=[None, AssertionError('error loop')]) as output:
+            cli.manage_tunnels_wizard()
+            assert output.call_count == 1 and 'Tunnel not found.' in output.call_args.args[0]
+            assert menu.call_count == 2 and menu.call_args.args[0] == 'Manage Tunnels'
+        assert cli.all_tunnels() == []
+        assert (folder / 'pair.json').exists()
+
+
 def test_exact_overlay():
     d = cli.new_pair('test', 'tt-tcp', '192.0.2.1', '192.0.2.2', 30443, cli.parse_maps('443=443', 'tcp'),
                      carrier='gre', subnet='10.1.0.0/30')
@@ -262,7 +277,7 @@ def test_benchmark_rejects_stale_staged_core():
 
 if __name__ == '__main__':
     import sys
-    for test in (test_exact_overlay, test_create_summary, test_beta, test_ipv6_pair_listener, test_choose_numeric_key_collision, test_all_interactive_menus, test_benchmark_rejects_stale_staged_core):
+    for test in (test_missing_tunnel, test_exact_overlay, test_create_summary, test_beta, test_ipv6_pair_listener, test_choose_numeric_key_collision, test_all_interactive_menus, test_benchmark_rejects_stale_staged_core):
         if len(sys.argv) == 1 or test.__name__ in sys.argv:
             test()
     print('Management and beta checks passed')

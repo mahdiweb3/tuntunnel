@@ -3006,7 +3006,9 @@ def all_tunnels():
     out = []
     for item in sorted(tunnels_dir.glob('*/pair.json')):
         try:
-            out.append(json.loads(item.read_text()))
+            data = json.loads(item.read_text())
+            if data.get('name') == item.parent.name:
+                out.append(data)
         except Exception:
             continue
     return out
@@ -3565,6 +3567,7 @@ def single_tunnel_menu(tname):
             return
         except (RuntimeError, ValueError, OSError) as exc:
             print(f'  {C_RED}Error: {exc}{C_RST}')
+            return
 
 
 def manage_tunnels_wizard():
