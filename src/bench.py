@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.2.1.1'
+TT_VERSION = '3.5.1.0'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -2855,13 +2855,15 @@ def main():
             pass
     interactive = opts.role is None
     if interactive:
-        print(f'\n{B_LINE}')
-        print(f'  {B_TITLE}◆ Find Best Tunnel Method (Auto-Benchmark All Transports){B_RST}')
-        print(B_LINE)
-        print(f'  {B_TITLE}[1]{B_RST} {B_ACCENT}•{B_RST} \033[1;97mIran Server{B_RST}     {B_INFO}(Generate pairing key & wait for Foreign){B_RST}')
-        print(f'  {B_TITLE}[2]{B_RST} {B_ACCENT}•{B_RST} \033[1;97mForeign Server{B_RST}  {B_INFO}(Connect to Iran & benchmark all cores){B_RST}')
-        print(f'\n  {B_ERR}[0]{B_RST} {B_ACCENT}•{B_RST} \033[38;5;252mBack{B_RST}')
-        print(B_LINE)
+        rule = B_LINE.replace('─' * 58, '─' * min(86, shutil.get_terminal_size().columns - 1))
+        print(f'\n{rule}')
+        print(f'  {B_TITLE}◆ Find Best Tunnel Method{B_RST}')
+        print(rule)
+        print(f'  {B_TITLE}[1]{B_RST} {B_ACCENT}•{B_RST} \033[1;97mIran Server{B_RST}     {B_INFO}(Generate key & wait){B_RST}')
+        print(f'  {B_TITLE}[2]{B_RST} {B_ACCENT}•{B_RST} \033[1;97mForeign Server{B_RST}  {B_INFO}(Run benchmark){B_RST}')
+        home = f'    {B_ACCENT}[00]{B_RST} Main Menu' if __name__ == '__bench__' else ''
+        print(f'\n  {B_ERR}[0]{B_RST} {B_ACCENT}•{B_RST} \033[38;5;252mBack{B_RST}{home}')
+        print(rule)
         while True:
             try:
                 role = input(f'  {B_TITLE}Select an option [1/2/0]:{B_RST} ').strip().lower()

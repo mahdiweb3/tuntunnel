@@ -2,6 +2,8 @@
 
 [English](README.md) | [فارسی](README.fa.md)
 
+**Version `3.5.1.0`** · Check after installation: `tuntunnel --version`
+
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
 ![TunTunnel main menu](docs/menu.png)
@@ -13,7 +15,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.2.1.1)](#supported-protocols--transports-v3211)
+- [Supported Protocols & Transports (v3.5.1.0)](#supported-protocols--transports-v3510)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -27,12 +29,34 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 | Find Best Tunnel Method | Compare available tunnel transports between two servers. |
 | Install / Configure Tunnel | Create a tunnel or join using a setup link. |
 | Spoof Tunnel Test | Test whether IP spoofing is feasible on this path (`TCP` & `ICMP`) and recommend the best transport and IP list. |
-| Create Private Network | Create GRE, GRETAP, VXLAN, or IPIP networks; list and delete networks tracked by this script. |
+| Create Private Network | Create standalone networks using 18 methods; list and delete networks tracked by this script. |
 | Tunnel Management | View and manage configured tunnels. |
 | Update TunTunnel | Install the latest or a chosen release (`Latest stable version` / `Latest beta version` / `Manual version`) after SHA256 and syntax checks; keep settings and running tunnels unchanged. |
 | Uninstall | Confirm removal of TunTunnel from this host after a verified local backup. |
 
+Enter `00` at any menu prompt to return directly to the main menu. `0` goes back one step, exits at the top level, or disables auto-restart at the interval prompt.
+
+### Install or verify this release
+
+To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.1.0`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
+
+The release ZIP contains the launcher and source. `tuntunnel-linux-amd64` is the CLI, while `tuntunnel-core-linux-amd64` and `tuntunnel-core-linux-arm64` are transport engines, not replacements for the CLI. Check downloaded files against `SHA256SUMS` before running them.
+
+### Per-tunnel TCP settings and memory
+
+Open **Tunnel Management**, then **Manage Tunnels**. Select a tunnel, then **Optimize Tunnel**. The BBRv3 option applies to 30 TCP-based Core and Xray profiles, not CDN mode or UDP carriers. It controls this host only. The setup link never transfers this setting.
+
+- `Unavailable on this kernel`: the socket did not report version 3. The name `bbr` alone is not proof. No kernel or system-wide TCP setting changes.
+- `Already the system default`: new connections use it without a restart.
+- `Try on this host`: confirm to restart only the selected local tunnel. Compare throughput and p95 latency on the same route under similar load. Choose `Restore engine default` to undo the change.
+
+For plain TCP, the core can copy data directly through Linux. Framed streams reuse buffers. Single-engine bundles replace the launcher instead of keeping Python running. Generated Go service units use a soft `GOMEMLIMIT` target based on host RAM, engine count and recent heap data when available. This is not a cap on process memory or a speed guarantee.
+
 ### Private network management
+
+Use 5 to list networks and 6 to delete a saved network. Options 7–20 are standalone only, not inline tunnel carriers: `sit`, `ip6gre`, `ip6gretap`, `ip6ip6`, `geneve`, `isatap`, `eoip`, `l2tp-ip`, `l2tp-udp`, `easytier`, `wireguard`, `ipip-fou`, `erspan`, `ip6erspan`.
+
+Match subnet, ID and port on both hosts. WireGuard needs `wg`, EoIP needs `meoip`, EasyTier needs `easytier-core`, and FOU requires kernel support. Use absolute paths to owner-only (0600) key or secret files. Private addressing alone does not encrypt traffic.
 
 - Options 1–4 create GRE, GRETAP, VXLAN, or IPIP networks (IPv4 endpoints required).
 - **List Networks** shows saved names, types, interfaces, subnets, and whether each interface is present on this host.
@@ -129,7 +153,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.2.1.1)
+## Supported Protocols & Transports (v3.5.1.0)
 
 Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 

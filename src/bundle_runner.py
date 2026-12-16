@@ -16,6 +16,9 @@ def main(path):
     for argv in commands:
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
             raise ValueError('Invalid bundle command')
+    if len(commands) == 1:
+        os.chdir(manifest.parent)
+        os.execvp(commands[0][0], commands[0])
     children = []
     stopping = False
 

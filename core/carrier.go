@@ -39,6 +39,9 @@ type carrier struct {
 var wsPathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_~-]+)*/?$`)
 
 func newCarrier(cfg config) (*carrier, error) {
+	if cfg.Congestion != "" && cfg.Congestion != "bbr" && cfg.Congestion != "bbr3" {
+		return nil, errors.New("unsupported TCP congestion control")
+	}
 	k := &carrier{cfg: cfg}
 	switch cfg.Transport {
 	case "", "tcp":
@@ -157,15 +160,22 @@ func (l tunedListener) Accept() (net.Conn, error) {
 	return c, err
 }
 
-func (k *carrier) dialer() *net.Dialer {
-	return &net.Dialer{
-		Timeout:   dialWait,
-		KeepAlive: 30 * time.Second,
-		Control: func(_, _ string, rc syscall.RawConn) error {
-			rc.Control(func(fd uintptr) { tuneFd(fd, k.raw) })
-			return nil
-		},
+func (k *carrier) control(_, _ string, rc syscall.RawConn) error {
+	var sockErr error
+	err := rc.Control(func(fd uintptr) {
+		tuneFd(fd, k.raw)
+		if k.cfg.Congestion != "" {
+			sockErr = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, k.cfg.Congestion)
+		}
+	})
+	if err != nil {
+		return err
 	}
+	return sockErr
+}
+
+func (k *carrier) dialer() *net.Dialer {
+	return &net.Dialer{Timeout: dialWait, KeepAlive: 30 * time.Second, Control: k.control}
 }
 
 // fconn adds a real half-close to carriers that lack one (smux, ws): [4B len][data], len=0xFFFFFFFF = EOF.
@@ -414,7 +424,7 @@ func (k *carrier) open(ctx context.Context) (net.Conn, error) {
 // servePeers accepts carrier connections and hands every authenticated-stream candidate to onPeer.
 func (n *node) servePeers(l net.Listener) {
 	k := n.car
-	l = tunedListener{Listener: l, raw: k.raw}
+	l = tunedListener{Listener: l, raw: k.raw && k.cfg.Congestion == ""}
 	if k.tlsServer != nil {
 		l = tls.NewListener(l, k.tlsServer)
 	}

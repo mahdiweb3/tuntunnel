@@ -28,11 +28,12 @@ type mapping struct {
 }
 
 type config struct {
-	Listen  string `json:"listen,omitempty"`
-	Connect bool   `json:"connect"`
-	Peer    string `json:"peer,omitempty"`
-	Mode    string `json:"mode"`
-	Token   []byte `json:"token"`
+	Congestion string `json:"congestion,omitempty"`
+	Listen     string `json:"listen,omitempty"`
+	Connect    bool   `json:"connect"`
+	Peer       string `json:"peer,omitempty"`
+	Mode       string `json:"mode"`
+	Token      []byte `json:"token"`
 	// Transport: tcp (default), tcpraw, tcpmux, ws, wss, wsmux, wssmux.
 	Transport      string    `json:"transport,omitempty"`
 	CDN            string    `json:"cdn,omitempty"`
@@ -205,17 +206,23 @@ func closeWrite(c net.Conn) {
 type onlyW struct{ io.Writer }
 type onlyR struct{ io.Reader }
 
-// ponytail: reuse 256 KiB copy buffers; per-connection allocation dominated RSS under many short streams.
-var copyBufs = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
+// Framed transports cannot splice; bound memory held by idle streams.
+var copyBufs = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
 
 func splice(a, b net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	cp := func(dst, src net.Conn) {
 		defer wg.Done()
-		buf := copyBufs.Get().(*[]byte)
-		io.CopyBuffer(onlyW{dst}, onlyR{src}, *buf)
-		copyBufs.Put(buf)
+		_, plainSrc := src.(*net.TCPConn)
+		_, plainDst := dst.(*net.TCPConn)
+		if plainSrc && plainDst {
+			io.Copy(dst, src)
+		} else {
+			buf := copyBufs.Get().(*[]byte)
+			io.CopyBuffer(onlyW{dst}, onlyR{src}, *buf)
+			copyBufs.Put(buf)
+		}
 		closeWrite(dst)
 	}
 	go cp(a, b)
@@ -679,7 +686,8 @@ func run(ctx context.Context, cfg config, ready chan<- bound) error {
 		n.wg.Wait()
 	}()
 	if !cfg.Connect {
-		l, err := net.Listen("tcp", cfg.Listen)
+		lc := net.ListenConfig{Control: car.control}
+		l, err := lc.Listen(ctx, "tcp", cfg.Listen)
 		if err != nil {
 			return err
 		}
@@ -746,9 +754,10 @@ func main() {
 	udpSupport := flag.Bool("udp-support", false, "check UDP mapping support and exit")
 	ppSupport := flag.Bool("proxy-protocol-support", false, "check Proxy Protocol support and exit")
 	splitSupport := flag.Bool("split-xhttp-support", false, "check Split-XHTTP support and exit")
+	ccSupport := flag.Bool("socket-cc-support", false, "check per-carrier congestion support")
 	extraSupport := flag.Bool("extra-transports-support", false, "check httpmux/httpsmux/quantum/tun support and exit")
 	flag.Parse()
-	if *cdnSupport || *udpSupport || *ppSupport || *splitSupport || *extraSupport {
+	if *ccSupport || *cdnSupport || *udpSupport || *ppSupport || *splitSupport || *extraSupport {
 		return
 	}
 	if *check != "" {
