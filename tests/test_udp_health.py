@@ -1,26 +1,19 @@
 """Run: python3 test_udp_health.py [path/to/tunnel-extra.sh]. No live services touched."""
-import ast
 import contextlib
 import io
 from pathlib import Path
 import socket
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
 
 def check(script):
     text = Path(script).read_text().split("<<'__TUNNEL_EXTRA_PY__'", 1)[1]
-    tree = ast.parse(text.rsplit('__TUNNEL_EXTRA_PY__', 1)[0])
-    nodes = [n for n in tree.body if
-             isinstance(n, ast.FunctionDef) and n.name in
-             ('health_check', 'link_test', 'transport_protocol', 'endpoint') or
-             isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'PROFILES' for t in n.targets)]
-    scope = dict(socket=socket, subprocess=subprocess, time=time)
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(script), 'exec'), scope)
-    data = dict(name='regression', profile='quic-tls', role='client', carrier='none', port=3098)
+    scope = dict(__name__='health_test')
+    exec(compile(text.rsplit('__TUNNEL_EXTRA_PY__', 1)[0], str(script), 'exec'), scope)
+    data = dict(name='regression', secret='x' * 24, profile='quic-tls', role='client', carrier='none', port=3098)
     scope.update(load=lambda _: data, unit_name=lambda _: 'test.service',
                  needs_adapter=lambda _: False, addresses=lambda _: ('127.0.0.2', '127.0.0.1'),
                  side_for=lambda *_: 'iran')
@@ -38,19 +31,19 @@ def check(script):
                 continue
             data.update(profile=profile, role='client')
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                assert scope['health_check']('regression'), out.getvalue()
+                assert scope['health_check']('regression', detailed=False), out.getvalue()
                 scope['link_test']('regression')
             assert not tcp.called, (profile, out.getvalue())
             assert 'not verified' in out.getvalue(), out.getvalue()
             count += 1
         data.update(profile='quic-tls', role='server')
         with contextlib.redirect_stdout(io.StringIO()):
-            assert scope['health_check']('regression')
+            assert scope['health_check']('regression', detailed=False)
             command.listeners = 'tcp LISTEN 0 128 127.0.0.1:3098 0.0.0.0:*\n'
-            assert not scope['health_check']('regression')
+            assert not scope['health_check']('regression', detailed=False)
         data.update(profile='tcp-tls', role='client')
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            assert not scope['health_check']('regression')
+            assert not scope['health_check']('regression', detailed=False)
             scope['link_test']('regression')
         assert tcp.call_count == 2
         assert 'TCP unreachable' in out.getvalue()

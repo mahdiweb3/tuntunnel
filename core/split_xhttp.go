@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -255,6 +256,21 @@ func runSplitXHTTP(ctx context.Context, cfg config, ready chan<- bound) error {
 		return err
 	}
 	defer cleanup()
+	if cfg.Mode == "split-xhttp-exit" && len(cfg.Token) == 32 {
+		proxy := h
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != cfg.XHTTPPath+"/.well-known/tt-check" {
+				proxy.ServeHTTP(w, r)
+				return
+			}
+			msg, err := hex.DecodeString(r.Header.Get("X-TT-Check"))
+			if err != nil || len(msg) != 48 || !hmac.Equal(msg[16:], mac(cfg.Token, msg[:16], 'q', 0)) {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(mac(cfg.Token, msg[:16], 'r', 0))
+		})
+	}
 
 	var b bound
 	if cfg.Mode == "split-xhttp-iran" {

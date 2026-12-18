@@ -157,7 +157,7 @@ def test_all_interactive_menus():
         'tuntunnel create --profile tt-tcp --iran-ip 1.1.1.1 --abroad-ip 2.2.2.2 --maps 443=443 --tune balance --pool 48 -y\n'
     )
     created = []
-    with patch.object(cli, 'create', side_effect=lambda ns: created.append((ns.profile, ns.name, ns.tunnel_port, ns.maps, ns.tune, ns.pool, ns.side, ns.restart_hours))):
+    with patch.object(cli, 'local_ips', return_value={'1.1.1.1'}), patch.object(cli, 'create', side_effect=lambda ns: created.append((ns.profile, ns.name, ns.tunnel_port, ns.maps, ns.tune, ns.pool, ns.side, ns.restart_hours))):
         run_inputs(cli.configure_from_benchmark, ['2', 'my-t', '31443', '80=80', '6'], body)
         run_inputs(cli.configure_from_benchmark, ['3'], body)
     assert created == [('tt-tcp', 'my-t', 31443, '80=80', 'balance', 48, 'iran', 6)], created

@@ -29,6 +29,7 @@ type mapping struct {
 
 type config struct {
 	Congestion string `json:"congestion,omitempty"`
+	Keepalive  int    `json:"keepalive,omitempty"`
 	Listen     string `json:"listen,omitempty"`
 	Connect    bool   `json:"connect"`
 	Peer       string `json:"peer,omitempty"`
@@ -753,11 +754,13 @@ func main() {
 	cdnSupport := flag.Bool("cdn-support", false, "check CDN support and exit")
 	udpSupport := flag.Bool("udp-support", false, "check UDP mapping support and exit")
 	ppSupport := flag.Bool("proxy-protocol-support", false, "check Proxy Protocol support and exit")
+	watchSupport := flag.Bool("watch-support", false, "check authenticated split probe support")
 	splitSupport := flag.Bool("split-xhttp-support", false, "check Split-XHTTP support and exit")
+	profileSupport := flag.Bool("profile-support", false, "check CUBIC and carrier keepalive support")
 	ccSupport := flag.Bool("socket-cc-support", false, "check per-carrier congestion support")
 	extraSupport := flag.Bool("extra-transports-support", false, "check httpmux/httpsmux/quantum/tun support and exit")
 	flag.Parse()
-	if *ccSupport || *cdnSupport || *udpSupport || *ppSupport || *splitSupport || *extraSupport {
+	if *watchSupport || *profileSupport || *ccSupport || *cdnSupport || *udpSupport || *ppSupport || *splitSupport || *extraSupport {
 		return
 	}
 	if *check != "" {

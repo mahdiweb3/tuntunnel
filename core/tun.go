@@ -293,7 +293,7 @@ func runTun(ctx context.Context, cfg config, ready chan<- bound) error {
 			if err != nil {
 				return nil
 			}
-			tuneConn(c, car.raw)
+			tuneConn(c, car.raw, car.keepalive())
 			go func(c net.Conn) {
 				if car.tlsServer != nil {
 					t := tls.Server(c, car.tlsServer)

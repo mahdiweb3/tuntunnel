@@ -16,8 +16,16 @@ for side in ir ab; do
     addr=10.74.8.1
     [ "$side" = ir ] || addr=10.74.8.2
     ip -n "tt-$side" link set lo up
+    if [ "$side" = ab ] && [ "${TT_TEST_AUTO:-0}" = 1 ]; then
+        ip -n tt-ab addr add 10.74.8.3/24 dev tt-ab
+        ip netns exec tt-ir iptables -A INPUT -s 10.74.8.3 -j DROP
+        ip netns exec tt-ir iptables -A OUTPUT -d 10.74.8.3 -j DROP
+    fi
     ip -n "tt-$side" addr add "$addr/24" dev "tt-$side"
 done
+if [ "${TT_TEST_AUTO:-0}" = 1 ]; then
+    ip -n tt-ab route replace 10.74.8.0/24 dev tt-ab src 10.74.8.2
+fi
 ip netns exec tt-ab ping -c 1 -W 2 10.74.8.1 >/dev/null
 bench_ir=10.74.8.1 bench_ab=10.74.8.2
 if [ "${TT_TEST_GRE:-0}" = 1 ]; then
@@ -74,8 +82,18 @@ case "${TT_TEST_BLOCK:-none}" in
     direct|reverse|both) set -- "$@" --profiles tt-tcp,tt-reverse-tcp ;;
 esac
 if [ "${TT_TEST_RELEASE:-0}" = 1 ]; then seconds=5 omit=1; fi
-run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --a-ip "$bench_ir" --b-ip "$bench_ab" --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 "$@" --output "$report" >"$scratch/abroad.log" 2>&1 || rc=$?
+if [ "${TT_TEST_AUTO:-0}" = 1 ]; then
+    export TT_PAIR_VIA=reality=10.74.8.1:47321
+    set -- --pair-port 47322 "$@"
+else
+    set -- --a-ip "$bench_ir" --b-ip "$bench_ab" "$@"
+fi
+run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 "$@" --output "$report" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
+if [ "${TT_TEST_AUTO:-0}" = 1 ]; then
+    grep -q 'Checking 10.74.8.1 / 10.74.8.3' "$scratch/abroad.log"
+    grep -q 'Verified byte exchange: 10.74.8.1 to 10.74.8.2' "$scratch/abroad.log"
+fi
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
 python3 - "$scratch/iran.log" "$report" "${TT_TEST_BLOCK:-none}" <<'PY'
 from pathlib import Path

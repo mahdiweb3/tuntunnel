@@ -2,6 +2,7 @@
 """Build embedded tuntunnel script without modifying installed copy."""
 import ast
 import base64
+import hashlib
 from pathlib import Path
 import subprocess
 import zlib
@@ -24,7 +25,10 @@ repls = [
 ]
 for target_node, new_lines in sorted(repls, key=lambda x: x[0].lineno, reverse=True):
     lines[target_node.lineno - 1:target_node.end_lineno] = new_lines
-cli = ''.join(lines)
+# Pin only locally built cores, never hashes supplied by a peer.
+cores = [root / '.tools' / 'tuntunnel-core', *root.glob('tuntunnel-core-linux-*')]
+pins = sorted({hashlib.sha256(p.read_bytes()).hexdigest() for p in cores if p.is_file()})
+cli = ''.join(lines).replace('QUICK_PINS = ()', f'QUICK_PINS = {tuple(pins)!r}')
 compile(cli, 'embedded-cli', 'exec')
 template = root / 'tunnel-extra.sh'
 if not template.exists():

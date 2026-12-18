@@ -135,5 +135,5 @@ for tag, notice in (('v3.0.10.1', True), ('v3.0.1.1', False), ('v2.99.99', False
     label = dict(options)['update']
     assert (label != 'Update TunTunnel') == notice, label
     if notice:
-        assert tag in label and '3.0.1.1' in label
+        assert ns['C_RED'] + '(New version available: ' + tag + ')' + ns['C_RST'] in label and '3.0.1.1' in label
 print('PASS: updater regression cases and main menu update notice')

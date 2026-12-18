@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.5.1.0'
+TT_VERSION = '3.5.5.0'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -118,7 +118,7 @@ PROFILES = [
     dict(id='bp-direct-kcp', engine='backpack', transport='kcp', direction='direct', udp=True, crypto='BackPack KCP/UDP (Direct: IR->AB)', url=BP),
 
     # === 12. BackPack Reverse Carriers ===
-    dict(id='tcp-stealth', engine='backpack', transport='stealth', crypto='BackPack Stealth Noise NNpsk0', url=BP),
+    dict(id='tcp-stealth', engine='backpack', transport='stealth', raw=True, crypto='BackPack Stealth Noise NNpsk0', url=BP),
     dict(id='faketcp-aes', engine='backpack', transport='pck', raw=True, crypto='BackPack FakeTCP AES-256', url=BP),
     dict(id='faketcp-pck', engine='backpack', transport='pck', raw=True, crypto='BackPack FakeTCP AES-256', url=BP),
     dict(id='kcp-aes', engine='backpack', transport='kcp', udp=True, crypto='BackPack KCP AES-256', url=BP),
@@ -219,7 +219,7 @@ def choose_workers(default=DEFAULT_WORKERS):
 
 def choose_objective():
     print(f'\n{B_LINE}')
-    print(f'  {B_TITLE}◆ Select Tunnel Usage Profile{B_RST}')
+    print(f'  {B_TITLE}◆ Select Speed Profile{B_RST}')
     print(B_LINE)
     for i, setting in enumerate(OBJECTIVES.values(), 1):
         print(f'  {B_TITLE}[{i}]{B_RST} {B_ACCENT}•{B_RST} \033[1;97m{setting["name"]:<11}{B_RST} {B_INFO}({setting["description"]}){B_RST}')
@@ -1095,6 +1095,10 @@ def run(argv, timeout=20):
 
 def find_tool(name):
     candidates = [root / 'bin' / name]
+    if name == 'tuntunnel-core' and os.environ.get('TE_SOURCE'):
+        folder = pathlib.Path(os.environ['TE_SOURCE']).resolve().parent
+        arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
+        candidates.extend([folder / f'tuntunnel-core-linux-{arch}', folder / '.tools' / name])
     staged = os.environ.get('TT_BIN_DIR')
     if staged:
         candidates.append(pathlib.Path(staged) / name)
@@ -1108,8 +1112,10 @@ def find_tool(name):
             continue
         if name == 'tuntunnel-core':
             try:
-                if any(run([str(p), flag], timeout=3)['code'] for flag in
-                       ('-extra-transports-support', '-split-xhttp-support', '-udp-support')):
+                flags = ['-extra-transports-support', '-split-xhttp-support', '-udp-support']
+                if os.environ.get('TT_QUICK_DIR'):
+                    flags.append('-profile-support')
+                if any(run([str(p), flag], timeout=3)['code'] for flag in flags):
                     continue
             except (OSError, RuntimeError):
                 continue
@@ -1269,7 +1275,16 @@ def dispatch(op, k):
         with ui_lock:
             ui_shown = draw_bench_board(sys.stderr, ui_shown, k.get('line'), k.get('live'), k.get('rows'))
         return True
-    if op == "ui_done":
+    if op == "stage_quick_core":
+        cache = os.environ.get('TT_QUICK_DIR')
+        core = root / 'bin' / 'tuntunnel-core'
+        if cache and core.is_file():
+            try:
+                shutil.copyfile(core, pathlib.Path(cache) / 'core')
+            except OSError as exc:
+                print(f'Quick-setup cache unavailable: {exc}', file=sys.stderr)
+        return True
+    if op == 'ui_done':
         with ui_lock:
             ui_shown = draw_bench_board(sys.stderr, ui_shown, k['text'])
         try:
@@ -1417,6 +1432,7 @@ with Server((sys.argv[1],int(sys.argv[2])),Echo) as server: server.serve_forever
             s=socket.socket(f);s.settimeout(k.get("timeout",3))
             t=time.monotonic()
             try:
+                if k.get("source"): s.bind((k["source"],0))
                 s.connect((k["ip"],k["port"]))
                 # Fresh random echo proves bytes reached remote endpoint, not local accept().
                 payload=secrets.token_bytes(32); s.sendall(payload); reply=b""
@@ -1822,6 +1838,42 @@ def check_path(a, b, ar, br):
             raise ValueError(f'{node.target}: chosen source routes through another interface; '
                              'use correct routed address/interface; script will not alter routing')
         print(f'Route {node.target}: {src["ip"]} dev={routes[0]["dev"]} to={dst["ip"]}')
+
+
+def first_path(a, b, iran_rows, abroad_rows):
+    for br in abroad_rows:
+        try:
+            preferred, _ = match_iran_network(a, br, iran_rows)
+        except ValueError:
+            preferred = None
+        for ar in sorted(iran_rows, key=lambda row: row != preferred):
+            if ar['family'] != br['family'] or ar['ip'] == br['ip']:
+                continue
+            if ar.get('kind') in OVERLAYS or br.get('kind') in OVERLAYS:
+                if ar.get('kind') != br.get('kind'):
+                    continue
+                if ar.get('outer_remote') and br.get('outer_remote') and not server_pair(ar,br):
+                    continue
+            print(f"Checking {ar['ip']} / {br['ip']} ...", flush=True)
+            try:
+                check_path(a, b, ar, br)
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f'Route unavailable: {exc}')
+                continue
+            for src, dst, left, right in ((a,b,ar,br), (b,a,br,ar)):
+                name = 'path-' + secrets.token_hex(6)
+                try:
+                    port = dst.call('port', ip=right['ip'])
+                    dst.call('echo', name=name, ip=right['ip'], port=port)
+                    sample = src.call('latency', source=left['ip'], ip=right['ip'], port=port, count=1, timeout=3)
+                    if sample['ms']:
+                        print(f"Verified byte exchange: {left['ip']} to {right['ip']}")
+                        return ar, br
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(f'Probe failed: {exc}')
+                finally:
+                    dst.call('stop', name=name)
+    raise RuntimeError('No working benchmark path: all candidate addresses exhausted.')
 
 
 GLOBAL_ALLOC_PORTS = set()
@@ -2321,7 +2373,7 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
                 for node, inf, outf in ((server, '--dport', '--sport'), (client, '--sport', '--dport')):
                     for ch, fl in (('PREROUTING', inf), ('OUTPUT', outf)):
                         rule = ['iptables', '-t', 'raw', '-A', ch, '-p', 'tcp', fl, str(tunnel), '-m', 'comment', '--comment', tag, '-j', 'NOTRACK']
-                        node.call('run', argv=rule, timeout=5)
+                        checked(node, rule, timeout=5)
                         notrack_applied.append((node, ['iptables', '-t', 'raw', '-D', *rule[4:]]))
             if p.get('outer_tls'):
                 cc = cc.replace(endpoint(loop, inner), endpoint(loop, bridge))
@@ -2557,7 +2609,7 @@ def setup_commands(report, top=4):
     out = []
     for pid in report.get('ranking', [])[:top]:
         r = rows.get(pid) or {}
-        cmd = (f'tuntunnel create --profile {pid} --iran-ip {a_ip} --abroad-ip {b_ip} '
+        cmd = (f'tuntunnel create --profile {pid} --iran-ip {a_ip} --abroad-ip {b_ip} --side iran '
                f'--maps {maps} --tune {obj} --pool {report.get("settings", {}).get("pool", 48)}')
         way = r.get('carrier_direction') or r.get('speed_orientation')
         if way in ('direct', 'reverse') and r.get('engine') != 'native':
@@ -2812,7 +2864,7 @@ def benchmark_batches(tasks, size, pause=8):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--role', choices=('iran', 'abroad'), help='Host role; omit for interactive choice')
-    parser.add_argument('--iran-host', help='Iran pairing IP/DNS (abroad role only)')
+    parser.add_argument('--iran-host', help='Iran pairing IP/Domain (abroad role only)')
     parser.add_argument('--iran-ssh', help='Use an authenticated SSH alias/user@host instead of TLS pairing (abroad role only)')
     parser.add_argument('--pair-via', type=pair_endpoint, action='append', default=[],
                         help=f'Preconfigured TCP stream ingress for pinned TLS: {PAIR_ENDPOINT_FORMAT}; repeatable')
@@ -2827,17 +2879,17 @@ def main():
     parser.add_argument('--concurrency', type=int, default=0, help='Parallel transports per batch (default: 25, maximum: 64; 8s between batches)')
     parser.add_argument('--profiles', help='Comma-separated IDs; default all (missing tools recorded skipped)')
     parser.add_argument('--camouflage', default='microsoft.com:443', help='TLS1.3 host:port for ShadowTLS/REALITY (HTTP/2 for gRPC/XHTTP)')
-    parser.add_argument('--objective', choices=OBJECTIVES, help='Usage profile; interactive selector after network selection')
-    parser.add_argument('--seconds', type=int, help='Override selected usage profile duration')
-    parser.add_argument('--rounds', type=int, help='Override selected usage profile trial count')
-    parser.add_argument('--streams', type=int, help='Override selected usage profile parallel streams')
+    parser.add_argument('--objective', choices=OBJECTIVES, help='Speed profile; interactive selector before path probes')
+    parser.add_argument('--seconds', type=int, help='Override selected speed profile duration')
+    parser.add_argument('--rounds', type=int, help='Override selected speed profile trial count')
+    parser.add_argument('--streams', type=int, help='Override selected speed profile parallel streams')
     parser.add_argument('--pool', type=int, default=48, help='BackPack connection_pool')
     parser.add_argument('--maps', default='443=443', help='Port maps put into the printed one-command setups (entry=target,...)')
     parser.add_argument('--omit', type=int, default=1, help='iperf warmup seconds')
     parser.add_argument('--start-timeout', type=int, default=12)
     parser.add_argument('--udp', action='store_true', help='Measure UDP app payload (not merely UDP carrier); TCP ranking is separate')
     parser.add_argument('--udp-rate', default='20M', help='iperf3 offered UDP rate PER STREAM')
-    parser.add_argument('--yes', action='store_true', help='Confirm ephemeral benchmark; requires explicit IPs')
+    parser.add_argument('--yes', action='store_true', help='Confirm ephemeral benchmark; auto-select path unless both IPs supplied')
     parser.add_argument('--output', default='tunnel-bench-results.json')
     for side in ('a', 'b'):
         for tool in ('backpack', 'sing-box', 'xray'):
@@ -2876,20 +2928,9 @@ def main():
             if role in ('2', 'abroad', 'foreign'):
                 opts.role = 'abroad'; break
             print(f'  {B_ERR}Invalid value: choose 1 (Iran), 2 (Abroad), or 0 (Back).{B_RST}')
-    if interactive:
+    if opts.role == 'abroad' and not opts.iran_ssh and not opts.pair_via:
         try:
-            if opts.role == 'abroad':
-                opts.iran_ssh = input('Iran SSH alias/user@host (Enter for TLS pairing): ').strip() or None
-            if not opts.iran_ssh:
-                opts.pair_port = int(input(f'Pairing TCP port [{opts.pair_port}]: ').strip() or opts.pair_port)
-                opts.pair_timeout = int(input(f'Pairing timeout seconds [{opts.pair_timeout}]: ').strip() or opts.pair_timeout)
-                if opts.role == 'abroad':
-                    paths = input(f'Optional preconfigured TCP ingresses ({PAIR_ENDPOINT_FORMAT}, comma-separated): ').strip()
-                    opts.pair_via = [pair_endpoint(path.strip()) for path in paths.split(',')] if paths else []
-        except EOFError:
-            return 0
-        except ValueError:
-            parser.error('Pairing port and timeout must be integers')
+            opts.pair_via = [pair_endpoint(v.strip()) for v in os.environ.get('TT_PAIR_VIA', '').split(',') if v.strip()]
         except argparse.ArgumentTypeError as exc:
             parser.error(str(exc))
     if not 1 <= opts.pair_port <= 65535:
@@ -2898,14 +2939,14 @@ def main():
         parser.error('--pair-timeout must be between 1 and 300')
     if opts.role == 'iran':
         if opts.a_ip or opts.b_ip or opts.yes or opts.inventory or opts.iran_ssh or opts.pair_via:
-            parser.error('Iran role only starts the one-use paired agent; choose networks on abroad server')
+            parser.error('Iran role only starts the one-use paired agent; networks are tested from the abroad server')
         return run_pair_server(opts.pair_bind, opts.pair_port, opts.pair_timeout)
     if opts.iran_ssh:
         if opts.iran_host or opts.pair_key or opts.pair_via or opts.iran_ssh == 'local':
             parser.error('--iran-ssh requires a remote SSH target and cannot be combined with --iran-host, --pair-key or --pair-via')
         iran_host = opts.iran_ssh
     else:
-        iran_host = opts.iran_host or input(f'  {B_TITLE}Iran server IP/DNS (0 to go back):{B_RST} ').strip()
+        iran_host = opts.iran_host or input(f'  {B_TITLE}Iran server IP/Domain (0 to go back):{B_RST} ').strip()
         if iran_host.lower() in ('0', 'b', 'back'):
             return 0
         if not iran_host or any(c.isspace() for c in iran_host):
@@ -2919,10 +2960,10 @@ def main():
                                    ('--concurrency', opts.concurrency, 0, MAX_WORKERS)]:
         if value is not None and not low <= value <= high:
             parser.error(f'{flag} must be {low}..{high}, got {value}')
-    if opts.yes and (not opts.a_ip or not opts.b_ip):
-        parser.error('--yes requires --a-ip and --b-ip; never auto-select a network')
+    if bool(opts.a_ip) != bool(opts.b_ip):
+        parser.error('Specify both --a-ip and --b-ip or neither')
     if opts.yes and not opts.objective and not opts.inventory:
-        parser.error('--yes requires --objective; never auto-select a usage profile')
+        parser.error('--yes requires --objective; never auto-select a speed profile')
     import re
     if not re.fullmatch(r'[1-9][0-9]*(?:\.[0-9]+)?[KMG]?', opts.udp_rate):
         parser.error('invalid --udp-rate')
@@ -2953,19 +2994,6 @@ def main():
             binary = node.inv['tools'].get('iperf3')
             if not binary or '--bidir' not in checked(node, [binary, '--help'], timeout=5):
                 raise RuntimeError(f'{node.target}: iperf3 with --bidir is required')
-        ar_all = [r for r in addresses(ai['addresses']) if usable(r)]
-        br_all = [r for r in addresses(bi['addresses']) if usable(r)]
-        if opts.a_ip and opts.b_ip:
-            show_networks('Iran', ai)
-            show_networks('Abroad', bi)
-            aa = choose(ar_all, 'Iran', opts.a_ip)
-            bb = choose(br_all, 'Abroad', opts.b_ip)
-        else:
-            shown = show_networks('Abroad', bi, candidates_only=True)
-            bb = choose(shown, 'Abroad', opts.b_ip)
-            aa, bb = match_iran_network(a, bb, ar_all)
-        check_path(a, b, aa, bb)
-        print('\nSelected path:', selected_path(aa, bb))
         opts.objective = opts.objective or choose_objective()
         tuning = OBJECTIVES[opts.objective]
         for name in ('seconds', 'rounds', 'streams'):
@@ -2974,11 +3002,20 @@ def main():
         print(f'Profile: {tuning["name"]}')
         if not opts.yes and not opts.concurrency:
             opts.concurrency = choose_workers()
+        ar_all = [r for r in addresses(ai['addresses']) if usable(r)]
+        br_all = [r for r in addresses(bi['addresses']) if usable(r)]
+        if opts.a_ip and opts.b_ip:
+            show_networks('Iran', ai)
+            show_networks('Abroad', bi)
+            aa = choose(ar_all, 'Iran', opts.a_ip)
+            bb = choose(br_all, 'Abroad', opts.b_ip)
+            check_path(a, b, aa, bb)
+        else:
+            aa, bb = first_path(a, b, network_candidates(ar_all), network_candidates(br_all))
+        print('\nSelected path:', selected_path(aa, bb))
         print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(PROFILES))}')
         print('Selected transports get a connection check. Reachable transports are speed-tested in both payload directions except Split-XHTTP, whose download is measured at the Foreign exit.')
         print('No service, firewall or sysctl changes.')
-        if not opts.yes and input('Start benchmark? [y/N] ').strip().lower() not in ('y', 'yes'):
-            return 0
         report = dict(schema=2, created_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                       objective=opts.objective,
                       a=dict(host='Iran (paired agent)', chosen=aa, inventory=ai),
@@ -3185,6 +3222,12 @@ def main():
         obj_slug = re.sub(r'[^A-Za-z0-9_-]+', '-', str(report.get('objective') or 'bench')).strip('-')
         saved_name = f"benchmark-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{obj_slug}.txt"
         txt_path = save_text_report(saved_text, filename=saved_name, keep=3)
+        if report['ranking']:
+            for node in nodes:
+                try:
+                    node.call('stage_quick_core', timeout=5)
+                except Exception as exc:
+                    print(f'Quick-setup core unavailable: {exc}', file=sys.stderr)
         # The local side already saved the report; send it only to the Iran peer.
         try:
             a.call('ui_done', text=buf.getvalue(), saved_text=saved_text, saved_name=txt_path.name, timeout=3)

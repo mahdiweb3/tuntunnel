@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.5.1.0'
+VERSION = '3.5.5.0'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -93,6 +93,8 @@ class Back(Exception):
 
 ROOT = Path('/etc/tunnel-extra')
 BIN = Path('/opt/tunnel-extra/bin')
+QUICK_CORE = None
+QUICK_PINS = ()
 SELF = Path('/usr/local/lib/tunnel-extra/tunnel-extra.sh')
 UNITS = Path('/etc/systemd/system')
 BUNDLE_RUNNER_SOURCE = None
@@ -466,7 +468,7 @@ def validate(d):
     net = ipaddress.ip_network(str(d.get('subnet', '10.203.88.0/30')), strict=False)
     if net.version != 4 or net.prefixlen > 30 or not net.is_private:
         raise ValueError('Private IPv4 /30 (or larger) subnet is required.')
-    if not d.get('maps') or len(d['maps']) > 64:
+    if not isinstance(d.get('maps'), list) or not d['maps'] or len(d['maps']) > 64 + int(isinstance(d['maps'][-1], _WatchMap)):
         raise ValueError('Between 1 and 64 port mappings are required.')
     used = set()
     for item in d['maps']:
@@ -689,12 +691,172 @@ def make_certificate(directory):
     (directory / 'cert.pem').chmod(0o600)
 
 
+class _WatchMap(dict):
+    # Only internally generated mappings can override the address, never imported JSON.
+    pass
+
+
+def map_host(d, m, key):
+    return '127.0.0.1' if isinstance(m, _WatchMap) else d[key]
+
+
+def watch_key(d):
+    return hashlib.sha256(('watch-v1:' + d['secret']).encode()).digest()
+
+
+def watch_port(d, entry=False):
+    used = {d['port'], d.get('adapter_port', d['port'] + 1)} | {m[k] for m in d['maps'] for k in ('entry','target')}
+    base = int.from_bytes(watch_key(d)[:4], 'big') % 16000
+    target = next_free_port(14999 + base, used)
+    return next_free_port(target, used) if entry else target
+
+
+def l3_watch(d):
+    p = PROFILES[d['profile']]
+    return p['engine'] in ('native','spoof') or p.get('transport') == 'tun'
+
+
+def watch_mac(d, nonce, kind):
+    import hmac
+    return hmac.digest(watch_key(d), nonce + kind + bytes(4), 'sha256')
+
+
+def watch_udp(d):
+    return l3_watch(d) or all(m['network']=='udp' for m in d['maps'])
+
+
+def watch_hosts(d):
+    if PROFILES[d['profile']].get('transport') == 'tun':
+        it = ipaddress.ip_network(d['subnet'], strict=False).hosts()
+        return str(next(it)), str(next(it))
+    return addresses(d) if l3_watch(d) else ('127.0.0.1', '127.0.0.1')
+
+
+def watch_probe(d, timeout=8, exit_only=False):
+    import ssl, http.client
+    nonce = secrets.token_bytes(16)
+    msg = nonce + watch_mac(d, nonce, b'q')
+    expected = watch_mac(d, nonce, b'r')
+    local, peer = watch_hosts(d)
+    try:
+        if PROFILES[d['profile']]['engine'] == 'split-xhttp':
+            host = {'0.0.0.0':'127.0.0.1','::':'::1'}.get(d['entry_bind'], str(d['entry_bind']))
+            port = d['maps'][0]['entry'] if d.get('proxy_protocol','off')=='off' else next_free_port(21000, {d['port'],d['adapter_port'],d['maps'][0]['entry'],d['maps'][0]['target'],d['download_port']})
+            if d.get('proxy_protocol','off')!='off':
+                host = '127.0.0.1'
+            if exit_only:
+                host, port = ('::1' if ':' in addresses(d)[1] else '127.0.0.1'), d['download_port']
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(cadata=d['certificate'])
+            ctx.check_hostname = False  # Trust only the pair certificate, issued for tunnel-extra.local.
+            conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=timeout)
+            try:
+                conn.request('GET',d['xhttp_path']+'/.well-known/tt-check',headers={'X-TT-Check':msg.hex()})
+                response = conn.getresponse()
+                return response.status==200 and secrets.compare_digest(response.read(32),expected)
+            finally:
+                conn.close()
+        if watch_udp(d):
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.bind((local,0))
+                sock.connect((peer,watch_port(d,not l3_watch(d))))
+                sock.send(msg)
+                return secrets.compare_digest(sock.recv(33),expected)
+        with socket.create_connection((local,watch_port(d,True)),timeout=timeout) as sock:
+            sock.sendall(msg)
+            with sock.makefile('rb') as r:
+                return secrets.compare_digest(r.read(32),expected)
+    except (OSError,http.client.HTTPException):
+        return False
+
+
+def watch_serve(d, stop, seen):
+    local, peer = watch_hosts(d)
+    udp = watch_udp(d)
+    engine = PROFILES[d['profile']]['engine']
+    pp = d.get('proxy_protocol','off') if engine=='tuntunnel-core' or (engine in CORE_WRAPPED and direction_for(d)=='direct') else 'off'
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as server:
+        if not udp:
+            server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        server.bind((peer, watch_port(d)))
+        server.settimeout(1)
+        if not udp:
+            server.listen(8)
+        while not stop.is_set():
+            conn = addr = None
+            try:
+                if udp:
+                    msg, addr = server.recvfrom(49)
+                    if addr[0]!=local:
+                        continue
+                else:
+                    conn,_ = server.accept()
+                    conn.settimeout(2)
+                    with conn.makefile('rb') as r:
+                        if pp!='off':
+                            if d['proxy_protocol']=='v1':
+                                if not r.readline(108).startswith(b'PROXY '): continue
+                            else:
+                                hdr = r.read(16)
+                                if len(hdr)!=16 or hdr[:12]!=b'\r\n\r\n\x00\r\nQUIT\n': continue
+                                size = int.from_bytes(hdr[14:],'big')
+                                if size>216: continue
+                                r.read(size)
+                        msg = r.read(48)
+                if len(msg)!=48 or not secrets.compare_digest(msg[16:],watch_mac(d,msg[:16],b'q')):
+                    continue
+                reply = watch_mac(d,msg[:16],b'r')
+                if conn is not None:
+                    conn.sendall(reply)
+                elif addr is not None:
+                    server.sendto(reply,addr)
+                seen.set()
+            except (TimeoutError, socket.timeout, ConnectionError):
+                pass
+            finally:
+                if conn is not None:
+                    conn.close()
+
+
+def watch_bundle(d, role, directory):
+    validate(d)
+    if l3_watch(d):
+        return config_bundle(d, role, directory)
+    if PROFILES[d['profile']]['engine'] == 'split-xhttp':
+        items = config_bundle(d, role, directory)
+        for item in items:
+            if item['name'] == 'split-exit.json':
+                item['config']['token'] = base64.b64encode(watch_key(d)).decode()
+        return items
+    port = watch_port(d)
+    network = 'udp' if all(m['network']=='udp' for m in d['maps']) else 'tcp'
+    probe = _WatchMap(entry=watch_port(d, True), target=port, network=network)
+    items = config_bundle(dict(d, maps=d['maps']+[probe]), role, directory)
+    for item in items:
+        cfg = item['config']
+        if item['engine']=='sing-box' and 'rules' in cfg.get('route', {}):
+            rules = cfg['route']['rules']
+            if rules[0].get('port') and port in rules[0]['port']:
+                rules[0]['port'].remove(port)
+                rules.insert(0,dict(rules[0],ip_cidr=['127.0.0.1/32'],port=[port]))
+        if item['engine']=='xray':
+            rules = cfg.get('routing',{}).get('rules',[])
+            if rules and rules[0].get('outboundTag')=='backend' and str(port) in rules[0]['port'].split(','):
+                rules[0]['port'] = ','.join(str(m['target']) for m in d['maps'])
+                rules.insert(0,dict(rules[0],ip=['127.0.0.1'],port=str(port)))
+    return items
+
+
 def make_config(d, role, directory):
     validate(d)
     side_for(d, role)
     directory = Path(directory)
+    opts = policy(d)
     want_cc = d.get('local_bbr3') and bbr_eligible(d)
-    cc = bbr3_name() if want_cc else None
+    cc = bbr3_name() if want_cc else opts.get('congestion')
+    if cc == 'default':
+        cc = None
     if want_cc and not cc:
         raise ValueError('BBRv3 not verified on this kernel. Restore engine default in Optimize.')
     p = PROFILES[d['profile']]
@@ -774,13 +936,23 @@ def make_config(d, role, directory):
             outbound['tcp_fast_open'] = True
             outbound['multiplex'] = dict(enabled=True, protocol=p['mux'], max_connections=tune(d).get('mux', d['pool']),
                                          min_streams=4, max_streams=128, padding=False)
+        if opts:
+            if transport == 'tuic':
+                inbound.update(opts)
+                outbound.update(opts)
+            else:
+                outbounds[-1].update(opts)
+                if 'tcp_keep_alive' in opts:
+                    inbounds[0].update(opts)
+                if transport == 'shadowtls':
+                    outbounds[0]['multiplex']['max_connections'] = tune(d)['mux']
         if role == 'server':
             return dict(log=dict(level='warn'), inbounds=inbounds, outbounds=[dict(type='direct', tag='backend')],
                         route=dict(rules=[dict(inbound=['tunnel'], ip_cidr=[d['target'] + ('/128' if ':' in d['target'] else '/32')],
                         port=sorted(set(m['target'] for m in d['maps'])), action='route', outbound='backend'),
                         dict(inbound=['tunnel'], action='reject')], final='backend'))
-        entries = [dict(type='direct', tag='entry' + str(m['entry']), listen=d['entry_bind'],
-                        listen_port=m['entry'], override_address=d['target'], override_port=m['target'],
+        entries = [dict(type='direct', tag='entry' + str(m['entry']), listen=map_host(d, m, 'entry_bind'),
+                        listen_port=m['entry'], override_address=map_host(d, m, 'target'), override_port=m['target'],
                         **({} if m['network'] == 'both' else dict(network=m['network']))) for m in d['maps']]
         return dict(log=dict(level='warn'), inbounds=entries, outbounds=outbounds, route=dict(final='tunnel'))
     if p['engine'] == 'xray':
@@ -788,8 +960,12 @@ def make_config(d, role, directory):
         real = p['transport'].startswith('reality-')
         net = p['transport'].split('-', 1)[1] if real else p['transport']
         stream = dict(network=net, security='reality' if real else 'none' if kcp else 'tls')
-        if cc:
-            stream['sockopt'] = dict(tcpCongestion=cc)
+        if cc or 'keepalive' in opts:
+            stream['sockopt'] = {}
+            if cc:
+                stream['sockopt']['tcpCongestion'] = cc
+            if 'keepalive' in opts:
+                stream['sockopt']['tcpKeepAliveIdle'] = opts['keepalive']
         if real:
             host = camouflage(d).rpartition(':')[0]
             priv, pub, sid = reality_keys(d['secret'])
@@ -806,6 +982,8 @@ def make_config(d, role, directory):
                                      certificates=[dict(usage='verify', certificateFile=cert, certificate=d['certificate'].splitlines())]))
             tr = p['transport']
             stream[tr + 'Settings'] = dict(serviceName='tunnel') if tr == 'grpc' else dict(path='/tunnel', **(dict(mode='auto') if tr == 'xhttp' else {}))
+        if net == 'grpc' and role == 'client':
+            stream['grpcSettings'].update(idle_timeout=60, health_check_timeout=20, permit_without_stream=True)
         protocol = 'vmess' if kcp else 'vless'
         if role == 'server':
             settings = dict(clients=[dict(id=d['secret'])], **({} if kcp else dict(decryption='none')))
@@ -818,14 +996,14 @@ def make_config(d, role, directory):
                         dict(type='field', inboundTag=['tunnel'], outboundTag='blocked')]))
         user = dict(id=d['secret'], **(dict(security=p['cipher']) if kcp else dict(encryption='none')))
         return dict(log=dict(loglevel='warning'),
-                    inbounds=[dict(tag='entry' + str(m['entry']), listen=d['entry_bind'], port=m['entry'],
-                    protocol='dokodemo-door', settings=dict(address=d['target'], port=m['target'],
+                    inbounds=[dict(tag='entry' + str(m['entry']), listen=map_host(d, m, 'entry_bind'), port=m['entry'],
+                    protocol='dokodemo-door', settings=dict(address=map_host(d, m, 'target'), port=m['target'],
                     network='tcp,udp' if m['network'] == 'both' else m['network'])) for m in d['maps']],
                     outbounds=[dict(tag='tunnel', protocol=protocol, settings=dict(vnext=[dict(address=remote,
                     port=d['port'], users=[user])]), streamSettings=stream)])
     if p['engine'] == 'backpack':
         transport = p['transport']
-        mappings = [f"{endpoint(d['entry_bind'], m['entry'])}={endpoint(d['target'], m['target'])}" for m in d['maps']]
+        mappings = [f"{endpoint(map_host(d, m, 'entry_bind'), m['entry'])}={endpoint(map_host(d, m, 'target'), m['target'])}" for m in d['maps']]
         has_udp = any(m['network'] in ('udp', 'both') for m in d['maps'])
         direction = d.get('direction', 'reverse')
         if direction == 'direct':
@@ -854,6 +1032,10 @@ def make_config(d, role, directory):
                 if transport == 'stealth':
                     local_ip = abroad if direction == 'reverse' else iran
                     cfg['local_addr'] = '127.0.0.1' if ipaddress.ip_address(remote).is_loopback else local_ip
+        if opts:
+            cfg.update(opts)
+            if 'connection_pool' in cfg:
+                cfg['connection_pool'] = d['pool']
         if transport in ('kcp', 'pck', 'xdi'):
             t = tune(d)
             fec = t.get('fec', 3)
@@ -863,7 +1045,7 @@ def make_config(d, role, directory):
         return cfg
     if p['engine'] == 'kariz':
         transport = p['transport']
-        profile_mode = p.get('mode', 'ultraspeed')
+        profile_mode = opts.get('profile', p.get('mode', 'ultraspeed'))
         is_entry = (role == 'client') if direction == 'direct' else (role == 'server')
         kariz_role = 'entry' if is_entry else 'exit'
         cfg = {
@@ -876,13 +1058,15 @@ def make_config(d, role, directory):
             },
             'log': {'level': 'warn'}
         }
+        if opts:
+            cfg['tuning'] = dict(buffer_size=opts['buffer_size'])
         if role == 'server':
             cfg['tunnel']['listen'] = endpoint(listen, d['port'])
         else:
             cfg['tunnel']['remote'] = endpoint(remote, d['port'])
         if is_entry:
             cfg['forwards'] = [
-                {'listen': endpoint(d['entry_bind'], m['entry']), 'target': endpoint(d['target'], m['target']), 'protocol': 'tcp+udp' if m['network'] == 'both' else m['network']}
+                {'listen': endpoint(map_host(d, m, 'entry_bind'), m['entry']), 'target': endpoint(map_host(d, m, 'target'), m['target']), 'protocol': 'tcp+udp' if m['network'] == 'both' else m['network']}
                 for m in d['maps']
             ]
         if transport == 'wss':
@@ -890,7 +1074,7 @@ def make_config(d, role, directory):
         return cfg
     if p['engine'] == 'backhaul':
         transport = p['transport']
-        mappings = [f"{endpoint(d['entry_bind'], m['entry'])}={endpoint(d['target'], m['target'])}" for m in d['maps']]
+        mappings = [f"{endpoint(map_host(d, m, 'entry_bind'), m['entry'])}={endpoint(map_host(d, m, 'target'), m['target'])}" for m in d['maps']]
         if role == 'server':
             return {
                 'server': {
@@ -923,13 +1107,20 @@ def make_config(d, role, directory):
         encrypted = transport in ('tls', 'wss', 'quic', 'grpc', 'h2', 'dtls')
         if role == 'server':
             listener = dict(type=transport)
+            if opts and transport == 'kcp':
+                listener['metadata'] = opts
             if encrypted:
                 listener['tls'] = dict(certFile=cert, keyFile=key)
             if transport == 'dtls':
                 listener['metadata'] = dict(mtu='1200', flightInterval='1000ms')  # gost dtls rejects zero defaults
+            metadata = dict(bind=direction == 'reverse')
+            if 'connectTimeout' in opts:
+                metadata.update({'readTimeout': opts['connectTimeout'], 'mux.maxStreamBuffer': opts['mux.maxStreamBuffer']})
             return dict(log=dict(level='warn'), services=[dict(name='tunnel', addr=endpoint(listen, d['port']),
-                listener=listener, handler=dict(type='relay', auth=auth, metadata=dict(bind=direction == 'reverse')))])
+                listener=listener, handler=dict(type='relay', auth=auth, metadata=metadata))])
         node = dict(name='peer', addr=endpoint(remote, d['port']), connector=dict(type='relay', auth=auth), dialer=dict(type=transport))
+        if opts:
+            node['dialer' if transport in ('kcp', 'quic') else 'connector']['metadata'] = opts
         if encrypted:
             node['dialer']['tls'] = dict(caFile=cert, serverName=d['server_name'], secure=True)
         if transport == 'dtls':
@@ -940,13 +1131,15 @@ def make_config(d, role, directory):
         for m in d['maps']:
             for network in ('tcp', 'udp') if m['network'] == 'both' else (m['network'],):
                 kind = ('r' if direction == 'reverse' else '') + network
-                services.append(dict(name=f"entry-{m['entry']}-{network}", addr=endpoint(d['entry_bind'], m['entry']),
+                services.append(dict(name=f"entry-{m['entry']}-{network}", addr=endpoint(map_host(d, m, 'entry_bind'), m['entry']),
                     listener=dict(type=kind, **(dict(chain='tunnel') if direction == 'reverse' else {})),
                     handler=dict(type=kind, **(dict(chain='tunnel') if direction == 'direct' else {})),
-                    forwarder=dict(nodes=[dict(name='backend', addr=endpoint(d['target'], m['target']))])))
+                    forwarder=dict(nodes=[dict(name='backend', addr=endpoint(map_host(d, m, 'target'), m['target']))])))
         return dict(log=dict(level='warn'), services=services, chains=[dict(name='tunnel', hops=[dict(name='peer', nodes=[node])])])
     if p['engine'] == 'rathole':
         transport = dict(type=p['transport'])
+        if opts:
+            transport['tcp'] = opts
         if p['transport'] == 'noise':
             transport['noise'] = dict(pattern='Noise_NN_25519_ChaChaPoly_BLAKE2s')
         elif p['transport'] == 'tls':
@@ -963,13 +1156,13 @@ def make_config(d, role, directory):
         services = {}
         for m in d['maps']:
             for network in ('tcp', 'udp') if m['network'] == 'both' else (m['network'],):
-                services[f"entry_{m['entry']}_{network}"] = dict(type=network, **({'bind_addr': endpoint(d['entry_bind'], m['entry'])} if role == 'server' else {'local_addr': endpoint(d['target'], m['target'])}))
+                services[f"entry_{m['entry']}_{network}"] = dict(type=network, **({'bind_addr': endpoint(map_host(d, m, 'entry_bind'), m['entry'])} if role == 'server' else {'local_addr': endpoint(map_host(d, m, 'target'), m['target'])}))
         cfg = dict(default_token=d['secret'], transport=transport, services=services)
         cfg['bind_addr' if role == 'server' else 'remote_addr'] = endpoint(listen if role == 'server' else remote, d['port'])
         return {role: cfg}
     if p['engine'] == 'tuntunnel-core':
         token = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + d['secret']).encode()).digest()).decode()
-        maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(d['target'], m['target']),
+        maps = [dict(entry=endpoint(map_host(d, m, 'entry_bind'), m['entry']), target=endpoint(map_host(d, m, 'target'), m['target']),
                      network=m['network']) for m in d['maps']]
         tr = p['transport']
         if tr == 'tun':
@@ -982,7 +1175,7 @@ def make_config(d, role, directory):
                 tun_local=iran_tun if is_iran else abroad_tun,
                 tun_remote=abroad_tun if is_iran else iran_tun,
                 tun_mtu=int(d.get('mtu', 1420)),
-                heartbeat_sec=15, idle_timeout_sec=90, maps=[],
+                heartbeat_sec=opts.get('heartbeat_sec', 15), idle_timeout_sec=opts.get('idle_timeout_sec', 90), maps=[],
             )
             if role == 'server':
                 tcfg.update(listen=endpoint(listen, d['port']), connect=False)
@@ -998,10 +1191,12 @@ def make_config(d, role, directory):
             if role == 'server':
                 return dict(listen=endpoint('127.0.0.1', d['port']), connect=False, mode=direction,
                             transport='wsmux' if 'mux' in tr else 'ws', ws_path=ws_path,
-                            pool=pool, token=token, maps=maps, **pp_kw)
+                            pool=pool, token=token, maps=maps, **opts, **pp_kw)
             return dict(peer=endpoint(remote, d['port']), connect=True, mode=direction, transport=tr,
-                        cdn=d['cdn'], ws_path=ws_path, pool=pool, token=token, maps=maps, **pp_kw)
+                        cdn=d['cdn'], ws_path=ws_path, pool=pool, token=token, maps=maps, **opts, **pp_kw)
         extra_kw = {'congestion': cc} if cc else {}
+        if 'keepalive' in opts:
+            extra_kw['keepalive'] = opts['keepalive']
         if tr in ('httpmux', 'httpsmux'):
             extra_kw.update(
                 mimic_domain=d.get('mimic_domain', 'www.cloudflare.com'),
@@ -1105,7 +1300,7 @@ def core_wrapped_bundle(d, role, directory):
     suffix = 'toml' if PROFILES[d['profile']]['engine'] in ('backhaul', 'rathole') else 'json'
     engine_item = dict(engine=PROFILES[d['profile']]['engine'], name=f'{role}.{suffix}', config=make_config(inner, role, directory))
     token = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + d['secret']).encode()).digest()).decode()
-    maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(d['target'], m['target']), network=m['network']) for m in d['maps']]
+    maps = [dict(entry=endpoint(map_host(d, m, 'entry_bind'), m['entry']), target=endpoint(map_host(d, m, 'target'), m['target']), network=m['network']) for m in d['maps']]
     pp_kw = {'proxy_protocol': d['proxy_protocol']} if d.get('proxy_protocol', 'off') != 'off' else {}
     if role == 'client':  # Iran: entries + core listener reached only through the engine
         core = dict(listen=endpoint('127.0.0.1', cp), connect=False, mode='reverse', token=token, maps=maps, **pp_kw)
@@ -1149,7 +1344,7 @@ def config_bundle(d, role, directory):
                 listen=endpoint(iran_listen_bind, iran_listen_port),
                 xhttp_path=d['xhttp_path'],
                 cert=cert, key=key,
-                max_streams=512, rotate_min_sec=90, rotate_max_sec=150,
+                max_streams=policy(d).get('max_streams', 512), rotate_min_sec=90, rotate_max_sec=150,
                 maps=[],
             )
             if uplink == 'reality':
@@ -1186,7 +1381,7 @@ def config_bundle(d, role, directory):
             xhttp_path=d['xhttp_path'],
             local_target=f"http://{endpoint(d['target'], target_port)}",
             cert=cert, key=key,
-            max_streams=512,
+            max_streams=policy(d).get('max_streams', 512),
             maps=[],
         )
         if uplink == 'reality':
@@ -1215,7 +1410,7 @@ def config_bundle(d, role, directory):
         pp = d.get('proxy_protocol', 'off')
         if pp != 'off' and side_for(d, role) == 'iran':
             _, abroad_addr = addresses(d)
-            pp_maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(abroad_addr, m['target']), network=m['network']) for m in d['maps']]
+            pp_maps = [dict(entry=endpoint(map_host(d, m, 'entry_bind'), m['entry']), target=endpoint(abroad_addr, m['target']), network=m['network']) for m in d['maps']]
             items.append(dict(engine='tuntunnel-core', name='pp.json', config=dict(mode='pp', proxy_protocol=pp, maps=pp_maps)))
         return items
     if engine in CORE_WRAPPED and direction_for(d) == 'direct':
@@ -1227,7 +1422,7 @@ def config_bundle(d, role, directory):
             hosts = ipaddress.ip_network(d.get('subnet', '10.203.88.0/30'), strict=False).hosts()
             next(hosts)
             abroad_tun = str(next(hosts))
-            pp_maps = [dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint(abroad_tun, m['target']), network=m['network']) for m in d['maps']]
+            pp_maps = [dict(entry=endpoint(map_host(d, m, 'entry_bind'), m['entry']), target=endpoint(abroad_tun, m['target']), network=m['network']) for m in d['maps']]
             items.append(dict(engine='tuntunnel-core', name='pp.json', config=dict(mode='pp', proxy_protocol=pp, maps=pp_maps)))
         return items
     if pp != 'off' and engine != 'tuntunnel-core' and side_for(d, role) == 'iran':
@@ -1235,11 +1430,14 @@ def config_bundle(d, role, directory):
         inner_maps, pp_maps = [], []
         base = 21000
         for m in d['maps']:
+            if isinstance(m, _WatchMap):
+                inner_maps.append(m)
+                continue
             internal = next_free_port(base, forbidden)
             forbidden.add(internal)
             base = internal
             inner_maps.append(dict(m, entry=internal))
-            pp_maps.append(dict(entry=endpoint(d['entry_bind'], m['entry']), target=endpoint('127.0.0.1', internal), network=m['network']))
+            pp_maps.append(dict(entry=endpoint(map_host(d, m, 'entry_bind'), m['entry']), target=endpoint('127.0.0.1', internal), network=m['network']))
         inner_d = dict(d, entry_bind='127.0.0.1', maps=inner_maps, proxy_protocol='off')
         return config_bundle(inner_d, role, directory) + [
             dict(engine='tuntunnel-core', name='pp.json', config=dict(mode='pp', proxy_protocol=pp, maps=pp_maps))
@@ -1253,26 +1451,23 @@ def config_bundle(d, role, directory):
     ap = d.get('adapter_port', d['port'] + 1)
     if engine in ('sing-box', 'xray'):
         uid = str(uuid.uuid5(uuid.NAMESPACE_DNS, d['secret']))
+        inner = dict(d, direction='direct', carrier='none', iran_ip=abroad, abroad_ip=iran, target='127.0.0.1',
+                     entry_bind='127.0.0.1', maps=[dict(entry=ap, target=ap, network='both')])
+        outer_cfg = make_config(inner, role, directory)
         if role == 'server':
-            inner = dict(d, direction='direct', iran_ip=iran, abroad_ip=abroad, target='127.0.0.1',
-                         entry_bind='127.0.0.1', maps=[dict(entry=ap, target=ap, network='both')])
-            outer_cfg = make_config(inner, 'server', directory)
             listen = '::' if ':' in iran else '0.0.0.0'
             portal_cfg = dict(
                 log=dict(loglevel='warning'),
                 inbounds=[dict(tag='portal-in', listen='127.0.0.1', port=ap, protocol='vless',
                                settings=dict(clients=[dict(id=uid, reverse=dict(tag='portal'))], decryption='none'))]
-                         + [dict(tag='entry' + str(m['entry']), listen=d['entry_bind'], port=m['entry'],
-                                 protocol='dokodemo-door', settings=dict(address=d['target'], port=m['target'],
+                         + [dict(tag='entry' + str(m['entry']), listen=map_host(d, m, 'entry_bind'), port=m['entry'],
+                                 protocol='dokodemo-door', settings=dict(address=map_host(d, m, 'target'), port=m['target'],
                                  network='tcp,udp' if m['network'] == 'both' else m['network'])) for m in d['maps']],
                 outbounds=[dict(tag='blocked', protocol='blackhole')],
                 routing=dict(rules=[dict(type='field', inboundTag=['entry' + str(m['entry']) for m in d['maps']], outboundTag='portal')]),
             )
             return [dict(engine=engine, name='server.json', config=outer_cfg),
                     dict(engine='xray', name='adapter.json', config=portal_cfg)]
-        inner = dict(d, direction='direct', iran_ip=abroad, abroad_ip=iran, target='127.0.0.1',
-                     entry_bind='127.0.0.1', maps=[dict(entry=ap, target=ap, network='both')])
-        outer_cfg = make_config(inner, 'client', directory)
         bridge_cfg = dict(
             log=dict(loglevel='warning'),
             outbounds=[dict(tag='bridge-out', protocol='vless',
@@ -1323,7 +1518,8 @@ def link_commands(d, role):
                       'peer', keys['iran_pub'], 'allowed-ips', f'{iran_addr}/32']
         return [['ip', 'link', 'add', dev, 'type', 'wireguard'], wg_cmd,
                 ['ip', 'addr', 'replace', f'{addr}/{prefix}', 'dev', dev],
-                ['ip', 'link', 'set', dev, 'mtu', str(int(d.get('mtu', 1280))), 'up']]
+                ['ip', 'link', 'set', dev, 'mtu', str(int(d.get('mtu', 1280))),
+                 *(['txqueuelen', str(policy(d)['txqueuelen'])] if tune(d) else []), 'up']]
     if d['carrier'] == 'gre':
         create_cmd = ['ip', 'tunnel', 'add', dev, 'mode', 'gre', 'local', local, 'remote', remote, 'ttl', '255', 'key', str(d['link_id'])]
         mtu = 1472
@@ -1337,7 +1533,7 @@ def link_commands(d, role):
         create_cmd = ['ip', 'link', 'add', dev, 'type', 'vxlan', 'id', str(d['link_id']), 'local', local, 'remote', remote, 'dstport', str(d['vxlan_port']), 'nolearning']
         mtu = 1450
     return [create_cmd, ['ip', 'addr', 'replace', f'{addr}/{prefix}', 'dev', dev],
-            ['ip', 'link', 'set', dev, 'mtu', str(int(d.get('mtu', mtu))), 'txqueuelen', '10000', 'up']]
+            ['ip', 'link', 'set', dev, 'mtu', str(int(d.get('mtu', mtu))), 'txqueuelen', str(policy(d).get('txqueuelen', 10000)), 'up']]
 
 
 def _native_nat_cleanup(name, ipt):
@@ -1436,25 +1632,25 @@ def _link_action(d, role, up):
                      '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
 
 
-def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_split_xhttp=False, require_extra=False, require_cc=False):
+def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_split_xhttp=False, require_extra=False, require_cc=False, require_profile=False):
     """tuntunnel-core: local build first, else the checksummed asset of this tuntunnel release."""
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
     if not arch:
         raise RuntimeError('Unsupported CPU architecture.')
     flags = [flag for required, flag in ((require_cdn, '-cdn-support'), (require_udp, '-udp-support'),
                                          (require_pp, '-proxy-protocol-support'),
-                                         (require_split_xhttp, '-split-xhttp-support'),
-                                         (require_extra, '-extra-transports-support'), (require_cc, '-socket-cc-support')) if required]
+                                         (require_split_xhttp, '-split-xhttp-support'), (require_split_xhttp, '-watch-support'),
+                                         (require_extra, '-extra-transports-support'), (require_cc, '-socket-cc-support'), (require_profile, '-profile-support')) if required]
     def supported(path):
         return path.is_file() and os.access(path, os.X_OK) and all(
             run([str(path), flag], check=False, timeout=5).returncode == 0 for flag in flags)
-    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '') + ('-ext' if require_extra else '') + ('-cc' if require_cc else '')
+    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '') + ('-ext' if require_extra else '') + ('-cc' if require_cc else '') + ('-profile' if require_profile else '')
     target = BIN / f'tuntunnel-core-{VERSION}{suffix}'
     for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
-                 _self_path().parent / '.tools' / 'tuntunnel-core', target,
+                 _self_path().parent / '.tools' / 'tuntunnel-core', target, QUICK_CORE,
                  *(Path(p) for p in (shutil.which('tuntunnel-core'), '/usr/local/bin/tuntunnel-core') if p),
                  *sorted(BIN.glob('tuntunnel-core-*'), reverse=True)):
-        if supported(cand):
+        if cand and supported(cand):
             if cand.resolve() != target.resolve():
                 BIN.mkdir(parents=True, exist_ok=True)
                 with tempfile.TemporaryDirectory(dir=BIN) as tmp:
@@ -1646,6 +1842,8 @@ def engine_argv(engine, binary, config, check=False):
                         lines.append('[[forward]]')
                         for k, v in fwd.items():
                             lines.append(f'{k} = {json.dumps(v)}')
+                if 'tuning' in c:
+                    lines.extend(['[tuning]', f"buffer_size = {int(c['tuning']['buffer_size'])}"])
                 lines.append('[log]')
                 lines.append(f'level = {json.dumps(c["log"]["level"])}')
                 toml_p = cfg_p.with_suffix('.toml')
@@ -1693,9 +1891,10 @@ def engine_argv(engine, binary, config, check=False):
 def stage_bundle(d, role, directory):
     commands = []
     primary = None
-    for item in config_bundle(d, role, directory):
+    for item in watch_bundle(d, role, directory):
         if item['engine'] == 'tuntunnel-core':
             binary = core_binary(require_cdn=bool(d.get('cdn')), require_cc=bool(item['config'].get('congestion')),
+                                 require_profile='keepalive' in item['config'] or item['config'].get('congestion') == 'cubic',
                                  require_udp=any(m.get('network') in ('udp', 'both') for m in item['config'].get('maps', [])),
                                  require_pp=item['config'].get('proxy_protocol', 'off') in ('v1', 'v2'),
                                  require_split_xhttp=item['config'].get('mode') in ('split-xhttp-iran', 'split-xhttp-exit'),
@@ -1766,25 +1965,167 @@ def unit_name(name, link=False, adapter=False):
     return f'tunnel-extra-{name}.service'
 
 
+def watch_unit(name):
+    return f'tunnel-extra-watch@{name_ok(name)}.service'
+
+
+def watch_status(name):
+    unit = watch_unit(name)
+    if not (UNITS / unit).exists():
+        return None, 'not installed'
+    if unit_props(unit).get('ActiveState') != 'active':
+        return False, 'inactive'
+    try:
+        data = json.loads((ROOT / 'tunnels' / name / 'watch.json').read_text())
+        age = int(time.time()) - data['checked']
+        if not 0 <= age <= 90:
+            return False, 'stale'
+        if data['ok'] is True:
+            return True, f"{data['scope']} verified {age}s ago"
+        return False, f"{data['misses']} missed, {data['retries']} reconnects"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, 'waiting for first check'
+
+
+def install_watch(d):
+    name = d['name']
+    write(UNITS / watch_unit(name), f"""[Unit]
+Description=TunTunnel data path watchdog {name}
+After={unit_name(name)}
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={SELF} watch-run {name}
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+""", 0o644)
+
+
+def watch_action(d, failures, retries, next_retry, now):
+    threshold = 3 if d['role']=='client' else 5
+    if failures < threshold or now < next_retry:
+        return retries, next_retry
+    unit = unit_name(d['name'])
+    units = [unit]
+    if d['carrier']!='none' and PROFILES[d['profile']]['engine']!='native':
+        link = unit_name(d['name'],link=True)
+        if retries or not (Path('/sys/class/net') / device(d)).exists():
+            units.insert(0,link)
+    if (UNITS / unit_name(d['name'],adapter=True)).exists():
+        units.append(unit_name(d['name'],adapter=True))
+    delay = min(1800, 120 * 2**min(retries,4))
+    print(f'{unit}: {failures} missed checks; reconnect, cooldown {delay}s',flush=True)
+    run(['systemctl','--no-block','try-restart',*units])
+    return retries+1, now+delay
+
+
+def watch_run(d):
+    import threading
+    validate(d)
+    name = d['name']
+    unit = unit_name(name)
+    entry = side_for(d,d['role'])=='iran'
+    split = PROFILES[d['profile']]['engine']=='split-xhttp'
+    path = ROOT/'tunnels'/name/'watch.json'
+    path.unlink(missing_ok=True)
+    failures = retries = next_retry = 0
+    stop, seen = threading.Event(), threading.Event()
+    worker = None
+    last = None
+    while True:
+        state = unit_props(unit).get('ActiveState')
+        if state == 'inactive':
+            return
+        if state == 'failed' and time.monotonic() >= next_retry:
+            run(['systemctl', '--no-block', 'start', unit], check=False)
+            next_retry = time.monotonic() + min(1800, 120 * 2**min(retries, 4))
+            retries += 1
+        if state != 'active':
+            time.sleep(5)
+            continue
+        if not entry and not split and (worker is None or not worker.is_alive()):
+            worker = threading.Thread(target=watch_serve,args=(d,stop,seen),daemon=True)
+            worker.start()
+        if entry:
+            ok = watch_probe(d)
+        elif split:
+            ok = watch_probe(d,exit_only=True)
+        else:
+            ok = seen.wait(35)
+            seen.clear()
+        if unit_props(unit).get('ActiveState')!='active':
+            continue
+        if ok:
+            failures = retries = next_retry = 0
+        else:
+            failures += 1
+            retries,next_retry = watch_action(d,failures,retries,next_retry,time.monotonic())
+        label = 'verified' if ok else 'no verified reply'
+        if ok != last:
+            print(f'{unit}: {label}',flush=True)
+            last = ok
+        write(path,json.dumps(dict(checked=int(time.time()),ok=ok,misses=failures,retries=retries,
+                                   scope='exit listener' if split and not entry else 'tunnel path')))
+        if entry or split:
+            time.sleep(25)
+
+
+def check_entry_ports(d, role):
+    import errno
+    entry = side_for(d, role) == 'iran'
+    if l3_watch(d):
+        return
+    binds = [(d['entry_bind'], m['entry'], m['network']) for m in d['maps']] if entry else []
+    if PROFILES[d['profile']]['engine'] != 'split-xhttp':
+        binds.append(('127.0.0.1', watch_port(d, entry), 'udp' if watch_udp(d) else 'tcp'))
+    for host, number, network in binds:
+        for proto, kind in (('tcp', socket.SOCK_STREAM), ('udp', socket.SOCK_DGRAM)):
+            if network not in (proto, 'both'):
+                continue
+            with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, kind) as sock:
+                if kind == socket.SOCK_STREAM:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.bind((host, int(number)))
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        owners = [t['name'] for t in all_tunnels() if t['name'] != d['name']
+                                  and t.get('role') in ('client', 'server') and side_for(t, t['role']) == 'iran'
+                                  and any(m['entry'] == number and m['network'] in (proto, 'both') for m in t['maps'])]
+                        hint = ' Also mapped by: ' + ', '.join(owners) + '.' if owners else ''
+                        raise RuntimeError(f'{proto} {endpoint(host, number)} already in use.{hint} Choose another entry port or stop its owner first (ss -lntup).') from exc
+                    raise
+
+
+def copy_tunnel(src, dst):
+    return shutil.copytree(src, dst, ignore=lambda folder, names: [
+        name for name in names if (Path(folder) / name).is_socket()])
+
+
 def install(d, role, staged, binary):
     root_required()
     prerequisites()
     folder = ROOT / 'tunnels' / d['name']
-    names = [unit_name(d['name'], adapter=True), unit_name(d['name']), unit_name(d['name'], link=True)]
+    names = [watch_unit(d['name']), unit_name(d['name'], adapter=True), unit_name(d['name']), unit_name(d['name'], link=True)]
     previous_units = {name: (UNITS / name).read_bytes() if (UNITS / name).exists() else None for name in names}
     active = {name: run(['systemctl', 'is-active', '--quiet', name], check=False).returncode == 0 for name in names}
     enabled = {name: run(['systemctl', 'is-enabled', '--quiet', name], check=False).returncode == 0 for name in names}
     with tempfile.TemporaryDirectory(prefix='te-rollback-') as tmp:
         saved = Path(tmp) / 'tunnel'
         if folder.exists():
-            shutil.copytree(folder, saved)
+            copy_tunnel(folder, saved)
         try:
             for name in names:
                 if previous_units[name] is not None:
                     run(['systemctl', 'stop', name], check=False)
+            check_entry_ports(d, role)
             _install(d, role, staged, binary)
             for name in names:
-                if name not in {unit_name(d['name']),
+                if name not in {unit_name(d['name']), watch_unit(d['name']),
                                 unit_name(d['name'], adapter=True) if (folder / 'adapter.json').exists() and not (folder / 'bundle.json').exists() else '',
                                 unit_name(d['name'], link=True) if d['carrier'] != 'none' else ''}:
                     run(['systemctl', 'disable', name], check=False)
@@ -1857,13 +2198,15 @@ def _install(d, role, staged, binary):
         if str(staged) in txt:
             write(f, txt.replace(str(staged), str(folder)))
     engine = PROFILES[d['profile']]['engine']
+    install_watch(d)
     units = []
     if engine == 'native':
         service = UNITS / unit_name(d['name'])
         write(service, f'''[Unit]
 Description=Tunnel Extra {d['name']} ({d['profile']} {role})
 After=network-online.target
-Wants=network-online.target
+Wants=network-online.target {watch_unit(d['name'])}
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -1880,6 +2223,7 @@ WantedBy=multi-user.target
             run(['systemctl', 'enable', '--now', item])
         for item in units:
             run(['systemctl', 'is-active', '--quiet', item])
+        run(['systemctl', 'start', watch_unit(d['name'])])
         return
     if d['carrier'] != 'none':
         link_action(d, role, up=True)
@@ -1923,15 +2267,18 @@ WantedBy=multi-user.target
     write(service, f'''[Unit]
 Description=Tunnel Extra {d['name']} ({d['profile']} {role})
 After={after}
-Wants=network-online.target
+Wants=network-online.target {watch_unit(d['name'])}
+StartLimitIntervalSec=0
 {requires}[Service]
 Type=simple
 UMask=0077
 WorkingDirectory={folder}
 ExecStart={command}
 Restart=always
-RestartSec=2
-{f"RuntimeMaxSec={int(d['restart_hours'])}h" + chr(10) if int(d.get('restart_hours') or 0) > 0 else ""}LimitNOFILE=1048576
+RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=2min
+{f"RuntimeMaxSec={int(d['restart_hours'])}h" + chr(10) if role == 'client' and int(d.get('restart_hours') or 0) > 0 else ""}LimitNOFILE=1048576
 {go_memory_policy(d, heap)}
 NoNewPrivileges=true
 PrivateTmp=true
@@ -1948,6 +2295,8 @@ WantedBy=multi-user.target
 Description=Tunnel Extra Reverse Adapter {d['name']}
 After={service.name}
 Requires={service.name}
+PartOf={service.name}
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -1955,7 +2304,9 @@ UMask=0077
 WorkingDirectory={folder}
 ExecStart={acommand}
 Restart=always
-RestartSec=2
+RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=2min
 LimitNOFILE=1048576
 {go_memory_policy(d)}
 NoNewPrivileges=true
@@ -1970,6 +2321,7 @@ WantedBy=multi-user.target
         run(['systemctl', 'enable', '--now', item])
     for item in units:
         run(['systemctl', 'is-active', '--quiet', item])
+    run(['systemctl', 'start', watch_unit(d['name'])])
 
 
 def load(name):
@@ -1986,8 +2338,9 @@ def show(d, role, status='active', *, include_link=True):
     here_side = side_for(d, role)
     print(f"\nTunnel: {d['name']} | Profile: {d['profile']} ({PROFILES[d['profile']]['engine']}) | Direction: {direction} | Role: {role}")
     pp_txt = f" | Proxy Protocol: {d['proxy_protocol']}" if d.get('proxy_protocol', 'off') != 'off' else ''
-    rh_txt = f" | Auto-Restart: every {int(d['restart_hours'])}h" if int(d.get('restart_hours') or 0) > 0 else ''
+    rh_txt = f" | Dialer auto-restart: every {int(d['restart_hours'])}h" if int(d.get('restart_hours') or 0) > 0 else ''
     print(f"Servers: Iran {d['iran_ip']} <-> Abroad {d['abroad_ip']}")
+    print('Watchdog:', watch_status(d['name'])[1])
     tune_txt = f" | Tune: {d['tune']}" if d.get('tune') else ''
     print(f"Carrier: {d['carrier']} | Endpoints: {iran} <-> {abroad}:{d['port']} | Pool: {d.get('pool', 48)}{tune_txt}{pp_txt}{rh_txt}")
     if PROFILES[d['profile']]['engine'] == 'spoof':
@@ -1997,6 +2350,8 @@ def show(d, role, status='active', *, include_link=True):
         print(f"Client link: tuntunnel share {d['name']} <CLIENT_UUID>")
     for m in d['maps']:
         print(f"Forward: {d['entry_bind']}:{m['entry']} -> {d['target']}:{m['target']} ({m['network']})")
+    if d.get('tune'):
+        print('Profile settings: ' + policy_label(d))
     if d.get('local_bbr3'):
         print('Local TCP policy: BBRv3 requested' + ('' if bbr3_name() else ' (kernel support not verified)'))
     print(f'Service: {unit_name(d["name"])} ({status})')
@@ -2056,6 +2411,23 @@ def share_split_xhttp(name, client_uuid):
     return link
 
 
+def local_ips():
+    links = json.loads(run(['ip', '-j', 'addr', 'show']).stdout)
+    return {str(ipaddress.ip_address(a['local'])) for link in links for a in link.get('addr_info', [])}
+
+
+def install_role(d, side, requested, dry_run=False):
+    role = 'server' if side_for(d, 'server') == side else 'client'
+    if requested not in ('auto', role):
+        raise ValueError(f"{side} requires --role {role} for {direction_for(d)} mode.")
+    if not dry_run:
+        ips = local_ips()
+        peer = 'abroad' if side == 'iran' else 'iran'
+        if valid_ip(d[peer + '_ip']) in ips and valid_ip(d[side + '_ip']) not in ips:
+            raise ValueError('Wrong host. Create on Iran; apply the Iran link on Foreign.')
+    return role
+
+
 def create(args):
     if args.iran_ip == args.abroad_ip and not ipaddress.ip_address(args.iran_ip).is_loopback:
         raise ValueError('Iran IP and Foreign IP must not be identical.')
@@ -2091,7 +2463,7 @@ def create(args):
     validate(data)
     if args.side != 'iran':
         raise ValueError('Create runs on the Iran server only. On the Foreign server run: tuntunnel join --code <Iran link>')
-    role = args.role if args.role != 'auto' else ('server' if side_for(data, 'server') == args.side else 'client')
+    role = install_role(data, args.side, args.role, args.dry_run)
     if args.dry_run:
         print(setup_link(data))
         return
@@ -2099,6 +2471,8 @@ def create(args):
     if data['carrier'] != 'none':
         print('Private endpoints: ' + ' <-> '.join(addresses(data)))
     confirm_install(args.yes)
+    if not (ROOT / 'tunnels' / data['name']).exists():
+        check_entry_ports(data, role)
     with tempfile.TemporaryDirectory(prefix='te-stage-') as temp:
         staged = Path(temp) / data['name']
         staged.mkdir(mode=0o700)
@@ -2114,7 +2488,7 @@ def join(args):
     data = decode_code(args.code)
     if args.name:
         data['name'] = name_ok(args.name)
-    role = args.role if args.role != 'auto' else ('server' if side_for(data, 'server') == args.side else 'client')
+    role = install_role(data, args.side, args.role, args.dry_run)
     if args.dry_run:
         print(json.dumps(dict(data, role=role), indent=2))
         return
@@ -2421,13 +2795,13 @@ def parse_saved_setups(text, *, tested=False):
         if s.startswith('tuntunnel create '):
             try:
                 argv = shlex.split(s)[2:]
-                allowed = {'--profile', '--iran-ip', '--abroad-ip', '--maps', '--tune', '--pool', '--direction'}
+                allowed = {'--side', '--profile', '--iran-ip', '--abroad-ip', '--maps', '--tune', '--pool', '--direction'}
                 if argv and argv[-1] == '-y':
                     argv.pop()
                 if len(argv) % 2 or not set(argv[::2]) <= allowed:
                     continue
                 ns = parser().parse_args(['create', *argv])
-                if not ns.profile or not ns.iran_ip or not ns.abroad_ip:
+                if ns.side != 'iran' or not ns.profile or not ns.iran_ip or not ns.abroad_ip:
                     continue
             except (ValueError, SystemExit):
                 continue
@@ -2446,6 +2820,26 @@ def configure_from_benchmark(text):
         except (EOFError, KeyboardInterrupt):
             pass
         return
+    ips = local_ips()
+    pair = setups[0][1]
+    iran, abroad = valid_ip(pair.iran_ip), valid_ip(pair.abroad_ip)
+    if any((valid_ip(ns.iran_ip), valid_ip(ns.abroad_ip)) != (iran, abroad) for _, ns, _ in setups):
+        raise ValueError('Mixed server pairs in benchmark report.')
+    if (iran in ips) == (abroad in ips):
+        raise ValueError('Cannot identify local benchmark endpoint. Check the selected IPs on both hosts.')
+    if abroad in ips:
+        print(f'Foreign host {abroad}. Create on Iran ({iran}) first. Paste its link here or press 0 to return.')
+        try:
+            code = menu_input('Iran setup link: ').strip()
+        except EOFError:
+            return
+        if code.lower() in ('', '0', 'b', 'back'):
+            return
+        data = decode_code(code)
+        if (valid_ip(data['iran_ip']), valid_ip(data['abroad_ip'])) != (iran, abroad):
+            raise ValueError('Setup link does not match this benchmark pair.')
+        join(argparse.Namespace(code=code, side='abroad', role='auto', name=None, dry_run=False, yes=False))
+        return
     opts = [(str(i), f"Configure #{i}: {pid}  (tune={ns.tune or 'default'}, pool={ns.pool})")
             for i, (pid, ns, _) in enumerate(setups, 1)]
     opts.append(('back', 'Back to Benchmark Menu'))
@@ -2463,7 +2857,7 @@ def configure_from_benchmark(text):
         ns.maps = prompt('Port mappings (entry=target, comma-separated)', ns.maps or '443=443',
                          validator=lambda v: v if parse_maps(v, ns.network or 'both') else v)
         if PROFILES[pid]['engine'] != 'native':
-            ns.restart_hours = prompt('Auto-restart every N hours on both servers (0 = off, 1-168)', '0',
+            ns.restart_hours = prompt('Auto-restart every N hours on dialing side (0 = off, 1-168)', '0',
                                       validator=restart_interval, zero_is_value=True)
     except Back:
         return
@@ -2472,14 +2866,40 @@ def configure_from_benchmark(text):
     create(ns)
 
 
+def run_benchmark_setup():
+    global QUICK_CORE
+    before = {p.name: p.stat().st_mtime_ns for p, _ in saved_benchmarks()}
+    with tempfile.TemporaryDirectory(prefix='tt-quick-') as cache:
+        previous = os.environ.get('TT_QUICK_DIR')
+        os.environ['TT_QUICK_DIR'] = cache
+        try:
+            _run_benchmark_engine()
+        finally:
+            if previous is None:
+                os.environ.pop('TT_QUICK_DIR', None)
+            else:
+                os.environ['TT_QUICK_DIR'] = previous
+        after = saved_benchmarks()
+        if not after:
+            return
+        path = after[0][0]
+        if before.get(path.name) == path.stat().st_mtime_ns:
+            return
+        core = Path(cache) / 'core'
+        if core.is_file() and hashlib.sha256(core.read_bytes()).hexdigest() in QUICK_PINS:
+            core.chmod(0o700)
+            QUICK_CORE = core
+        try:
+            configure_from_benchmark(path.read_text(encoding='utf-8', errors='replace'))
+        finally:
+            QUICK_CORE = None
+
+
 def find_best_tunnel_wizard():
     while True:
         saved = saved_benchmarks(limit=3)
         if not saved:
-            _run_benchmark_engine()
-            after = saved_benchmarks(limit=3)
-            if after:
-                configure_from_benchmark(after[0][0].read_text(encoding='utf-8', errors='replace'))
+            run_benchmark_setup()
             return
         options = [('new', 'Run New Benchmark')] + [(str(i), f'Saved #{i}: {lbl}') for i, (_, lbl) in enumerate(saved, 1)]
         try:
@@ -2487,11 +2907,7 @@ def find_best_tunnel_wizard():
         except Back:
             return
         if pick == 'new':
-            before = {p.name for p, _ in saved}
-            _run_benchmark_engine()
-            after = saved_benchmarks(limit=3)
-            if after and after[0][0].name not in before:
-                configure_from_benchmark(after[0][0].read_text(encoding='utf-8', errors='replace'))
+            run_benchmark_setup()
             continue
         path = saved[int(pick) - 1][0]
         body = path.read_text(encoding='utf-8', errors='replace')
@@ -2938,13 +3354,13 @@ def configure_tunnel_wizard():
                 state['proxy_protocol'] = pp
                 restart_hours = 0
                 if profile['engine'] != 'native':
-                    restart_hours = prompt('Auto-restart every N hours on both servers (0 = off, 1-168)', str(state.get('restart_hours', 0)), validator=restart_interval, zero_is_value=True)
+                    restart_hours = prompt('Auto-restart every N hours on dialing side (0 = off, 1-168)', str(state.get('restart_hours', 0)), validator=restart_interval, zero_is_value=True)
                 state['restart_hours'] = restart_hours
                 create(argparse.Namespace(
                     name=state['name'], profile=state['profile'], direction=state['direction'],
                     iran_ip=state['iran_ip'], abroad_ip=state['abroad_ip'], tunnel_port=state['tunnel_port'],
                     maps=state['raw_maps'], network=state['network'], target='127.0.0.1', entry_bind='0.0.0.0',
-                    pool=48, carrier=state['carrier'], subnet=subnet, link_id=link_id, vxlan_port=vxlan_port, cdn=cdn,
+                    pool=48, tune='balance-speed', carrier=state['carrier'], subnet=subnet, link_id=link_id, vxlan_port=vxlan_port, cdn=cdn,
                     proxy_protocol=pp, restart_hours=restart_hours, spoof_ips=spoof_ips, spoof_ip_file=None,
                     spoof_send=spoof_send, spoof_recv=spoof_recv, spoof_port=spoof_port,
                     xhttp_path=xhttp_path, download_address=download_address,
@@ -3554,7 +3970,7 @@ def all_tunnels():
 
 def unit_props(unit):
     p = subprocess.run(
-        ['systemctl', 'show', unit, '-p', 'ActiveState,SubState,ActiveEnterTimestamp,MainPID,MemoryCurrent,CPUUsageNSec,NRestarts'],
+        ['systemctl', 'show', unit, '-p', 'ActiveState,SubState,ActiveEnterTimestamp,MainPID,MemoryCurrent,CPUUsageNSec,NRestarts,LimitNOFILE'],
         capture_output=True, text=True, check=False
     )
     props = {}
@@ -3565,7 +3981,7 @@ def unit_props(unit):
     return props
 
 
-def status_table(name=None):
+def status_table(name=None, *, probe=True):
     items = [load(name)] if name else all_tunnels()
     if not items:
         print('No tunnels configured.')
@@ -3580,9 +3996,8 @@ def status_table(name=None):
         iran, abroad = addresses(d)
         ep = f"{iran}<->{abroad}:{d['port']}"
         print(f"{d['name'][:14]:14} {d['profile'][:17]:17} {d.get('direction', 'direct')[:8]:8} {d.get('role', '?')[:7]:7} {d['carrier'][:7]:7} {ep[:31]:31} {state[:12]:12} {restarts}")
-    if name:
-        p = run(['systemctl', 'status', '--no-pager', unit_name(name)], check=False)
-        print('\n' + (p.stdout or p.stderr or '').strip())
+    if probe:
+        health_check(name, detailed=False)
 
 
 def transport_protocol(d):
@@ -3596,25 +4011,103 @@ def transport_protocol(d):
     return 'tcp'
 
 
-def health_check(name=None, fix=False):
+def forward_checks(d, side):
+    if PROFILES[d['profile']]['engine'] == 'split-xhttp':
+        return [('UNVERIFIED', 'Split-XHTTP requires a configured client')]
+    entry = side == 'iran'
+    host = d['entry_bind'] if entry else d['target']
+    host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(host, host)
+    results = []
+    deadline = time.monotonic() + 4
+    for m in d['maps']:
+        port = m['entry' if entry else 'target']
+        label = ('Entry ' if entry else 'Backend ') + endpoint(host, port)
+        if m['network'] in ('udp', 'both'):
+            results.append(('UNVERIFIED', label + ' UDP needs an application reply'))
+        if m['network'] == 'udp':
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            results.append(('UNVERIFIED', 'Remaining TCP mappings skipped: time limit'))
+            break
+        try:
+            with socket.create_connection((host, port), timeout=min(1.5, remaining)) as conn:
+                if not entry:
+                    results.append(('UNVERIFIED', label + ' accepts TCP; check end-to-end from Iran'))
+                    continue
+                conn.settimeout(max(.01, min(.65, deadline - time.monotonic())))
+                try:
+                    reply = conn.recv(1)
+                except socket.timeout:
+                    results.append(('UNVERIFIED', label + ' accepted TCP but no banner; service may need client data'))
+                    continue
+                if reply:
+                    results.append(('RESPONSE', label + ' returned application bytes'))
+                else:
+                    results.append(('UNVERIFIED', label + ' closed without data; check peer and backend'))
+        except OSError as exc:
+            results.append(('FAILED', f'{label} TCP: {exc}'))
+    return results
+
+
+def health_check(name=None, fix=False, *, detailed=True):
     items = [load(name)] if name else all_tunnels()
     if not items:
         print('No tunnels configured.')
         return True
-    ss_out = subprocess.run(['ss', '-lntup'], capture_output=True, text=True, check=False).stdout or ''
-    overall_ok = True
+    counts = {'✓': 0, '!': 0, '✗': 0}
+    def row(label, value, mark='·', tip=''):
+        if mark in counts:
+            counts[mark] += 1
+        color = {'✓': C_GREEN, '!': C_YELLOW, '✗': C_RED}.get(mark, B_CYAN)
+        print(f'  {color}{mark}{C_RST} {label:<21} {value}')
+        if tip:
+            print(f'      {tip}')
+
+    if detailed:
+        divider('Health Check / System')
+        row('TunTunnel', f'v{VERSION} | {os.environ.get("TE_SOURCE") or sys.argv[0]}')
+        row('Privileges', 'root' if not os.geteuid() else 'limited visibility', '!' if os.geteuid() else '✓')
+        systemd = Path('/run/systemd/system').is_dir() and shutil.which('systemctl')
+        row('systemd', systemd or 'not available', '✓' if systemd else '✗')
+        def kernel(key):
+            try:
+                return Path('/proc/sys/net', key).read_text().strip()
+            except OSError:
+                return ''
+        cc = kernel('ipv4/tcp_congestion_control')
+        row('Congestion control', cc or 'unknown', '✓' if cc else '!')
+        buffers = [kernel('core/' + k + 'mem_max') for k in ('r', 'w')]
+        row('Socket buffers', 'RX/TX max: ' + ' / '.join(f'{int(v)/1048576:.2f} MiB' if v.isdigit() else '?' for v in buffers))
+        span = kernel('ipv4/ip_local_port_range').split()
+        reserved = kernel('ipv4/ip_local_reserved_ports').split(',')
+        def overlaps(port):
+            return (len(span) == 2 and int(span[0]) <= port <= int(span[1]) and not any(
+                int(r.split('-')[0]) <= port <= int(r.split('-')[-1]) for r in reserved if r))
+        row('Ephemeral ports', '-'.join(span) or 'unknown')
+        row('System time', datetime.datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z'))
+    try:
+        listeners = subprocess.run(['ss', '-Hlnut'], capture_output=True, text=True, timeout=4)
+        ss_out = listeners.stdout if not listeners.returncode else None
+    except (OSError, subprocess.TimeoutExpired):
+        ss_out = None
+    overall_ok = not counts['✗']
     for d in items:
         tname = d['name']
         role = d.get('role', 'server')
         unit = unit_name(tname)
         issues, fixes = [], []
+        size = len(d.get('secret') or '')
+        if size < 16:
+            issues.append('Missing or invalid local connection secret')
         state = subprocess.run(['systemctl', 'is-active', unit], capture_output=True, text=True, check=False).stdout.strip()
         if state != 'active':
             issues.append(f'service {unit} is {state or "inactive"}')
             if fix and os.geteuid() == 0:
                 run(['systemctl', 'restart', unit], check=False)
                 fixes.append(f'restarted {unit}')
-        if needs_adapter(d):
+        separate_adapter = needs_adapter(d) and not (ROOT / 'tunnels' / tname / 'bundle.json').exists()
+        if separate_adapter:
             au = unit_name(tname, adapter=True)
             if not (UNITS / au).exists():
                 issues.append(f'adapter unit {au} is missing; reapply tunnel configuration')
@@ -3632,44 +4125,124 @@ def health_check(name=None, fix=False):
                 if fix and os.geteuid() == 0:
                     link_action(d, role, up=True)
                     fixes.append(f'rebuilt carrier {dev}')
-        if role == 'server':
-            proto = transport_protocol(d)
-            if proto == 'tcp':
-                if not any(ln.startswith('tcp') and (f":{d['port']} " in ln or f":{d['port']}\n" in ln) for ln in ss_out.splitlines()):
-                    issues.append(f"tunnel port {d['port']} not listening")
-            elif proto == 'udp':
-                if not any(ln.startswith('udp') and (f":{d['port']} " in ln or f":{d['port']}\n" in ln) for ln in ss_out.splitlines()):
-                    issues.append(f"tunnel port {d['port']} UDP not listening")
+        proto = transport_protocol(d)
         iran, abroad = addresses(d)
-        peer = abroad if side_for(d, role) == 'iran' else iran
+        side = side_for(d, role)
+        peer = abroad if side == 'iran' else iran
         direction = d.get('direction', 'direct')
-        dials_peer = (role == 'client')
-        if dials_peer and transport_protocol(d) == 'tcp':
+        reach, mark = f'{proto.upper()} peer not verified', '!'
+        if role == 'server' and proto in ('tcp', 'udp'):
+            if ss_out is None:
+                reach = 'Listener unknown: ss unavailable'
+            elif any(len(cols) >= 5 and cols[0] == proto and cols[4].endswith(f":{d['port']}")
+                     for cols in map(str.split, ss_out.splitlines())):
+                reach, mark = f"Local {proto.upper()} port {d['port']} listening (host check)", '✓'
+            else:
+                issues.append(f"{proto.upper()} tunnel port {d['port']} not listening")
+                reach = ''
+        elif role == 'client' and proto == 'tcp':
+            if d.get('cdn'):
+                reach = 'CDN configured; direct peer TCP check skipped'
+            else:
+                start = time.monotonic()
+                try:
+                    with socket.create_connection((peer, d['port']), timeout=2.5):
+                        reach, mark = f'TCP connected in {(time.monotonic()-start)*1000:.1f} ms (handshake only)', '✓'
+                except OSError as exc:
+                    issues.append(f"peer {peer}:{d['port']} TCP unreachable ({exc})")
+                    reach = ''
+        elif proto == 'ipip':
             try:
-                with socket.create_connection((peer, d['port']), timeout=2.5):
-                    pass
-            except OSError as exc:
-                issues.append(f"peer {peer}:{d['port']} TCP unreachable ({exc.__class__.__name__})")
-        elif transport_protocol(d) == 'ipip':
-            if subprocess.run(['ping', '-c1', '-W2', peer], capture_output=True, check=False).returncode != 0:
-                issues.append(f'peer {peer} IPIP unreachable')
+                if subprocess.run(['ping', '-c1', '-W2', peer], capture_output=True, timeout=3).returncode == 0:
+                    reach, mark = 'Peer replied to ICMP', '✓'
+                else:
+                    reach = 'No ICMP reply; check route or ICMP filtering'
+            except (OSError, subprocess.TimeoutExpired):
+                reach = 'ICMP check unavailable'
         invocation = subprocess.run(['systemctl', 'show', '-p', 'InvocationID', '--value', unit], capture_output=True, text=True, check=False).stdout.strip()
         logs = ''
         if invocation and invocation != '0' * 32:
             logs = subprocess.run(['journalctl', '-u', unit, f'_SYSTEMD_INVOCATION_ID={invocation}', '-n', '40', '--no-pager'], capture_output=True, text=True, check=False).stdout or ''
-        err_lines = [ln for ln in logs.splitlines() if any(w in ln.lower() for w in ('fatal', 'panic', 'permission denied', 'address already in use'))]
-        if err_lines:
-            issues.append(f'recent log error: {err_lines[-1][-90:]}')
-        status_str = 'HEALTHY' if not issues else 'ISSUES FOUND'
-        if issues:
+        errors = ('fatal', 'panic', 'permission denied', 'address already in use',
+                  'connection refused', 'connection reset', 'no route to host', 'network is unreachable',
+                  'authentication failed', 'handshake failed', 'certificate has expired', 'i/o timeout', 'timed out')
+        hint = next((msg for line in reversed(logs.splitlines()) for msg in errors if msg in line.lower()), None)
+        checks = forward_checks(d, side_for(d, role)) if d.get('maps') else []
+        watched, detail = watch_status(tname)
+        if watched is False:
+            issues.append('Watchdog: ' + detail)
+        failures = sum(result == 'FAILED' for result, _ in checks)
+        if issues or failures:
+            status_str = 'FAILED' if issues or failures == len(checks) else 'ISSUES FOUND'
             overall_ok = False
+        elif checks and all(result == 'RESPONSE' for result, _ in checks):
+            status_str = 'RESPONSE'
+        else:
+            status_str = 'UNVERIFIED'
         print(f"\n[{status_str}] Tunnel: {tname} ({d['profile']}, {direction}, {role})")
-        if not issues:
-            print(f"  - Service {unit}: active | Peer: {peer}:{d['port']}")
+        if watched is not False:
+            row('Watchdog', detail, '✓' if watched else '·')
+        if detailed:
+            pr = unit_props(unit)
+            row('Service', f"{unit}: {state or 'unknown'}/{pr.get('SubState','?')}", '✓' if state == 'active' else '·')
+            row('Since', pr.get('ActiveEnterTimestamp') or 'unknown')
+            row('PID / Restarts', f"{pr.get('MainPID','?')} / {pr.get('NRestarts','?')}")
+            mem, cpu = pr.get('MemoryCurrent',''), pr.get('CPUUsageNSec','')
+            row('RAM / CPU time', (f'{int(mem)/1048576:.1f} MiB' if mem.isdigit() else '?') + ' / ' +
+                (f'{int(cpu)/1e9:.2f} s' if cpu.isdigit() else '?'))
+            row('Open file limit', pr.get('LimitNOFILE') or 'unknown')
+            row('Engine / Pool', f"{PROFILES[d['profile']]['engine']} / {d.get('pool','?')}")
+            if d.get('tune'):
+                row('Profile policy', d['tune'] + ': ' + policy_label(d))
+            row('Local side', f'{side} | {role} | {direction}')
+            row('Peer', endpoint(peer, d['port']))
+            row('Carrier', d['carrier'] if d['carrier'] == 'none' else f"{d['carrier']} ({dev})")
+            if separate_adapter:
+                row('Adapter', f'{au}: {astate}', '✓' if astate == 'active' else '·')
+            row('Secret length', f'{size} characters (local only)', '✓' if size >= 16 else '·')
+            ports = {d['port']} if role == 'server' and proto in ('tcp','udp') else set()
+            for m in d.get('maps', []):
+                if side == 'iran':
+                    ports.add(m['entry'])
+                row('Forward', f"{endpoint(d['entry_bind'],m['entry'])} to {endpoint(d['target'],m['target'])} ({m['network']})")
+            risky = sorted(p for p in ports if overlaps(p))
+            if ss_out is not None:
+                udp_ports = {int(cols[4].rsplit(':', 1)[-1]) for cols in map(str.split, ss_out.splitlines())
+                             if len(cols) >= 5 and cols[0] == 'udp' and cols[4].rsplit(':', 1)[-1].isdigit()}
+                for m in d.get('maps', []):
+                    if m['network'] not in ('udp', 'both'):
+                        continue
+                    local = side == 'iran'
+                    if not local and d['target'] not in ('127.0.0.1', '::1'):
+                        continue
+                    port = m['entry' if local else 'target']
+                    bound = port in udp_ports
+                    row('Local UDP socket', f'{port}: ' + ('bound on host' if bound else 'no listener seen'),
+                        '✓' if bound else '!', '' if bound else 'Check the UDP mapping and local service.')
+            if risky:
+                row('Port overlap', ', '.join(map(str, risky)), '!', 'Consider reserving these listener ports in ip_local_reserved_ports.')
+        if reach:
+            row('Reachability', reach, mark)
+        for result, detail in checks:
+            row('Forward / ' + result, detail, {'FAILED':'✗','UNVERIFIED':'!','RESPONSE':'✓'}[result],
+                'Check the target service and mapped port.' if result == 'FAILED' else '')
+        if hint:
+            row('Recent log clue', hint + ' (may be historical)', '!',
+                'Compare credentials on both ends.' if 'authentication' in hint else 'Check Logs for the event time and context.')
         for iss in issues:
-            print(f"  - Problem: {iss}")
+            tip = 'Check the listener, peer address, route and firewall.' if 'unreachable' in iss else (
+                'Check port conflicts and the engine configuration.' if 'not listening' in iss else
+                'Check the interface and route.' if 'interface' in iss else 'Review Logs and service configuration before restarting.')
+            row('Problem', iss, '✗', tip)
         for fx in fixes:
-            print(f"  - Fixed: {fx}")
+            row('Repair', fx)
+    if detailed:
+        divider('Summary')
+        print(f"  {counts['✓']} passed | {counts['!']} warnings | {counts['✗']} problems")
+        if counts['✗']:
+            print('  Resolve the red items and run Health Check again.')
+        elif counts['!']:
+            print('  Review warnings. Unverified paths need an application test.')
     if fix:
         print('\nRechecking after repairs:')
         return health_check(name, fix=False)
@@ -3760,6 +4333,7 @@ def edit_tunnel(name, args=None):
             d['pool'] = valid_pool(args.pool)
         if getattr(args, 'tune', None):
             d['tune'] = args.tune
+            d.pop('local_bbr3', None)
         if getattr(args, 'restart_hours', None) is not None:
             d['restart_hours'] = int(args.restart_hours)
         if getattr(args, 'target', None):
@@ -3854,7 +4428,7 @@ def edit_tunnel(name, args=None):
             d['key'] = (staged / 'key.pem').read_text()
         write(staged / 'pair.json', json.dumps(dict(d, role=role), indent=2))
         install(d, role, staged, stage_bundle(d, role, staged))
-        if getattr(args, 'local_bbr3', None) is not None:
+        if getattr(args, 'watch', False) or getattr(args, 'local_bbr3', None) is not None:
             show(d, role, include_link=False)
         else:
             show(d, role)
@@ -3865,15 +4439,15 @@ def restart_all():
     if not items:
         print('No tunnels configured.')
         return
+    failed = []
     for d in items:
-        tname = d['name']
-        if d['carrier'] != 'none':
-            link_action(d, d.get('role', 'server'), up=True)
-        run(['systemctl', 'restart', unit_name(tname)], check=False)
-        if (UNITS / unit_name(tname, adapter=True)).exists():
-            run(['systemctl', 'restart', unit_name(tname, adapter=True)], check=False)
-        st = subprocess.run(['systemctl', 'is-active', unit_name(tname)], capture_output=True, text=True, check=False).stdout.strip()
-        print(f"Restarted {tname}: {st}")
+        try:
+            manage('restart', d['name'])
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            failed.append(d['name'])
+            print(f"{d['name']}: {exc}")
+    if failed:
+        raise RuntimeError('Restart failed: ' + ', '.join(failed))
 
 
 def auto_refresh(hours=None, off=False):
@@ -4015,52 +4589,87 @@ def bbr3_name():
     return None
 
 
+def supported_cc(name):
+    try:
+        with socket.socket() as sock:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, name.encode())
+            return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 32).rstrip(b'\0') == name.encode()
+    except (OSError, AttributeError):
+        return False
+
+
+def policy(d):
+    goal = d.get('tune')
+    if not goal:
+        return {}
+    p = PROFILES[d['profile']]
+    engine, tr = p['engine'], p.get('transport')
+    t = tune(d)
+    fast = goal in ('ultra-speed', 'balance-speed')
+    interval = {'gaming': 10, 'balance': 30, 'balance-speed': 20, 'ultra-speed': 15}[goal]
+    if engine in ('native', 'spoof'):
+        return dict(txqueuelen={'gaming': 512, 'balance': 1024, 'balance-speed': 4096, 'ultra-speed': 10000}[goal])
+    if engine == 'split-xhttp':
+        return dict(max_streams=128 * max(1, t['mux'] // 2))
+    if tr == 'tun':
+        return dict(heartbeat_sec=interval, idle_timeout_sec=max(90, interval * 4))
+    if bbr_eligible(d):
+        names = ('bbr', 'cubic') if fast else ('cubic', 'bbr')
+        cc = (bbr3_name() if fast else None) or next((n for n in names if supported_cc(n)), None)
+        settings = dict(congestion=cc or 'default')
+        settings['keepalive'] = interval
+        return settings
+    if engine == 'tuntunnel-core':
+        return dict(keepalive=interval)
+    if engine == 'kariz':
+        return dict(profile={'gaming':'gaming', 'ultra-speed':'ultraspeed'}.get(goal, 'balanced'),
+                    buffer_size=max(8192, t['mux'] * 4096))
+    if engine == 'rathole':
+        return dict(nodelay=True, keepalive_secs=interval, keepalive_interval=5)
+    if engine == 'gost':
+        if tr == 'relay+kcp':
+            return {'kcp.sndwnd': t['window'], 'kcp.rcvwnd': t['window']}
+        if tr == 'relay+quic':
+            return dict(keepAlive=True, ttl=f'{interval}s')
+        return {'connectTimeout': f'{interval}s', 'mux.maxStreamBuffer': max(524288, t['mux'] * 131072)}
+    if engine == 'sing-box':
+        if tr == 'tuic':
+            return dict(congestion_control='bbr' if fast else 'cubic', heartbeat=f'{interval}s')
+        if tr == 'hysteria2':
+            return dict(connect_timeout=f'{interval}s')
+        return dict(tcp_keep_alive=f'{interval}s')
+    if engine == 'backpack':
+        return dict(mux_con=t['mux'], mux_streambuffer=max(524288, t['mux'] * 131072))
+    if engine == 'xray' and tr == 'kcp':
+        return dict(tti=t['tick'])
+    return {}
+
+
+def policy_label(d):
+    params = policy(d)
+    p = PROFILES[d['profile']]
+    t = tune(d)
+    if t and (p.get('mux') or p.get('transport') == 'shadowtls'):
+        params['mux'] = t['mux']
+    if t and p['engine'] == 'backpack' and p['transport'] in ('kcp', 'pck', 'xdi'):
+        params.update(window=t['window'], fec=t['fec'], tick=t['tick'])
+    if t and p.get('transport') == 'quantum':
+        params.update(frame=t['quantum_size'], flush_ms=t['quantum_flush_ms'])
+    return ', '.join(f'{k}={v}' for k,v in params.items())
+
+
 def optimize_tunnel_wizard(tname, matched=None):
-    """Apply optimal tested parameters (--tune + pool) to an existing tunnel without changing its transport."""
     d = load(tname)
-    if PROFILES[d['profile']]['engine'] == 'native':
-        print('Native IPIP has no tune or connection pool to optimize.')
-        return
     tested = next((ns for pid, ns, _ in matched[1]
                    if pid == d['profile'] and (ns.direction or profile_direction(pid)) == direction_for(d)), None) if matched else None
     default_tune = (tested.tune if tested else None) or d.get('tune') or 'balance-speed'
-    options = [
-        (key, key.replace('-', ' ').title() + (' [benchmark-tested]' if tested and tested.tune == key else ' [preset]'))
-        for key in TUNES
-    ]
-    if bbr_eligible(d):
-        active = bool(d.get('local_bbr3'))
-        cc = bbr3_name()
-        already = cc and Path('/proc/sys/net/ipv4/tcp_congestion_control').read_text().strip() == cc
-        if active:
-            status = 'Restore engine default'
-        elif not cc:
-            status = 'Unavailable on this kernel'
-        elif already:
-            status = 'Already the system default'
-        else:
-            status = 'Try on this host'
-        options.append(('bbr3', f'BBRv3  |  {status}'))
+    options = [(key, key.replace('-', ' ').title() + ' | ' + policy_label(dict(d, tune=key))) for key in TUNES]
     goal = choose(f"Optimize '{tname}' ({d['profile']}) — Select Profile", options, default=default_tune)
-    if goal == 'bbr3':
-        if not active and not cc:
-            print('BBRv3 not verified. Standard BBR is not BBRv3. No changes made.')
-            return
-        if not active and already:
-            print('New TCP connections already use BBRv3. No restart needed.')
-            return
-        print('Local TCP carrier only. Compare transfer speed and latency before keeping this change.')
-        action = 'Restore engine default' if active else 'Enable BBRv3'
-        if prompt(f'{action} and restart only {tname} on this host? [y/N]', 'n').lower() in ('y','yes'):
-            edit_tunnel(tname, argparse.Namespace(local_bbr3=not active))
-        return
     measured = tested and tested.tune == goal
-    best_pool = tested.pool if measured else d.get('pool', 48)
-    print('Benchmark-tested on this path.' if measured else 'Preset only; no matching measurements for this goal.')
-    if (goal, best_pool) == (d.get('tune'), d.get('pool', 48)):
-        print('Tunnel already uses these settings.')
-        return
-    if not confirm_tunnel_change(d, f"Apply tune={goal}, pool={best_pool} to '{tname}'"):
+    best_pool = max(d.get('pool', 48), tested.pool) if measured else d.get('pool', 48)
+    print('Benchmark-tested base; local settings not measured.' if measured else 'Preset; not a measured result.')
+    print('Use the same profile at both ends. TCP congestion control depends on each host.')
+    if not confirm_tunnel_change(d, f"Apply {goal} to '{tname}'"):
         return
     edit_tunnel(tname, argparse.Namespace(tune=goal, pool=best_pool, dry_run=False))
 
@@ -4134,11 +4743,22 @@ def single_tunnel_menu(tname):
                 opts.append(('auto_restart', f"Auto-Restart ({d.get('restart_hours', 0)}h)"))
             opts += [
                 ('logs', 'Logs (last 80 lines)'),
+                ('status', 'Status (Service & Forwarding)'),
+                ('health', 'Health Check (Diagnostics)'),
                 ('delete', 'Delete Tunnel'),
             ]
-            act = choose(f"Tunnel: {tname} [{d['profile']} | {d.get('direction','direct')} | {st}]", opts)
+            if not (UNITS / watch_unit(tname)).exists():
+                opts.insert(-1, ('watch-enable', 'Enable watchdog (run on both hosts)'))
+            act = choose(f"Tunnel: {tname} [{d['profile']} | {d.get('direction','direct')} | service: {st}]", opts)
             if act == 'info':
                 show(d, d.get('role', 'server'), status=st, include_link=False)
+            elif act == 'watch-enable':
+                if prompt('Restart this tunnel and enable checks? Enable on both hosts. [y/N]', 'n').lower() in ('y', 'yes'):
+                    manage(act, tname)
+            elif act == 'status':
+                status_table(tname)
+            elif act == 'health':
+                health_check(tname)
             elif act == 'edit':
                 edit_tunnel(tname)
             elif act == 'optimize':
@@ -4179,6 +4799,7 @@ def manage_tunnels_wizard():
                 ('metrics', 'Tunnel Metrics (Connections, memory, CPU & traffic)'),
                 ('restart_all', 'Restart All (Every tunnel at once)'),
                 ('autorefresh', 'Auto Refresh (Periodic restart every N hours)'),
+                ('health', 'Health Check (All Tunnels)'),
             ], allow_link=True)
         except Back:
             return
@@ -4194,6 +4815,8 @@ def manage_tunnels_wizard():
                 optimize_tunnel_wizard(tname, matched=matching_benchmark_for_tunnel(load(tname), purpose='optimize'))
             elif act == 'status':
                 status_table()
+            elif act == 'health':
+                health_check()
             elif act == 'metrics':
                 tunnel_metrics()
             elif act == 'restart_all':
@@ -4407,7 +5030,7 @@ def wizard():
     try:
         latest = latest_release_version(2)
         if version_key(latest) > version_key(VERSION):
-            update_label += f' {B_SOFT}(New version available: {latest}; installed: v{VERSION}){C_RST}'
+            update_label += f' {C_RED}(New version available: {latest}){C_RST} {B_SOFT}(installed: v{VERSION}){C_RST}'
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         pass  # Update discovery is optional; the menu still works offline.
     while True:
@@ -4455,7 +5078,7 @@ def wizard():
 
 def manage(action, name=None):
     if action == 'list':
-        status_table()
+        status_table(probe=False)
         return
     if action == 'status' and not name:
         status_table()
@@ -4470,7 +5093,15 @@ def manage(action, name=None):
         restart_all()
         return
     d = load(name)
-    if action == 'code':
+    if action == 'watch-run':
+        root_required()
+        watch_run(d)
+    elif action == 'watch-enable':
+        root_required()
+        if not (UNITS / watch_unit(name)).exists():
+            print('Enable the watchdog on both hosts; mismatched versions cannot verify the path.')
+            edit_tunnel(name, argparse.Namespace(restart_hours=d.get('restart_hours', 0), dry_run=False, watch=True))
+    elif action == 'code':
         if side_for(d, d.get('role', 'server')) == 'iran':
             print(setup_link(d))
         else:
@@ -4484,18 +5115,27 @@ def manage(action, name=None):
         print(p.stdout or p.stderr)
     elif action in ('start', 'restart', 'stop'):
         root_required()
-        if action in ('start', 'restart') and d['carrier'] != 'none':
-            link_action(d, d.get('role', 'server'), up=True)
-        run(['systemctl', action, unit_name(d['name'])])
-        if (UNITS / unit_name(d['name'], adapter=True)).exists():
-            run(['systemctl', action, unit_name(d['name'], adapter=True)], check=False)
-        print(f"Tunnel {d['name']} {action.rstrip('e')}ed.")
+        if action == 'stop' and (UNITS/watch_unit(name)).exists():
+            run(['systemctl','stop',watch_unit(name)])
+        units = [unit_name(d['name'])]
+        adapter = unit_name(d['name'], adapter=True)
+        if (UNITS / adapter).exists():
+            units.append(adapter)
+        run(['systemctl', action, *units])
+        if action != 'stop':
+            if (UNITS / watch_unit(name)).exists():
+                run(['systemctl', 'start', watch_unit(name)])
+            for unit in units:
+                run(['systemctl', 'is-active', '--quiet', unit])
+            status_table(d['name'])
+        else:
+            print(f"Tunnel {d['name']} stopped.")
     elif action == 'remove':
         root_required()
         backup = ROOT / 'backups' / (d['name'] + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
         backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(ROOT / 'tunnels' / d['name'], backup)
-        for u in (unit_name(d['name'], adapter=True), unit_name(d['name']), unit_name(d['name'], link=True)):
+        copy_tunnel(ROOT / 'tunnels' / d['name'], backup)
+        for u in (watch_unit(d['name']), unit_name(d['name'], adapter=True), unit_name(d['name']), unit_name(d['name'], link=True)):
             if (UNITS / u).exists():
                 shutil.copy2(UNITS / u, backup / u)
             run(['systemctl', 'disable', '--now', u], check=False)
@@ -4528,8 +5168,8 @@ def parser():
     c.add_argument('--entry-bind', default='0.0.0.0')
     c.add_argument('--camouflage', help='host:443 TLS1.3 site for ShadowTLS/REALITY handshake (default www.microsoft.com:443)')
     c.add_argument('--pool', type=int, default=48)
-    c.add_argument('--tune', choices=list(TUNES), help='Apply benchmark-tested parameter set (printed by the benchmark)')
-    c.add_argument('--restart-hours', type=int, default=0, help='Auto-restart interval in hours applied on both servers (0 = off, 1-168)')
+    c.add_argument('--tune', choices=list(TUNES), default='balance-speed', help='Transport profile (default: balance-speed)')
+    c.add_argument('--restart-hours', type=int, default=0, help='Auto-restart interval in hours applied on dialing side (0 = off, 1-168)')
     c.add_argument('--cdn', help='Native WebSocket CDN URL: wss://host/path; local reverse proxy required')
     c.add_argument('--carrier', default='none', choices=('none', *CARRIERS))
     c.add_argument('--mtu', type=int, help='Maximum overlay interface MTU')
@@ -4610,7 +5250,7 @@ def parser():
     for name in ('status', 'health', 'metrics'):
         p = sub.add_parser(name)
         p.add_argument('name', nargs='?')
-    for name in ('logs', 'start', 'restart', 'stop', 'remove', 'code', 'test'):
+    for name in ('logs', 'start', 'restart', 'stop', 'remove', 'code', 'test', 'watch-run', 'watch-enable'):
         p = sub.add_parser(name)
         p.add_argument('name')
     for name in ('link-up', 'link-down'):

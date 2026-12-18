@@ -11,10 +11,19 @@ for name in ['tt-tun','native-ipip','mkcp-aes','spoof-wg']:
 assert not cli.bbr_eligible(dict(pair,cdn='wss://example.org/x'))
 assert not cli.is_bbr3(bytes(20)) and not cli.is_bbr3(bytes(52))
 assert cli.is_bbr3(bytes(39)+bytes([3])+bytes(12))
-for enabled in (False,True):
-    with patch.object(Path,'read_text',return_value='cubic'),patch.object(cli,'load',return_value=dict(pair)),patch.object(cli,'bbr3_name',return_value='bbr' if enabled else None),patch.object(cli,'choose',return_value='bbr3'),patch.object(cli,'prompt',return_value='y'),patch.object(cli,'edit_tunnel') as edit:
+with tempfile.TemporaryDirectory() as tmp:
+    for key in cli.TUNES:
+        d = dict(pair, tune=key)
+        with patch.object(cli, 'supported_cc', side_effect=lambda name: name == 'cubic'):
+            for role in ('server', 'client'):
+                assert cli.make_config(d, role, tmp)['congestion'] == 'cubic'
+        with patch.object(cli, 'supported_cc', return_value=False):
+            assert 'congestion' not in cli.make_config(d, 'client', tmp)
+    with patch.object(cli, 'load', return_value=pair), patch.object(cli, 'choose', return_value='balance-speed') as select, patch.object(cli, 'confirm_tunnel_change', return_value=True), patch.object(cli, 'edit_tunnel') as edit:
         cli.optimize_tunnel_wizard('qa')
-        assert edit.called==enabled
+        assert set(dict(select.call_args.args[1])) == set(cli.TUNES)
+        assert edit.call_args.args[1].tune == 'balance-speed'
+print('PASS: integrated profiles, both roles and kernel fallback')
 with tempfile.TemporaryDirectory() as tmp, patch.object(cli, 'bbr3_name', return_value='bbr'):
     pair['local_bbr3']=True
     assert 'local_bbr3' not in cli.decode_code(cli.setup_link(pair))

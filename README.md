@@ -2,7 +2,7 @@
 
 [English](README.md) | [فارسی](README.fa.md)
 
-**Version `3.5.1.0`** · Check after installation: `tuntunnel --version`
+**Version `3.5.5.0`** · Check after installation: `tuntunnel --version`
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -15,7 +15,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.5.1.0)](#supported-protocols--transports-v3510)
+- [Supported Protocols & Transports (v3.5.5.0)](#supported-protocols--transports-v3550)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -38,7 +38,7 @@ Enter `00` at any menu prompt to return directly to the main menu. `0` goes back
 
 ### Install or verify this release
 
-To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.1.0`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
+To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.5.0`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
 
 The release ZIP contains the launcher and source. `tuntunnel-linux-amd64` is the CLI, while `tuntunnel-core-linux-amd64` and `tuntunnel-core-linux-arm64` are transport engines, not replacements for the CLI. Check downloaded files against `SHA256SUMS` before running them.
 
@@ -153,7 +153,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.5.1.0)
+## Supported Protocols & Transports (v3.5.5.0)
 
 Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 
@@ -185,13 +185,13 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 
 ## Benchmark
 
-1. Open **Find Best Tunnel Method** on the Iran server and choose **Iran Server**.
-2. Review the prerequisite prompt. Approve installation only if you trust the downloaded components. Keep the pairing listener running and copy its one-use key.
-3. On the foreign server choose the same menu, select **Foreign Server**, and enter the Iran address and one-use key.
-4. Select the intended network addresses and test options. Parallel transports default to **25** (maximum 64) and can be changed in the prompt or with `--concurrency`; batch spacing keeps the link from saturating mid-test. Review any additional installation prompt.
+1. Open **Find Best Tunnel Method** to view previous results or start a new benchmark. Choose **Iran Server** on the Iran host.
+2. Leave the pairing listener running and copy its one-use key.
+3. On **Foreign Server**, enter the Iran server IP/Domain and key. Review engine installation requests before approving.
+4. Choose **Select Speed Profile** and concurrency (default 25, maximum 64, `--concurrency`). The first responsive path is selected automatically.
 5. Compare measured throughput and latency in both directions. Keep firewall and provider limitations in mind; unsupported or unavailable engines may be skipped.
 
-For TLS pairing, use the same TCP port on both hosts. The menu exposes port and timeout (`--pair-port`, `--pair-timeout` for `src/bench.py`). If the TLS control connection is blocked but trusted non-interactive SSH works, choose **Foreign Server** and enter the Iran SSH alias (or use `src/bench.py --role abroad --iran-ssh <alias>`). No Iran pairing listener or key is needed in SSH mode. SSH carries only control; the selected addresses still carry test traffic.
+Use the same TLS pairing port on both hosts. CLI options: `--pair-port` and `--pair-timeout`.
 
 Use repeatable `--pair-via TYPE=HOST:PORT` (or the Foreign menu) to supply **already configured** carrier ingresses that forward a TCP stream to the same Iran TLS pairing listener. After TCP/TLS connection or handshake failure, try `reality`, `stealth`, `udp`, `xhttp`, `http`, `ws`, `tcpraw`, then `paqet`; repeated entries of the same type keep their supplied order (e.g. for different encryption configurations). The carrier is not created by the benchmark. The original certificate pin and one-use key still authenticate the listener, even over plain HTTP underlay; pin or authentication failures stop fallback. This does not change benchmark data addresses or transport directions. Example: `--pair-via ws=127.0.0.1:17401 --pair-via tcpraw=127.0.0.1:17402 --pair-via paqet=127.0.0.1:17403`, where those ports are local TCP listeners of the respective carrier clients, not the remote WebSocket or raw-packet endpoints.
 
@@ -219,7 +219,7 @@ Removing a tunnel changes service and network configuration. Back up its configu
 
 Creation and benchmark show both server addresses separately from the GRE (or other overlay) IPs. **Optimize Tunnel** applies measured parameters for the current transport and direction when available; otherwise it offers a labeled preset without changing the pool. **Switch to Best Transport** requires a saved benchmark matching the ordered server IPs and the tunnel path. Rerun older overlay benchmarks without outer addresses. Start changes on Iran. Apply the updated private setup link on the peer after transport or tuning changes; a temporary interruption is possible. New standalone private networks get a boot service.
 
-At the last creation step, set **Auto-Restart** (`0` off, `1–168` hours). `--restart-hours N` sets the same interval on both sides through the setup link. Edit it per tunnel with **Auto-Restart Schedule** or `tuntunnel edit NAME --restart-hours N`, then apply the updated link on the peer. Native IPIP has no daemon to schedule. This is separate from the global `auto-refresh` timer.
+Use `tuntunnel edit NAME --restart-hours N` to schedule restarts on the dialing side only (0 disables, 1–168 hours). Enable the data-path watchdog on both hosts running matching versions. An active service alone does not prove traffic can pass.
 
 ## Command-line reference
 

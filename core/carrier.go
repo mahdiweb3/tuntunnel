@@ -39,7 +39,10 @@ type carrier struct {
 var wsPathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_~-]+)*/?$`)
 
 func newCarrier(cfg config) (*carrier, error) {
-	if cfg.Congestion != "" && cfg.Congestion != "bbr" && cfg.Congestion != "bbr3" {
+	if cfg.Keepalive < 0 || cfg.Keepalive > 600 {
+		return nil, errors.New("invalid TCP keepalive")
+	}
+	if cfg.Congestion != "" && cfg.Congestion != "bbr" && cfg.Congestion != "bbr3" && cfg.Congestion != "cubic" {
 		return nil, errors.New("unsupported TCP congestion control")
 	}
 	k := &carrier{cfg: cfg}
@@ -136,11 +139,18 @@ func tuneFd(fd uintptr, raw bool) {
 	// ponytail: let Linux TCP autotuning scale window freely; locking SO_RCVBUF/SNDBUF caps rwin at 64K post-accept
 }
 
-func tuneConn(c net.Conn, raw bool) {
+func (k *carrier) keepalive() time.Duration {
+	if k.cfg.Keepalive == 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(k.cfg.Keepalive) * time.Second
+}
+
+func tuneConn(c net.Conn, raw bool, period time.Duration) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
 		tc.SetKeepAlive(true)
-		tc.SetKeepAlivePeriod(30 * time.Second)
+		tc.SetKeepAlivePeriod(period)
 		if rc, err := tc.SyscallConn(); err == nil {
 			rc.Control(func(fd uintptr) { tuneFd(fd, raw) })
 		}
@@ -149,13 +159,14 @@ func tuneConn(c net.Conn, raw bool) {
 
 type tunedListener struct {
 	net.Listener
-	raw bool
+	period time.Duration
+	raw    bool
 }
 
 func (l tunedListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err == nil {
-		tuneConn(c, l.raw)
+		tuneConn(c, l.raw, l.period)
 	}
 	return c, err
 }
@@ -175,7 +186,7 @@ func (k *carrier) control(_, _ string, rc syscall.RawConn) error {
 }
 
 func (k *carrier) dialer() *net.Dialer {
-	return &net.Dialer{Timeout: dialWait, KeepAlive: 30 * time.Second, Control: k.control}
+	return &net.Dialer{Timeout: dialWait, KeepAlive: k.keepalive(), Control: k.control}
 }
 
 // fconn adds a real half-close to carriers that lack one (smux, ws): [4B len][data], len=0xFFFFFFFF = EOF.
@@ -424,7 +435,7 @@ func (k *carrier) open(ctx context.Context) (net.Conn, error) {
 // servePeers accepts carrier connections and hands every authenticated-stream candidate to onPeer.
 func (n *node) servePeers(l net.Listener) {
 	k := n.car
-	l = tunedListener{Listener: l, raw: k.raw && k.cfg.Congestion == ""}
+	l = tunedListener{Listener: l, period: k.keepalive(), raw: k.raw && k.cfg.Congestion == ""}
 	if k.tlsServer != nil {
 		l = tls.NewListener(l, k.tlsServer)
 	}
