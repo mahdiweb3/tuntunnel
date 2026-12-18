@@ -112,7 +112,7 @@ class Back(Exception):
 ROOT = Path('/etc/tunnel-extra')
 BIN = Path('/opt/tunnel-extra/bin')
 QUICK_CORE = None
-QUICK_PINS = ()
+QUICK_PINS = ('5b2f41164a73ad2cad9734914fcf99ddbc10d3e7c0c9752f8b3e16e2e889d540',)
 SELF = Path('/usr/local/lib/tunnel-extra/tunnel-extra.sh')
 UNITS = Path('/etc/systemd/system')
 BUNDLE_RUNNER_SOURCE = '"""Run one tunnel bundle; child failure stops the whole bundle for systemd restart."""\nimport json\nimport os\nfrom pathlib import Path\nimport signal\nimport subprocess\nimport sys\nimport time\n\n\ndef main(path):\n    manifest = Path(path)\n    commands = json.loads(manifest.read_text())\n    if not isinstance(commands, list) or not commands:\n        raise ValueError(\'Empty tunnel bundle\')\n    for argv in commands:\n        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):\n            raise ValueError(\'Invalid bundle command\')\n    if len(commands) == 1:\n        os.chdir(manifest.parent)\n        os.execvp(commands[0][0], commands[0])\n    children = []\n    stopping = False\n\n    def stop(signum, frame):\n        nonlocal stopping\n        stopping = True\n\n    for signum in (signal.SIGTERM, signal.SIGINT):\n        signal.signal(signum, stop)\n    try:\n        for argv in commands:\n            if stopping:\n                return 0\n            children.append(subprocess.Popen(argv, cwd=manifest.parent, start_new_session=True))\n        while not stopping:\n            for child in children:\n                status = child.poll()\n                if status is not None:\n                    print(f\'Tunnel component exited: status={status}\', file=sys.stderr)\n                    return status if 0 < status < 126 else 1\n            time.sleep(.1)\n        return 0\n    finally:\n        for child in children:\n            if child.poll() is None:\n                try:\n                    os.killpg(child.pid, signal.SIGTERM)\n                except ProcessLookupError:\n                    pass\n        deadline = time.monotonic() + 5\n        for child in children:\n            try:\n                child.wait(timeout=max(.01, deadline - time.monotonic()))\n            except subprocess.TimeoutExpired:\n                try:\n                    os.killpg(child.pid, signal.SIGKILL)\n                except ProcessLookupError:\n                    pass\n                child.wait()\n\n\nif __name__ == \'__main__\':\n    sys.exit(main(sys.argv[1]))\n'
@@ -2139,9 +2139,11 @@ def install(d, role, staged, binary):
         try:
             for name in names:
                 if previous_units[name] is not None:
-                    run(['systemctl', 'stop', name], check=False)
+                    run(['systemctl', 'stop', name], check=False, timeout=120)
             check_entry_ports(d, role)
             _install(d, role, staged, binary)
+            if load(d['name']) != dict(d, role=role):
+                raise RuntimeError('Saved configuration differs from the requested settings.')
             for name in names:
                 if name not in {unit_name(d['name']), watch_unit(d['name']),
                                 unit_name(d['name'], adapter=True) if (folder / 'adapter.json').exists() and not (folder / 'bundle.json').exists() else '',
@@ -2151,7 +2153,7 @@ def install(d, role, staged, binary):
             run(['systemctl', 'daemon-reload'])
         except BaseException:
             for name in names:
-                run(['systemctl', 'stop', name], check=False)
+                run(['systemctl', 'stop', name], check=False, timeout=120)
                 run(['systemctl', 'disable', name], check=False)
             if d['carrier'] != 'none':
                 link_action(d, role, up=False)
@@ -2292,6 +2294,7 @@ Type=simple
 UMask=0077
 WorkingDirectory={folder}
 ExecStart={command}
+TimeoutStopSec=15
 Restart=always
 RestartSec=5
 RestartSteps=5
@@ -4452,6 +4455,7 @@ def edit_tunnel(name, args=None):
     if args is not None and getattr(args, 'dry_run', False):
         print(setup_link(d))
         return
+    print(f"Applying {d['profile']} to {name}; waiting for service restart...", flush=True)
     with tempfile.TemporaryDirectory(prefix='te-edit-') as tmp:
         staged = Path(tmp) / 'staged'
         staged.mkdir(mode=0o700)
@@ -4465,6 +4469,7 @@ def edit_tunnel(name, args=None):
             d['key'] = (staged / 'key.pem').read_text()
         write(staged / 'pair.json', json.dumps(dict(d, role=role), indent=2))
         install(d, role, staged, stage_bundle(d, role, staged))
+        print(f"Saved locally: {name} ({d['profile']}). Check the peer configuration.", flush=True)
         if getattr(args, 'watch', False) or getattr(args, 'local_bbr3', None) is not None:
             show(d, role, include_link=False)
         else:

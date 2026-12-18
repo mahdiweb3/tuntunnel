@@ -2121,9 +2121,11 @@ def install(d, role, staged, binary):
         try:
             for name in names:
                 if previous_units[name] is not None:
-                    run(['systemctl', 'stop', name], check=False)
+                    run(['systemctl', 'stop', name], check=False, timeout=120)
             check_entry_ports(d, role)
             _install(d, role, staged, binary)
+            if load(d['name']) != dict(d, role=role):
+                raise RuntimeError('Saved configuration differs from the requested settings.')
             for name in names:
                 if name not in {unit_name(d['name']), watch_unit(d['name']),
                                 unit_name(d['name'], adapter=True) if (folder / 'adapter.json').exists() and not (folder / 'bundle.json').exists() else '',
@@ -2133,7 +2135,7 @@ def install(d, role, staged, binary):
             run(['systemctl', 'daemon-reload'])
         except BaseException:
             for name in names:
-                run(['systemctl', 'stop', name], check=False)
+                run(['systemctl', 'stop', name], check=False, timeout=120)
                 run(['systemctl', 'disable', name], check=False)
             if d['carrier'] != 'none':
                 link_action(d, role, up=False)
@@ -2274,6 +2276,7 @@ Type=simple
 UMask=0077
 WorkingDirectory={folder}
 ExecStart={command}
+TimeoutStopSec=15
 Restart=always
 RestartSec=5
 RestartSteps=5
@@ -4434,6 +4437,7 @@ def edit_tunnel(name, args=None):
     if args is not None and getattr(args, 'dry_run', False):
         print(setup_link(d))
         return
+    print(f"Applying {d['profile']} to {name}; waiting for service restart...", flush=True)
     with tempfile.TemporaryDirectory(prefix='te-edit-') as tmp:
         staged = Path(tmp) / 'staged'
         staged.mkdir(mode=0o700)
@@ -4447,6 +4451,7 @@ def edit_tunnel(name, args=None):
             d['key'] = (staged / 'key.pem').read_text()
         write(staged / 'pair.json', json.dumps(dict(d, role=role), indent=2))
         install(d, role, staged, stage_bundle(d, role, staged))
+        print(f"Saved locally: {name} ({d['profile']}). Check the peer configuration.", flush=True)
         if getattr(args, 'watch', False) or getattr(args, 'local_bbr3', None) is not None:
             show(d, role, include_link=False)
         else:
