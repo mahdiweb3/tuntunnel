@@ -2,7 +2,7 @@
 
 [English](README.md) | [فارسی](README.fa.md)
 
-**Version `3.5.5.0`** · Check after installation: `tuntunnel --version`
+**Version `3.5.5.1`** · Check after installation: `tuntunnel --version`
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -15,7 +15,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.5.5.0)](#supported-protocols--transports-v3550)
+- [Supported Protocols & Transports (v3.5.5.1)](#supported-protocols--transports-v3551)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -38,7 +38,7 @@ Enter `00` at any menu prompt to return directly to the main menu. `0` goes back
 
 ### Install or verify this release
 
-To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.5.0`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
+To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.5.1`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
 
 The release ZIP contains the launcher and source. `tuntunnel-linux-amd64` is the CLI, while `tuntunnel-core-linux-amd64` and `tuntunnel-core-linux-arm64` are transport engines, not replacements for the CLI. Check downloaded files against `SHA256SUMS` before running them.
 
@@ -145,7 +145,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 1. Install TunTunnel on both servers and open `tuntunnel` on the first server.
 2. Choose **Install / Configure Tunnel** and select the server location.
 3. Choose direct or reverse direction and a transport profile.
-4. Enter the tunnel name, both server IPs, the tunnel port, protocol (`tcp`, `both`, or `udp` where supported), and mappings such as `443=443`.
+4. Enter the tunnel name. Select the Iran network by number or enter its IP manually. Enter the corresponding foreign IP, the tunnel port, protocol (`tcp`, `both`, or `udp` where supported), and mappings such as `443=443`.
 5. Choose no private carrier, or configure GRE, GRETAP, VXLAN, or IPIP and the requested network settings. Optionally enable WebSocket CDN (`wss://host/path`) on native WS profiles or Proxy Protocol (`off`, `v2`, `v1`) to forward real client IPs to the backend.
 6. Set **Auto-Restart** at the last step, then review and confirm the configuration. Only the Iran server generates a setup link. Keep it private.
 7. On the foreign server, apply the setup link from **Install / Configure Tunnel** or with `tuntunnel link apply`.
@@ -153,7 +153,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.5.5.0)
+## Supported Protocols & Transports (v3.5.5.1)
 
 Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 
@@ -188,7 +188,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 1. Open **Find Best Tunnel Method** to view previous results or start a new benchmark. Choose **Iran Server** on the Iran host.
 2. Leave the pairing listener running and copy its one-use key.
 3. On **Foreign Server**, enter the Iran server IP/Domain and key. Review engine installation requests before approving.
-4. Choose **Select Speed Profile** and concurrency (default 25, maximum 64, `--concurrency`). The first responsive path is selected automatically.
+4. Choose **Select Speed Profile** and concurrency (default 25, maximum 64, `--concurrency`). Select the foreign network by number or IP. TunTunnel matches the Iran route and checks both directions. Pairing fallback remains automatic; it does not select the test network.
 5. Compare measured throughput and latency in both directions. Keep firewall and provider limitations in mind; unsupported or unavailable engines may be skipped.
 
 Use the same TLS pairing port on both hosts. CLI options: `--pair-port` and `--pair-timeout`.

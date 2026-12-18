@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.5.5.0'
+TT_VERSION = '3.5.5.1'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -1792,6 +1792,8 @@ def show_networks(label, inv, candidates_only=False):
 def choose(rows, label, explicit=None):
     while True:
         value = explicit if explicit else input(f'  {B_TITLE}{label} network/IP [1]:{B_RST} ').strip() or '1'
+        if not explicit and value in ('0', '00', 'b', 'back'):
+            raise KeyboardInterrupt
         row = next((r for r in rows if r['ip'] == value), None)
         if row is None and value.isdecimal() and 1 <= int(value) <= len(rows):
             row = rows[int(value)-1]
@@ -1824,6 +1826,13 @@ def command(engine, binary, path):
 def percentile(xs, quantile):
     ordered = sorted(xs)
     return ordered[max(0, math.ceil(len(ordered) * quantile) - 1)]
+
+
+def choose_test_network(a, bi, iran_rows):
+    rows = show_networks('Abroad', bi, candidates_only=True)
+    if not rows:
+        raise ValueError('No active foreign network available')
+    return match_iran_network(a, choose(rows, 'Abroad'), iran_rows)
 
 
 def check_path(a, b, ar, br):
@@ -3010,8 +3019,11 @@ def main():
             aa = choose(ar_all, 'Iran', opts.a_ip)
             bb = choose(br_all, 'Abroad', opts.b_ip)
             check_path(a, b, aa, bb)
-        else:
+        elif opts.yes:
             aa, bb = first_path(a, b, network_candidates(ar_all), network_candidates(br_all))
+        else:
+            aa, bb = choose_test_network(a, bi, ar_all)
+            check_path(a, b, aa, bb)
         print('\nSelected path:', selected_path(aa, bb))
         print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(PROFILES))}')
         print('Selected transports get a connection check. Reachable transports are speed-tested in both payload directions except Split-XHTTP, whose download is measured at the Foreign exit.')

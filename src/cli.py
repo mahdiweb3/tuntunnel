@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.5.5.0'
+VERSION = '3.5.5.1'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -3173,6 +3173,25 @@ def manage_spoof_ips_wizard(tname):
             print(f'  {C_RED}Error: {exc}{C_RST}')
 
 
+def choose_iran_network(default):
+    ips = []
+    print('Select Tunnel Network (Iran)')
+    for link in json.loads(run(['ip', '-j', 'addr', 'show']).stdout):
+        if link.get('operstate') == 'DOWN':
+            continue
+        for addr in link.get('addr_info', []):
+            if addr.get('scope') != 'global' or addr.get('tentative') or addr.get('dadfailed'):
+                continue
+            ips.append(valid_ip(addr['local']))
+            print(f"  [{len(ips)}] {link['ifname']}  {ips[-1]}")
+
+    def resolve(value):
+        if value.isdecimal() and 1 <= int(value) <= len(ips):
+            return ips[int(value)-1]
+        return valid_ip(value)
+    return prompt('Iran Server IP or network number', default, validator=resolve)
+
+
 def configure_tunnel_wizard():
     state = {}
     step = 0
@@ -3218,7 +3237,7 @@ def configure_tunnel_wizard():
                 state['name'] = prompt('Tunnel name', state.get('name', 'main'), validator=name_ok)
                 step = 5
             elif step == 5:
-                state['iran_ip'] = prompt('Iran Server IP', state.get('iran_ip'), validator=valid_ip)
+                state['iran_ip'] = choose_iran_network(state.get('iran_ip'))
                 step = 6
             elif step == 6:
                 def check_abroad(v):
