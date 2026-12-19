@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.5.6.2'
+TT_VERSION = '3.5.6.3'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -655,7 +655,7 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
             prefix = 'rtcp' if direction == 'reverse' else 'tcp'
             entries = ' '.join(f"-L '{prefix}://{loop}:{left}/{loop}:{right}'" for left, right in pairs)
             c_cmd = (f"/usr/local/bin/gost -L 'udp://{loop}:{local_udp}/{loop}:{peer_udp}?keepalive=true&ttl=120s&readBufferSize=65535'"
-                     f" -F 'forward+dtls://{server_ip}:{tunnel}?secure=true&serverName=tunnel-bench.local&caFile={ca}&{dtls}' &\n"
+                     f" -F 'forward+dtls://{server_ip}:{tunnel}?noverify=true&{dtls}' &\n"
                      "bridge=$!\ntrap 'kill \"$bridge\" 2>/dev/null; wait \"$bridge\" 2>/dev/null' EXIT\n"
                      "trap 'exit 143' TERM INT\n"
                      f"/usr/local/bin/gost {entries} -F 'relay+kcp://admin:{token}@{loop}:{local_udp}?{kcp}'\n")
@@ -781,8 +781,10 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
     if p['engine'] == 'sing-box':
         transport = p['transport']
         tls_server = dict(enabled=True, min_version='1.3', certificate_path=cert, key_path=key)
-        tls_client = dict(enabled=True, min_version='1.3', server_name='tunnel-bench.local',
-                          certificate_path=ca)
+        # ponytail: match cli.py DPI-resistant TLS (no .local SNI, Chrome uTLS on TCP)
+        tls_client = dict(enabled=True, min_version='1.3', insecure=True)
+        if transport not in ('hysteria2', 'tuic'):
+            tls_client['utls'] = dict(enabled=True, fingerprint='chrome')
         bind_host = '::' if ':' in server_ip else '0.0.0.0'
         inbound = dict(type='trojan', tag='tunnel', listen=bind_host, listen_port=tunnel,
                        users=[dict(password=token)], tls=tls_server)
@@ -817,8 +819,6 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
             tr = dict(type=transport)
             if transport in ('ws', 'httpupgrade', 'http'):
                 tr['path'] = '/bench'
-            if transport == 'http':
-                tr['host'] = ['tunnel-bench.local']
             if transport == 'grpc':
                 tr['service_name'] = 'bench'
             inbound['transport'] = outbound['transport'] = tr
@@ -902,8 +902,9 @@ def configs(p, server_ip, client_ip, tunnel, entry, backend, token,
             ss[k] = cs[k] = v
     elif security == 'tls':
         ss['tlsSettings'] = dict(minVersion='1.3', certificates=[dict(certificateFile=cert, keyFile=key)])
-        cs['tlsSettings'] = dict(serverName='tunnel-bench.local', minVersion='1.3',
-                                 certificates=[dict(certificate=cert_pem.splitlines())])
+        # ponytail: match cli.py DPI-resistant TLS (no .local SNI, pin cert SHA-256 + Chrome uTLS)
+        der = base64.b64decode(''.join(ln for ln in cert_pem.splitlines() if not ln.startswith('-----')))
+        cs['tlsSettings'] = dict(minVersion='1.3', pinnedPeerCertSha256=hashlib.sha256(der).hexdigest(), fingerprint='chrome')
         key_, val_ = {'xhttp': ('xhttpSettings', dict(path='/bench', mode='auto')),
                       'ws': ('wsSettings', dict(path='/bench')),
                       'grpc': ('grpcSettings', dict(serviceName='bench'))}[tr]

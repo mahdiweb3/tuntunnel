@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.5.6.2'
+VERSION = '3.5.6.3'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -885,10 +885,17 @@ def make_config(d, role, directory):
         inbound = dict(type='trojan', tag='tunnel', listen=listen, listen_port=d['port'],
                        users=[dict(password=d['secret'])],
                        tls=dict(enabled=True, min_version='1.3', certificate_path=cert, key_path=key))
-        outbound = dict(type='trojan', tag='tunnel', server=remote, server_port=d['port'],
-                        password=d['secret'], tls=dict(enabled=True, min_version='1.3',
-                        server_name=d['server_name'], certificate=d['certificate'].splitlines()))
         transport = p.get('transport')
+        # ponytail: omit default .local SNI on IP dials + add Chrome uTLS on TCP TLS so DPI cannot fingerprint/RST
+        sb_tls = dict(enabled=True, min_version='1.3')
+        if d['server_name'] != 'tunnel-extra.local':
+            sb_tls.update(server_name=d['server_name'], certificate=d['certificate'].splitlines())
+        else:
+            sb_tls['insecure'] = True
+        if transport not in ('hysteria2', 'tuic'):
+            sb_tls['utls'] = dict(enabled=True, fingerprint='chrome')
+        outbound = dict(type='trojan', tag='tunnel', server=remote, server_port=d['port'],
+                        password=d['secret'], tls=sb_tls)
         if transport == 'reality':
             host, _, number = camouflage(d).rpartition(':')
             host = host.strip('[]')
@@ -911,7 +918,7 @@ def make_config(d, role, directory):
                 tr['path'] = '/tunnel'
             if transport == 'grpc':
                 tr['service_name'] = 'tunnel'
-            if transport == 'http':
+            if transport == 'http' and d['server_name'] != 'tunnel-extra.local':
                 tr['host'] = [d['server_name']]
             inbound['transport'] = outbound['transport'] = tr
             if transport == 'httpupgrade':
@@ -984,9 +991,15 @@ def make_config(d, role, directory):
                                         congestion=True, readBufferSize=16, writeBufferSize=16,
                                         seed=d['secret'], header=dict(type='none'))
         else:
-            stream['tlsSettings'] = (dict(minVersion='1.3', certificates=[dict(certificateFile=cert, keyFile=key)])
-                                     if role == 'server' else dict(minVersion='1.3', serverName=d['server_name'],
-                                     certificates=[dict(usage='verify', certificateFile=cert, certificate=d['certificate'].splitlines())]))
+            if role == 'server':
+                stream['tlsSettings'] = dict(minVersion='1.3', certificates=[dict(certificateFile=cert, keyFile=key)])
+            elif d['server_name'] != 'tunnel-extra.local':
+                stream['tlsSettings'] = dict(minVersion='1.3', serverName=d['server_name'], fingerprint='chrome',
+                                             certificates=[dict(usage='verify', certificateFile=cert, certificate=d['certificate'].splitlines())])
+            else:
+                # ponytail: omit default .local SNI on IP dials; pin cert SHA-256 + Chrome uTLS
+                der = base64.b64decode(''.join(ln for ln in d['certificate'].splitlines() if not ln.startswith('-----')))
+                stream['tlsSettings'] = dict(minVersion='1.3', pinnedPeerCertSha256=hashlib.sha256(der).hexdigest(), fingerprint='chrome')
             tr = p['transport']
             stream[tr + 'Settings'] = dict(serviceName='tunnel') if tr == 'grpc' else dict(path='/tunnel', **(dict(mode='auto') if tr == 'xhttp' else {}))
         if net == 'grpc' and role == 'client':
@@ -1131,11 +1144,16 @@ def make_config(d, role, directory):
         if d.get('framed_udp') and direction == 'direct':
             node['connector']['metadata'] = dict(node['connector'].get('metadata', {}), nodelay=True)
         if encrypted:
-            node['dialer']['tls'] = dict(caFile=cert, serverName=d['server_name'], secure=True)
+            # ponytail: omit default SNI on IP dials (matches bench.py ?noverify=true); keep SNI+verify for custom domains
+            node['dialer']['tls'] = (
+                dict(caFile=cert, serverName=d['server_name'], secure=True)
+                if d['server_name'] != 'tunnel-extra.local'
+                else dict(caFile=cert, secure=False)
+            )
         if transport == 'dtls':
             node['dialer']['metadata'] = dict(mtu='1200', flightInterval='1000ms')
-        if transport == 'grpc':
-            node['dialer']['metadata'] = dict(host=d['server_name'])  # gRPC authority must match cert name, not dial IP
+        if transport == 'grpc' and d['server_name'] != 'tunnel-extra.local':
+            node['dialer']['metadata'] = dict(host=d['server_name'])  # gRPC authority must match custom cert name, not dial IP
         services = []
         for m in d['maps']:
             for network in ('tcp', 'udp') if m['network'] == 'both' else (m['network'],):
@@ -2538,7 +2556,7 @@ def join(args):
                 write(staged / 'key.pem', data['key'])
         write(staged / 'pair.json', json.dumps(dict(data, role=role), indent=2))
         install(data, role, staged, stage_bundle(data, role, staged))
-    show(data, role)
+    show(data, role, include_link=False)
 
 
 def show_system_header():
@@ -4498,10 +4516,7 @@ def edit_tunnel(name, args=None):
         write(staged / 'pair.json', json.dumps(dict(d, role=role), indent=2))
         install(d, role, staged, stage_bundle(d, role, staged))
         print(f"Saved locally: {name} ({d['profile']}). Check the peer configuration.", flush=True)
-        if getattr(args, 'watch', False) or getattr(args, 'local_bbr3', None) is not None:
-            show(d, role, include_link=False)
-        else:
-            show(d, role)
+        show(d, role, include_link=False)
 
 def restart_all():
     root_required()
@@ -4812,7 +4827,7 @@ def single_tunnel_menu(tname):
             if PROFILES[d['profile']]['engine'] != 'native':
                 opts.append(('auto_restart', f"Auto-Restart ({d.get('restart_hours', 0)}h)"))
             opts += [
-                ('logs', 'Logs (last 80 lines)'),
+                ('logs', 'Logs (live, Ctrl+C to return)'),
                 ('status', 'Status (Service & Forwarding)'),
                 ('health', 'Health Check (Diagnostics)'),
                 ('delete', 'Delete Tunnel'),
@@ -5181,8 +5196,11 @@ def manage(action, name=None):
     elif action == 'test':
         link_test(d['name'])
     elif action == 'logs':
-        p = run(['journalctl', '-u', unit_name(d['name']), '-n', '80', '--no-pager'], check=False)
-        print(p.stdout or p.stderr)
+        print('Showing full live logs (press Ctrl+C to return)...', flush=True)
+        try:
+            subprocess.run(['journalctl', '-u', unit_name(d['name']), '-n', 'all', '-f', '--no-pager'], check=False)
+        except KeyboardInterrupt:
+            print()
     elif action in ('start', 'restart', 'stop'):
         root_required()
         if action == 'stop' and (UNITS/watch_unit(name)).exists():

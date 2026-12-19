@@ -2,9 +2,7 @@
 
 [English](README.md) | [فارسی](README.fa.md)
 
-**Version `3.5.6.2`** · Check after installation: `tuntunnel --version`
-
-[Release notes and upgrade instructions](docs/3.5.6.2.md)
+**Version `3.5.6.3`** · Check after installation: `tuntunnel --version`
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -17,7 +15,7 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.5.6.2)](#supported-protocols--transports-v3562)
+- [Supported Protocols & Transports (v3.5.6.3)](#supported-protocols--transports-v3563)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -40,7 +38,7 @@ Enter `00` at any menu prompt to return directly to the main menu. `0` goes back
 
 ### Install or verify this release
 
-To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.6.2`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
+To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.6.3`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
 
 The release ZIP contains the launcher and source. `tuntunnel-linux-amd64` is the CLI, while `tuntunnel-core-linux-amd64` and `tuntunnel-core-linux-arm64` are transport engines, not replacements for the CLI. Check downloaded files against `SHA256SUMS` before running them.
 
@@ -155,7 +153,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.5.6.2)
+## Supported Protocols & Transports (v3.5.6.3)
 
 Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 
