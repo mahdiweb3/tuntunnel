@@ -146,7 +146,7 @@ def run_case(profile, direction, cdn=False):
                     if network in ('udp', 'both'):
                         with socket.socket(type=socket.SOCK_DGRAM) as c:
                             c.settimeout(2)
-                            for size in (1, 1200, 16384, 0) if network == 'both' else (1200,) * 8:
+                            for size in (1, 1200, 4096, 8192, 16384, 0) if network == 'both' else (1200,) * 8:
                                 probe = os.urandom(size)
                                 c.sendto(probe, ('127.0.0.1', ports[1]))
                                 if c.recvfrom(65535)[0] != probe:

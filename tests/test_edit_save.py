@@ -28,5 +28,5 @@ with tempfile.TemporaryDirectory() as tmp:
          patch.object(cli,'prerequisites'), patch.object(cli,'root_required'), \
          patch.object(cli.subprocess,'run',side_effect=system), patch.object(cli,'show'), redirect_stdout(io.StringIO()):
         cli.edit_tunnel(name)
-    assert cli.load(name) == dict(data, profile='gost-relay-tls', certificate='')
+    assert cli.load(name) == dict(data, profile='gost-relay-tls', framed_udp=True, certificate='')
 print('PASS: edit 3/2/9 survives 90s stop, preserves ports, pool and direction')

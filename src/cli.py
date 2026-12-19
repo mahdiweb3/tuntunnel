@@ -40,7 +40,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.5.5.1'
+VERSION = '3.5.6.2'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -257,7 +257,10 @@ RELEASES = {
     'spoof': ('ParsaKSH/spoof-tunnel', 'v3.1.0-beta.0'),
 }
 
-def run(argv, check=True, timeout=60):
+def run(argv, check=True, timeout=None):
+    if timeout is None:
+        stopping = argv[0] == 'systemctl' and (argv[1] in ('stop', 'restart') or argv[1:3] == ['disable', '--now'])
+        timeout = 120 if stopping else 60
     p = subprocess.run([str(x) for x in argv], capture_output=True, text=True, timeout=timeout)
     if check and p.returncode:
         raise RuntimeError(f'Command failed: {argv[0]} (exit {p.returncode})')
@@ -335,7 +338,7 @@ def parse_spoof_ips(raw):
         if not tok:
             continue
         ip = ipaddress.ip_address(tok)
-        if ip.version != 4 or ip.is_unspecified or ip.is_multicast:
+        if ip.version != 4 or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
             raise ValueError(f'Spoof IP must be unicast IPv4: {tok}')
         s = str(ip)
         if s not in seen:
@@ -396,6 +399,8 @@ def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', sub
         vxlan_port=vxlan_port or 4789, pool=48, server_name='tunnel-extra.local', certificate='',
         proxy_protocol=proxy_protocol or 'off',
     )
+    if profile == 'gost-relay-tls' and any(m.get('network') in ('udp','both') for m in maps):
+        data['framed_udp'] = True
     if engine == 'spoof':
         data['spoof_ips'] = parse_spoof_ips(spoof_ips or list(DEFAULT_SPOOF_IPS))
         data['spoof_send'] = spoof_send or 'tcp'
@@ -432,6 +437,8 @@ def validate(d):
         raise ValueError('DTLS retired: choose another transport and create a new peer link.')
     if d.get('profile') not in PROFILES:
         raise ValueError('Unknown transport profile.')
+    if type(d.get('framed_udp', False)) is not bool:
+        raise ValueError('Invalid UDP framing flag.')
     if d.get('direction', 'direct') not in ('direct', 'reverse'):
         raise ValueError('Direction must be direct or reverse.')
     if not isinstance(d.get('name'), str) or name_ok(d['name']) != d['name']:
@@ -1113,7 +1120,7 @@ def make_config(d, role, directory):
                 listener['tls'] = dict(certFile=cert, keyFile=key)
             if transport == 'dtls':
                 listener['metadata'] = dict(mtu='1200', flightInterval='1000ms')  # gost dtls rejects zero defaults
-            metadata = dict(bind=direction == 'reverse')
+            metadata = dict(bind=direction == 'reverse', udpBufferSize='65535', nodelay=bool(d.get('framed_udp')))
             if 'connectTimeout' in opts:
                 metadata.update({'readTimeout': opts['connectTimeout'], 'mux.maxStreamBuffer': opts['mux.maxStreamBuffer']})
             return dict(log=dict(level='warn'), services=[dict(name='tunnel', addr=endpoint(listen, d['port']),
@@ -1121,6 +1128,8 @@ def make_config(d, role, directory):
         node = dict(name='peer', addr=endpoint(remote, d['port']), connector=dict(type='relay', auth=auth), dialer=dict(type=transport))
         if opts:
             node['dialer' if transport in ('kcp', 'quic') else 'connector']['metadata'] = opts
+        if d.get('framed_udp') and direction == 'direct':
+            node['connector']['metadata'] = dict(node['connector'].get('metadata', {}), nodelay=True)
         if encrypted:
             node['dialer']['tls'] = dict(caFile=cert, serverName=d['server_name'], secure=True)
         if transport == 'dtls':
@@ -1135,6 +1144,9 @@ def make_config(d, role, directory):
                     listener=dict(type=kind, **(dict(chain='tunnel') if direction == 'reverse' else {})),
                     handler=dict(type=kind, **(dict(chain='tunnel') if direction == 'direct' else {})),
                     forwarder=dict(nodes=[dict(name='backend', addr=endpoint(map_host(d, m, 'target'), m['target']))])))
+                if network == 'udp':
+                    for component in ('listener', 'handler'):
+                        services[-1][component]['metadata'] = dict(readBufferSize='65535')
         return dict(log=dict(level='warn'), services=services, chains=[dict(name='tunnel', hops=[dict(name='peer', nodes=[node])])])
     if p['engine'] == 'rathole':
         transport = dict(type=p['transport'])
@@ -1282,7 +1294,7 @@ def reliable_dtls_config(d, role, directory):
                  connector=dict(type='relay', auth=auth),
                  dialer=dict(type='kcp', metadata=kcp))])]), dtls]
         cfg['services'].append(dict(name='encrypted-datagrams', addr=endpoint('127.0.0.1', a),
-            listener=dict(type='udp', metadata=dict(keepalive=True, ttl='120s', readBufferSize=65535)),
+            listener=dict(type='udp', metadata=dict(keepalive=True, ttl='120s', readBufferSize='65535')),
             handler=dict(type='udp', chain='encrypted-datagrams'),
             forwarder=dict(nodes=[dict(name='reliable-peer', addr=endpoint('127.0.0.1', b))])))
     return cfg
@@ -1442,6 +1454,19 @@ def config_bundle(d, role, directory):
         return config_bundle(inner_d, role, directory) + [
             dict(engine='tuntunnel-core', name='pp.json', config=dict(mode='pp', proxy_protocol=pp, maps=pp_maps))
         ]
+    # Native GOST drops empty datagrams. Old links keep native UDP on both ends.
+    if d['profile'] == 'gost-relay-tls' and d.get('framed_udp') and any(m['network'] != 'tcp' for m in d['maps']):
+        used = {d['port']} | {m[k] for m in d['maps'] for k in ('entry', 'target')}
+        ap = next_free_port(d['adapter_port'], used)
+        cp = next_free_port(ap, used | {ap})
+        inner = dict(d, entry_bind='127.0.0.1', target='127.0.0.1', maps=[dict(entry=ap, target=cp, network='tcp')])
+        maps = [dict(entry=endpoint(map_host(d, m, 'entry_bind'), m['entry']),
+                     target=endpoint(map_host(d, m, 'target'), m['target']), network=m['network']) for m in d['maps']]
+        iran = side_for(d, role) == 'iran'
+        core = dict(mode='direct', connect=iran, maps=maps, token=base64.b64encode(hashlib.sha256(('udp:' + d['secret']).encode()).digest()).decode())
+        core['peer' if iran else 'listen'] = endpoint('127.0.0.1', ap if iran else cp)
+        return [dict(engine='gost', name=f'{role}.json', config=make_config(inner, role, directory)),
+                dict(engine='tuntunnel-core', name='core.json', config=core)]
     if not needs_adapter(d):
         suffix = 'toml' if engine in ('kariz', 'backhaul', 'rathole') else 'json'
         cfg = reliable_dtls_config(d, role, directory) if engine == 'gost' and p['transport'] == 'relay+dtls' else make_config(d, role, directory)
@@ -2923,7 +2948,12 @@ def parse_spoof_tester_output(text):
     for line in (text or '').splitlines():
         m = re.match(r'^\s*(\d+\.\d+\.\d+\.\d+)\s+(\d+)/(\d+)\s+([0-9.]+)%\s*$', line)
         if m:
-            rows.append(dict(ip=m.group(1), recv=int(m.group(2)), sent=int(m.group(3)), loss=float(m.group(4))))
+            try:
+                ip, recv, sent, loss = ipaddress.IPv4Address(m[1]), int(m[2]), int(m[3]), float(m[4])
+            except ValueError:
+                continue
+            if sent and recv <= sent and 0 <= loss <= 100 and not (ip.is_multicast or ip.is_unspecified or ip.is_reserved):
+                rows.append(dict(ip=str(ip), recv=recv, sent=sent, loss=loss))
     rows.sort(key=lambda r: (r['loss'], -r['recv'], r['ip']))
     return rows
 
@@ -3101,10 +3131,21 @@ def _save_spoof_ips(name, ips):
         raise ValueError(f"Tunnel '{name}' is not a spoof-wg tunnel.")
     d['spoof_ips'] = parse_spoof_ips(ips)
     folder = ROOT / 'tunnels' / name
-    write(folder / 'spoof-ips.txt', '\n'.join(d['spoof_ips']) + '\n')
-    write(folder / 'pair.json', json.dumps(d, indent=2))
-    if os.geteuid() == 0 and shutil.which('systemctl'):
-        run(['systemctl', 'restart', unit_name(name)], check=False)
+    path, pair = folder / 'spoof-ips.txt', folder / 'pair.json'
+    previous, original = path.read_text() if path.exists() else None, pair.read_text()
+    write(path, '\n'.join(d['spoof_ips']) + '\n')
+    try:
+        write(pair, json.dumps(d, indent=2))
+        if os.geteuid() == 0 and shutil.which('systemctl'):
+            run(['systemctl', 'try-restart', unit_name(name)], timeout=120)
+    except Exception:
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            write(path, previous)
+        if pair.read_text() != original:
+            write(pair, original)
+        raise
     print(f"Saved {len(d['spoof_ips'])} spoof IPs for '{name}'.")
     return d['spoof_ips']
 
@@ -4329,6 +4370,7 @@ def edit_tunnel(name, args=None):
     folder = ROOT / 'tunnels' / name
     role = d.get('role', 'server')
     here_side = side_for(d, role)
+    previous_profile = d['profile']
     cur_maps = ','.join(f"{m['entry']}={m['target']}" for m in d['maps'])
     cur_net = d['maps'][0].get('network', 'both') if d.get('maps') else 'both'
     if args is not None and any(getattr(args, k, None) is not None for k in ('profile', 'direction', 'tunnel_port', 'maps', 'network', 'pool', 'tune', 'restart_hours', 'iran_ip', 'abroad_ip', 'target', 'entry_bind', 'proxy_protocol', 'local_bbr3')):
@@ -4431,6 +4473,10 @@ def edit_tunnel(name, args=None):
                 print(f'Invalid settings: {exc}')
     role = 'server' if side_for(d, 'server') == here_side else 'client'
     d['role'] = role
+    if d['profile'] != previous_profile:
+        d.pop('framed_udp', None)
+        if d['profile'] == 'gost-relay-tls' and any(m['network'] != 'tcp' for m in d['maps']):
+            d['framed_udp'] = True
     if not bbr_eligible(d):
         d.pop('local_bbr3', None)
     validate(d)
@@ -5159,11 +5205,13 @@ def manage(action, name=None):
         backup = ROOT / 'backups' / (d['name'] + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
         backup.parent.mkdir(parents=True, exist_ok=True)
         copy_tunnel(ROOT / 'tunnels' / d['name'], backup)
-        for u in (watch_unit(d['name']), unit_name(d['name'], adapter=True), unit_name(d['name']), unit_name(d['name'], link=True)):
-            if (UNITS / u).exists():
-                shutil.copy2(UNITS / u, backup / u)
-            run(['systemctl', 'disable', '--now', u], check=False)
-            (UNITS / u).unlink(missing_ok=True)
+        units = [u for u in (watch_unit(name), unit_name(name, adapter=True), unit_name(name), unit_name(name, link=True)) if (UNITS / u).exists()]
+        for u in units:
+            shutil.copy2(UNITS / u, backup / u)
+        for u in units:
+            run(['systemctl', 'disable', '--now', u])
+        for u in units:
+            (UNITS / u).unlink()
         if d['carrier'] != 'none':
             link_action(d, d.get('role', 'server'), up=False)
         shutil.rmtree(ROOT / 'tunnels' / d['name'], ignore_errors=True)

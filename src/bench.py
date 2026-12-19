@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.5.5.1'
+TT_VERSION = '3.5.6.2'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===

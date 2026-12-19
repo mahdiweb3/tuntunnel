@@ -80,6 +80,7 @@ for kind in (sys.argv[1:] or cli.PRIVATE_KINDS):
     except Exception as exc:
         failed+=1;print(json.dumps(dict(kind=kind,error=repr(exc)[:440])),flush=True)
     finally:
+        call('ip','link','del','ir',check=False)
         for end in ['iran','abroad']:
             for pid in call('ip','netns','pids',end,check=False).stdout.split():
                 try:os.kill(int(pid),signal.SIGKILL)
