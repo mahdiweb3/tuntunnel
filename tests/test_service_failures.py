@@ -30,4 +30,11 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(cli, 'ROOT', Path(tmp)),
         except ValueError: pass
         else: raise AssertionError(value)
     assert not cli.parse_spoof_tester_output('999.1.1.1 1/1 0%\n192.0.2.1 2/1 0%\n192.0.2.1 1/1 ..%\n192.0.2.1 0/0 0%')
+    drop = unit.with_name(unit.name + '.d') / 'guard.conf'
+    cli.write(drop, '[Service]')
+    cli.write(pair, json.dumps(dict(name='qa', carrier='none')))
+    with patch.object(cli, 'run'):
+        cli.manage('remove', 'qa')
+    assert not folder.exists() and not unit.exists() and not drop.exists()
+    assert any((p / drop.parent.name / drop.name).exists() for p in (cli.ROOT / 'backups').iterdir())
 print('PASS: timeouts, failure rollback, removal guard, invalid input')

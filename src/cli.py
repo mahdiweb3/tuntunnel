@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import fcntl
 import base64
 import hashlib
 import ipaddress
@@ -40,7 +42,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.5.6.3'
+VERSION = '3.5.7.3'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -2012,6 +2014,13 @@ def watch_unit(name):
     return f'tunnel-extra-watch@{name_ok(name)}.service'
 
 
+def needs_monitor(name, d):
+    service = UNITS / unit_name(name)
+    return not (UNITS / watch_unit(name)).exists() or (
+        PROFILES[d['profile']]['engine'] != 'native' and service.is_file()
+        and 'IPAccounting=yes' not in service.read_text().splitlines())
+
+
 def watch_status(name):
     unit = watch_unit(name)
     if not (UNITS / unit).exists():
@@ -2023,6 +2032,8 @@ def watch_status(name):
         age = int(time.time()) - data['checked']
         if not 0 <= age <= 90:
             return False, 'stale'
+        if 'traffic' in data:
+            return data['ok'], f"{data['scope']} {age}s ago | {traffic_text(data)}"
         if data['ok'] is True:
             return True, f"{data['scope']} verified {age}s ago"
         return False, f"{data['misses']} missed, {data['retries']} reconnects"
@@ -2062,8 +2073,37 @@ def watch_action(d, failures, retries, next_retry, now):
         units.append(unit_name(d['name'],adapter=True))
     delay = min(1800, 120 * 2**min(retries,4))
     print(f'{unit}: {failures} missed checks; reconnect, cooldown {delay}s',flush=True)
+    for helper in units:
+        if helper != unit and unit_props(helper).get('ActiveState') == 'failed':
+            run(['systemctl','--no-block','start',helper])
     run(['systemctl','--no-block','try-restart',*units])
     return retries+1, now+delay
+
+
+def traffic_sample(d, props, prev, now):
+    sample = dict(at=now, source=props.get('InvocationID'), rx=None, tx=None)
+    try:
+        if PROFILES[d['profile']]['engine'] == 'native':
+            base = Path('/sys/class/net') / device(d)
+            sample['source'] = (base / 'ifindex').read_text().strip()
+            counts = [int((base / 'statistics' / key).read_text()) for key in ('rx_bytes','tx_bytes')]
+        else:
+            counts = [int(props[key]) for key in ('IPIngressBytes','IPEgressBytes')]
+    except (KeyError, OSError, ValueError, TypeError):
+        return sample
+    sample['bytes'] = counts
+    if prev and prev.get('bytes') and sample['source'] == prev['source'] and now > prev['at']:
+        delta = [a-b for a,b in zip(counts,prev['bytes'])]
+        if min(delta) >= 0:
+            sample['rx'], sample['tx'] = [round(n*8e-6/(now-prev['at']),4) for n in delta]
+    return sample
+
+
+def traffic_text(data):
+    stat = data.get('traffic') or {}
+    speed = 'RX/TX pending or unavailable' if stat.get('rx') is None else f"RX {stat['rx']} TX {stat['tx']} Mbps"
+    probe = f" | probe {data['probe_ms']} ms" if data.get('probe_ms') is not None else ''
+    return f"{speed}{probe} | {data.get('analysis','waiting')} | missed {data.get('misses',0)} | retries {data.get('retries',0)}"
 
 
 def watch_run(d):
@@ -2078,7 +2118,8 @@ def watch_run(d):
     failures = retries = next_retry = 0
     stop, seen = threading.Event(), threading.Event()
     worker = None
-    last = None
+    last = sample = baseline = None
+    slow = healthy = 0
     while True:
         state = unit_props(unit).get('ActiveState')
         if state == 'inactive':
@@ -2093,6 +2134,7 @@ def watch_run(d):
         if not entry and not split and (worker is None or not worker.is_alive()):
             worker = threading.Thread(target=watch_serve,args=(d,stop,seen),daemon=True)
             worker.start()
+        started = time.monotonic()
         if entry:
             ok = watch_probe(d)
         elif split:
@@ -2100,18 +2142,44 @@ def watch_run(d):
         else:
             ok = seen.wait(35)
             seen.clear()
-        if unit_props(unit).get('ActiveState')!='active':
+        now = time.monotonic()
+        props = unit_props(unit)
+        if props.get('ActiveState')!='active':
             continue
+        sample = traffic_sample(d, props, sample, now)
+        latency = round((now-started)*1000,1) if ok and (entry or split) else None
         if ok:
-            failures = retries = next_retry = 0
+            failures = 0
+            healthy += 1
+            if healthy >= 3:
+                retries = next_retry = 0
+            if latency is not None:
+                if baseline is not None and latency > max(150, baseline*3):
+                    slow += 1
+                else:
+                    slow = 0
+                baseline = latency if baseline is None else baseline*.9 + latency*.1
+            label = 'high latency' if slow >= 3 else 'verified'
+            if sample['rx'] == sample['tx'] == 0:
+                label = 'idle, verified'
         else:
+            healthy = slow = 0
             failures += 1
-            retries,next_retry = watch_action(d,failures,retries,next_retry,time.monotonic())
-        label = 'verified' if ok else 'no verified reply'
-        if ok != last:
+            flowing = any((sample[key] or 0) >= .01 for key in ('rx','tx'))
+            label = 'probe failed, traffic present' if flowing else 'no verified reply'
+            before = retries
+            # Allow extra probes before interrupting an active transfer.
+            if not flowing or (failures >= 6 and min(sample['rx'], sample['tx']) < .01):
+                retries,next_retry = watch_action(d,failures,retries,next_retry,now)
+            if retries > before:
+                label = 'reconnect requested'
+            elif now < next_retry:
+                label = 'awaiting recovery'
+        if label != last:
             print(f'{unit}: {label}',flush=True)
-            last = ok
+            last = label
         write(path,json.dumps(dict(checked=int(time.time()),ok=ok,misses=failures,retries=retries,
+                                   traffic=sample,analysis=label,probe_ms=latency,
                                    scope='exit listener' if split and not entry else 'tunnel path')))
         if entry or split:
             time.sleep(25)
@@ -2315,6 +2383,7 @@ After={after}
 Wants=network-online.target {watch_unit(d['name'])}
 StartLimitIntervalSec=0
 {requires}[Service]
+IPAccounting=yes
 Type=simple
 UMask=0077
 WorkingDirectory={folder}
@@ -2862,7 +2931,7 @@ def configure_from_benchmark(text):
     setups = parse_saved_setups(text)
     if not setups:
         try:
-            menu_input('Press Enter to return to benchmark menu...')
+            menu_input('[0] Back to Benchmark Menu (Enter): ')
         except (EOFError, KeyboardInterrupt):
             pass
         return
@@ -2874,9 +2943,9 @@ def configure_from_benchmark(text):
     if (iran in ips) == (abroad in ips):
         raise ValueError('Cannot identify local benchmark endpoint. Check the selected IPs on both hosts.')
     if abroad in ips:
-        print(f'Foreign host {abroad}. Create on Iran ({iran}) first. Paste its link here or press 0 to return.')
+        print(f'Foreign host {abroad} | Iran: {iran}')
         try:
-            code = menu_input('Iran setup link: ').strip()
+            code = menu_input('Iran setup link | [0] Back: ').strip()
         except EOFError:
             return
         if code.lower() in ('', '0', 'b', 'back'):
@@ -2888,12 +2957,9 @@ def configure_from_benchmark(text):
         return
     opts = [(str(i), f"Configure #{i}: {pid}  (tune={ns.tune or 'default'}, pool={ns.pool})")
             for i, (pid, ns, _) in enumerate(setups, 1)]
-    opts.append(('back', 'Back to Benchmark Menu'))
     try:
-        pick = choose('Quick-Setup Top Transport (Iran server)', opts)
+        pick = choose('Quick-Setup Top Transport (Iran server)', opts, exit_label='Back to Benchmark Menu')
     except Back:
-        return
-    if pick == 'back':
         return
     pid, ns, _ = setups[int(pick) - 1]
     default_name = re.sub(r'[^a-z0-9-]+', '-', pid.lower()).strip('-')[:18] or 'tunnel'
@@ -4051,7 +4117,7 @@ def all_tunnels():
 
 def unit_props(unit):
     p = subprocess.run(
-        ['systemctl', 'show', unit, '-p', 'ActiveState,SubState,ActiveEnterTimestamp,MainPID,MemoryCurrent,CPUUsageNSec,NRestarts,LimitNOFILE'],
+        ['systemctl', 'show', unit, '-p', 'ActiveState,SubState,ActiveEnterTimestamp,MainPID,MemoryCurrent,CPUUsageNSec,NRestarts,LimitNOFILE,ControlGroup,InvocationID,IPIngressBytes,IPEgressBytes'],
         capture_output=True, text=True, check=False
     )
     props = {}
@@ -4359,7 +4425,8 @@ def tunnel_metrics(name=None):
     if not items:
         print('No tunnels configured.')
         return
-    ss_est = subprocess.run(['ss', '-ntu', 'state', 'established'], capture_output=True, text=True, check=False).stdout or ''
+    sockets = subprocess.run(['ss', '-Hntup', 'state', 'established'], capture_output=True, text=True, check=False)
+    owners = [set(re.findall(r'pid=(\d+),', line)) for line in sockets.stdout.splitlines()]
     print(f"{'NAME':14} {'PROFILE':17} {'PID':8} {'MEM(MB)':9} {'CPU(s)':9} {'CONNS':7} {'RESTARTS':9} {'CARRIER RX/TX'}")
     print('-' * 98)
     for d in items:
@@ -4369,8 +4436,20 @@ def tunnel_metrics(name=None):
         mem_b = int(pr.get('MemoryCurrent') or 0) if (pr.get('MemoryCurrent') or '').isdigit() else 0
         cpu_ns = int(pr.get('CPUUsageNSec') or 0) if (pr.get('CPUUsageNSec') or '').isdigit() else 0
         restarts = pr.get('NRestarts', '0')
-        ports_set = {str(d['port'])} | {str(m['entry']) for m in d['maps']} | {str(m['target']) for m in d['maps']}
-        conns = sum(1 for ln in ss_est.splitlines() if any(f':{pt} ' in ln or f':{pt}\t' in ln for pt in ports_set))
+        pids = set()
+        for service in (unit, unit_name(d['name'], adapter=True)):
+            if service != unit and not (UNITS / service).exists():
+                continue
+            props = pr if service == unit else unit_props(service)
+            if props.get('MainPID', '0') != '0':
+                pids.add(props['MainPID'])
+                group = props.get('ControlGroup', '')
+                if group.startswith('/') and group != '/':
+                    try:
+                        pids.update((Path('/sys/fs/cgroup') / group.lstrip('/') / 'cgroup.procs').read_text().split())
+                    except OSError:
+                        pass
+        conns = sum(bool(pids & used) for used in owners) if sockets.returncode == 0 and not os.geteuid() else '-'
         carrier_io = '-'
         if d['carrier'] != 'none':
             dev = device(d)
@@ -4381,6 +4460,7 @@ def tunnel_metrics(name=None):
                 tx_m = int(tx_p.read_text().strip()) / 1048576.0
                 carrier_io = f'{rx_m:.1f}M/{tx_m:.1f}M'
         print(f"{d['name'][:14]:14} {d['profile'][:17]:17} {pid:8} {mem_b/1048576.0:9.1f} {cpu_ns/1e9:9.2f} {conns:<7d} {restarts:9} {carrier_io}")
+        print('  Traffic monitor:', watch_status(d['name'])[1])
 
 
 def edit_tunnel(name, args=None):
@@ -4443,7 +4523,7 @@ def edit_tunnel(name, args=None):
             ]
             if non_native and cur_net != 'udp':
                 e_opts.append(('pp', f"Proxy Protocol ({d.get('proxy_protocol', 'off')})"))
-            if non_native:
+            if non_native and d.get('role') == 'client':
                 e_opts.append(('restart_hours', f"Auto-Restart ({int(d.get('restart_hours') or 0)}h)"))
             e_opts.append(('save', 'Save & Apply Changes' + (' *' if d != original else '')))
             try:
@@ -4514,7 +4594,10 @@ def edit_tunnel(name, args=None):
         if (staged / 'key.pem').exists():
             d['key'] = (staged / 'key.pem').read_text()
         write(staged / 'pair.json', json.dumps(dict(d, role=role), indent=2))
-        install(d, role, staged, stage_bundle(d, role, staged))
+        binary = stage_bundle(d, role, staged)
+        tune_host = getattr(args, 'tune_host', False)
+        with network_update(d['tune']) if tune_host else contextlib.nullcontext():
+            install(d, role, staged, binary)
         print(f"Saved locally: {name} ({d['profile']}). Check the peer configuration.", flush=True)
         show(d, role, include_link=False)
 
@@ -4540,10 +4623,11 @@ def auto_refresh(hours=None, off=False):
     svc = UNITS / 'tunnel-extra-refresh.service'
     tmr = UNITS / 'tunnel-extra-refresh.timer'
     if off or hours == 0:
-        run(['systemctl', 'disable', '--now', tmr.name], check=False)
+        if tmr.exists():
+            run(['systemctl', 'disable', '--now', tmr.name])
         tmr.unlink(missing_ok=True)
         svc.unlink(missing_ok=True)
-        run(['systemctl', 'daemon-reload'], check=False)
+        run(['systemctl', 'daemon-reload'])
         print('Auto-refresh timer disabled.')
         return
     if hours is None:
@@ -4564,15 +4648,16 @@ ExecStart={SELF} restart-all
 Description=Tunnel Extra Periodic Tunnel Restart ({hours}h)
 
 [Timer]
-OnBootSec=15min
+OnActiveSec={int(hours)}h
 OnUnitActiveSec={int(hours)}h
-Persistent=true
 
 [Install]
 WantedBy=timers.target
 """, 0o644)
     run(['systemctl', 'daemon-reload'])
-    run(['systemctl', 'enable', '--now', tmr.name])
+    run(['systemctl', 'enable', tmr.name])
+    run(['systemctl', 'restart', tmr.name])
+    run(['systemctl', 'is-active', '--quiet', tmr.name])
     print(f'Auto-refresh enabled: every {int(hours)} hour(s).')
 
 
@@ -4743,6 +4828,77 @@ def policy_label(d):
     return ', '.join(f'{k}={v}' for k,v in params.items())
 
 
+NET_CONF = Path('/etc/sysctl.d/99-tuntunnel.conf')
+
+
+def read_net(key):
+    return ' '.join((Path('/proc/sys') / key.replace('.', '/')).read_text().split())
+
+
+def network_plan(goal):
+    mib, queue, low = {'gaming': (16, 4096, 16), 'balance': (16, 4096, 64),
+                       'balance-speed': (32, 8192, 128), 'ultra-speed': (64, 16384, 256)}[goal]
+    size = mib << 20
+    plan = {'net.ipv4.tcp_notsent_lowat': str(low << 10), 'net.ipv4.tcp_window_scaling': '1',
+            'net.ipv4.tcp_moderate_rcvbuf': '1', 'net.ipv4.tcp_sack': '1'}
+    available = read_net('net.ipv4.tcp_available_congestion_control').split()
+    order = ('bbr3', 'bbr', 'cubic') if mib > 16 else ('cubic', 'bbr')
+    plan['net.ipv4.tcp_congestion_control'] = next((v for v in order if v in available), read_net('net.ipv4.tcp_congestion_control'))
+    floors = {'net.core.somaxconn': queue, 'net.core.netdev_max_backlog': queue,
+              'net.ipv4.tcp_max_syn_backlog': queue, 'net.ipv4.tcp_mtu_probing': 1}
+    for side in ('r', 'w'):
+        floors[f'net.core.{side}mem_max'] = size
+        floors[f'net.ipv4.tcp_{side}mem'] = size
+        floors[f'net.ipv4.udp_{side}mem_min'] = 16384
+    for key, floor in floors.items():
+        try:
+            parts = read_net(key).split()
+        except FileNotFoundError:
+            print('Unavailable:', key)
+            continue
+        parts[-1] = str(max(int(parts[-1]), floor))
+        plan[key] = ' '.join(parts)
+    return plan
+
+
+@contextlib.contextmanager
+def network_update(goal):
+    root_required()
+    backup = ROOT / 'backups/network-original.conf'
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    with (ROOT / 'network.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        plan = network_plan(goal)
+        old = {k: read_net(k) for k in plan}
+        prior = NET_CONF.read_text() if NET_CONF.exists() else None
+        if prior is not None and not prior.startswith('# TunTunnel: '):
+            raise RuntimeError(f'Unmanaged file: {NET_CONF}')
+        def config(values):
+            return ''.join(f'{k} = {v}\n' for k, v in values.items())
+        if not backup.exists():
+            write(backup, config(old))
+        changed = []
+        try:
+            for k, v in plan.items():
+                if old[k] != v:
+                    run(['sysctl', '-qw', f'{k}={v}'])
+                    changed.append(k)
+                if read_net(k) != v:
+                    raise RuntimeError(f'Network setting did not apply: {k}')
+            write(NET_CONF, f'# TunTunnel: {goal}\n' + config(plan), 0o644)
+            yield
+        except BaseException:
+            for k in reversed(changed):
+                if run(['sysctl', '-qw', f'{k}={old[k]}'], check=False).returncode:
+                    print(f'Rollback failed: {k}; see {backup}', file=sys.stderr)
+            if prior is None:
+                NET_CONF.unlink(missing_ok=True)
+            else:
+                write(NET_CONF, prior, 0o644)
+            raise
+        print(f'Network verified: {goal}, {len(plan)} settings. Original: {backup}')
+
+
 def optimize_tunnel_wizard(tname, matched=None):
     d = load(tname)
     tested = next((ns for pid, ns, _ in matched[1]
@@ -4753,17 +4909,18 @@ def optimize_tunnel_wizard(tname, matched=None):
     measured = tested and tested.tune == goal
     best_pool = max(d.get('pool', 48), tested.pool) if measured else d.get('pool', 48)
     print('Benchmark-tested base; local settings not measured.' if measured else 'Preset; not a measured result.')
-    print('Use the same profile at both ends. TCP congestion control depends on each host.')
-    if not confirm_tunnel_change(d, f"Apply {goal} to '{tname}'"):
+    print('Persistent network settings affect ALL services on this host. Run separately on the peer.')
+    for key, value in network_plan(goal).items():
+        previous = read_net(key)
+        if previous != value:
+            print(f'  {key}: {previous} => {value}')
+    if not confirm_tunnel_change(d, f"Apply {goal} to '{tname}' and this host's network"):
         return
-    edit_tunnel(tname, argparse.Namespace(tune=goal, pool=best_pool, dry_run=False))
+    edit_tunnel(tname, argparse.Namespace(tune=goal, pool=best_pool, tune_host=True, dry_run=False))
 
 
 def confirm_tunnel_change(d, message):
-    if side_for(d, d.get('role', 'server')) != 'iran':
-        print('Run this action on Iran, then apply its updated setup link on Abroad.')
-        return False
-    return prompt(f'{message}? Restarts local tunnel; apply the new link promptly on Abroad. [y/N]', 'n').lower() in ('y', 'yes')
+    return prompt(f'{message}? Restarts the local tunnel. Match settings on the peer. [y/N]', 'n').lower() in ('y', 'yes')
 
 
 def compatible_transports(d, setups):
@@ -4824,7 +4981,7 @@ def single_tunnel_menu(tname):
                 ('stop', 'Stop Service'),
                 ('restart', 'Restart Service'),
             ]
-            if PROFILES[d['profile']]['engine'] != 'native':
+            if PROFILES[d['profile']]['engine'] != 'native' and d.get('role') == 'client':
                 opts.append(('auto_restart', f"Auto-Restart ({d.get('restart_hours', 0)}h)"))
             opts += [
                 ('logs', 'Logs (live, Ctrl+C to return)'),
@@ -4832,8 +4989,8 @@ def single_tunnel_menu(tname):
                 ('health', 'Health Check (Diagnostics)'),
                 ('delete', 'Delete Tunnel'),
             ]
-            if not (UNITS / watch_unit(tname)).exists():
-                opts.insert(-1, ('watch-enable', 'Enable watchdog (run on both hosts)'))
+            if needs_monitor(tname, d):
+                opts.insert(-1, ('watch-enable', 'Enable traffic analysis & watchdog (both hosts)'))
             act = choose(f"Tunnel: {tname} [{d['profile']} | {d.get('direction','direct')} | service: {st}]", opts)
             if act == 'info':
                 show(d, d.get('role', 'server'), status=st, include_link=False)
@@ -4869,7 +5026,7 @@ def single_tunnel_menu(tname):
                     return
         except Back:
             return
-        except (RuntimeError, ValueError, OSError) as exc:
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             print(f'  {C_RED}Error: {exc}{C_RST}')
             return
 
@@ -4881,7 +5038,7 @@ def manage_tunnels_wizard():
                 ('tunnels', 'Manage Tunnels (Info, Edit, Optimize, Service)'),
                 ('optimize', 'Optimize Tunnel (Apply best parameters)'),
                 ('status', 'Status (Live tunnel table)'),
-                ('metrics', 'Tunnel Metrics (Connections, memory, CPU & traffic)'),
+                ('metrics', 'Tunnel Metrics & Traffic Analysis (RX/TX, health, recovery)'),
                 ('restart_all', 'Restart All (Every tunnel at once)'),
                 ('autorefresh', 'Auto Refresh (Periodic restart every N hours)'),
                 ('health', 'Health Check (All Tunnels)'),
@@ -4915,7 +5072,7 @@ def manage_tunnels_wizard():
                     auto_refresh(hours=hrs)
         except Back:
             continue
-        except (RuntimeError, ValueError, OSError) as exc:
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             print(f'  {C_RED}Error: {exc}{C_RST}')
 
 def uninstall():
@@ -4932,12 +5089,15 @@ def uninstall():
     if prompt('Type UNINSTALL to confirm ([00] Main Menu)', '').strip() != 'UNINSTALL':
         print('Uninstall cancelled.')
         return False
+    managed_net = NET_CONF.exists() and NET_CONF.read_text().startswith('# TunTunnel: ')
     backup_dir = Path('/var/backups/tuntunnel')
     backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     backup = backup_dir / ('tuntunnel-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '.tar.gz')
     # Backup must succeed before stopping services or deleting anything.
     with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
         with tarfile.open(fileobj=stream, mode='w:gz') as archive:
+            if managed_net:
+                archive.add(NET_CONF, arcname=str(NET_CONF).lstrip('/'))
             for path in (ROOT, BIN.parent, SELF.parent, *units):
                 if path.exists():
                     archive.add(path, arcname=str(path).lstrip('/'))
@@ -4958,6 +5118,9 @@ def uninstall():
     for alias in (Path('/usr/local/bin/tuntunnel'), Path('/usr/local/bin/tunnel-extra')):
         if alias.is_symlink() and alias.resolve().parent == SELF.parent.resolve():
             alias.unlink()
+    if managed_net:
+        NET_CONF.unlink()
+        print('Network profile removed. Runtime settings remain until reboot.')
     for path in (ROOT, BIN.parent, SELF.parent):
         if path.exists():
             shutil.rmtree(path)
@@ -5183,7 +5346,7 @@ def manage(action, name=None):
         watch_run(d)
     elif action == 'watch-enable':
         root_required()
-        if not (UNITS / watch_unit(name)).exists():
+        if needs_monitor(name, d):
             print('Enable the watchdog on both hosts; mismatched versions cannot verify the path.')
             edit_tunnel(name, argparse.Namespace(restart_hours=d.get('restart_hours', 0), dry_run=False, watch=True))
     elif action == 'code':
@@ -5229,11 +5392,14 @@ def manage(action, name=None):
         for u in units:
             run(['systemctl', 'disable', '--now', u])
         for u in units:
+            drop = UNITS / (u + '.d')
+            if drop.is_dir():
+                shutil.move(str(drop), str(backup / drop.name))
             (UNITS / u).unlink()
         if d['carrier'] != 'none':
             link_action(d, d.get('role', 'server'), up=False)
-        shutil.rmtree(ROOT / 'tunnels' / d['name'], ignore_errors=True)
-        run(['systemctl', 'daemon-reload'], check=False)
+        shutil.rmtree(ROOT / 'tunnels' / d['name'])
+        run(['systemctl', 'daemon-reload'])
         print(f"Tunnel {d['name']} removed. Backup retained: {backup}")
 
 

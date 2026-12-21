@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.5.6.3'
+TT_VERSION = '3.5.7.3'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -247,6 +247,7 @@ def addresses(links):
             rows.append(dict(ip=addr, family=a['family'], interface=link['ifname'],
                              prefix=a.get('prefixlen'), scope=a.get('scope', ''),
                              state=link.get('operstate', ''), mtu=link.get('mtu'),
+                             managed_pair=link.get('managed_pair'), side=link.get('side'),
                              flags=a.get('flags', []),
                              kind=info.get('info_kind', 'physical/virtual'),
                              outer_local=data.get('local'), outer_remote=data.get('remote')))
@@ -286,10 +287,32 @@ def usable(row):
     return row['state'] != 'DOWN' and not {'tentative', 'dadfailed'} & set(row.get('flags', []))
 
 
+def paired_network(a, b):
+    if a['family'] != b['family'] or a['ip'] == b['ip']:
+        return False
+    if any(r.get('outer_remote') not in (None, '', 'any', '0.0.0.0', '::') for r in (a, b)):
+        return a.get('kind') in OVERLAYS and bool(server_pair(a, b))
+    return (a.get('managed_pair') and a['managed_pair'] == b.get('managed_pair')
+            and a.get('side') != b.get('side'))
+
+
+def visible_networks(rows, peers):
+    peers = network_candidates(peers)
+    visible = []
+    for row in network_candidates(rows):
+        ip = ipaddress.ip_address(row['ip'])
+        if row.get('kind') in OVERLAYS or row.get('managed_pair') or row.get('outer_remote'):
+            if any(paired_network(row, peer) for peer in peers):
+                visible.append(row)
+        elif ip.is_global and not ip.is_multicast and not ip.is_reserved:
+            visible.append(row)
+    return visible
+
+
 def network_candidates(rows):
     out = []
     for row in rows:
-        if not usable(row) or row.get('scope') != 'global':
+        if not usable(row) or row.get('scope') != 'global' or re.fullmatch(r'tbpair[0-9a-f]{8}', row.get('interface', '')):
             continue
         addr = ipaddress.ip_address(row['ip'].split('%')[0])
         if not addr.is_loopback and not addr.is_link_local:
@@ -429,6 +452,12 @@ def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
 
 
 def match_iran_network(node, abroad_row, iran_rows):
+    if abroad_row.get('kind') in OVERLAYS or abroad_row.get('managed_pair') or abroad_row.get('outer_remote'):
+        iran_rows = [r for r in iran_rows if paired_network(r, abroad_row)]
+        if len(iran_rows) == 1:
+            return iran_rows[0], abroad_row
+    else:
+        iran_rows = [r for r in iran_rows if r.get('kind') not in OVERLAYS and not r.get('managed_pair')]
     abroad_ip = abroad_row['ip'].split('%')[0]
     source = ''
     try:
@@ -1331,7 +1360,23 @@ def dispatch(op, k):
         links=run(["ip","-j","-d","link","show"])
         routes={f:json.loads(run(["ip","-j",f,"route","show","table","all"])["stdout"]) for f in ["-4","-6"]}
         namespaces=run(["ip","netns","list"])
-        return dict(addresses=json.loads(addrs["stdout"]), links=json.loads(links["stdout"]),
+        interfaces = json.loads(addrs["stdout"])
+        by_name = {link['ifname']: link for link in interfaces}
+        for path in pathlib.Path('/etc/tunnel-extra/networks').glob('*.json'):
+            try:
+                rec = json.loads(path.read_text())
+                name, kind = rec['name'], rec['carrier']
+                if path.stem != name or rec['side'] not in ('iran', 'abroad'):
+                    continue
+                suffix = hashlib.sha256(name.encode()).hexdigest()[:12]
+                dev = {'wg': 'wg-' + name[:11], 'gretap': 'gt-' + suffix}.get(kind, 'tn-' + suffix)
+                link = by_name.get(dev) or by_name.get(kind + '-' + name[:9])
+                if link:
+                    link['managed_pair'] = [kind, rec['iran_ip'], rec['abroad_ip'], rec['subnet']]
+                    link['side'] = rec['side']
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        return dict(addresses=interfaces, links=json.loads(links["stdout"]),
                     routes=routes, namespaces=namespaces["stdout"].splitlines(), tools=tools,
                     versions=versions, uid=os.geteuid())
     if op == "write":
@@ -1543,6 +1588,11 @@ class PairServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def server_bind(self):
+        if self.server_address[0] == '::' and socket.has_dualstack_ipv6():
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
     def __init__(self, bind, port, timeout=15):
         self.pair_timeout = timeout
         if ':' in bind:
@@ -1579,7 +1629,17 @@ class PairServer(socketserver.ThreadingTCPServer):
         self.temp.cleanup()
 
 
-def run_pair_server(bind='0.0.0.0', port=47321, timeout=15):
+def public_v6():
+    try:
+        links = json.loads(subprocess.check_output(['ip', '-j', '-d', '-6', 'address', 'show'], timeout=4))
+        return [r['ip'] for r in visible_networks(addresses(links), []) if r['family'] == 'inet6']
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def run_pair_server(bind=None, port=47321, timeout=15):
+    v6 = public_v6() if not bind and socket.has_dualstack_ipv6() else []
+    bind = bind or ('::' if v6 else '0.0.0.0')
     try:
         server = PairServer(bind, port, timeout)
     except OSError as exc:
@@ -1589,7 +1649,8 @@ def run_pair_server(bind='0.0.0.0', port=47321, timeout=15):
     print(f'  {B_TITLE}◆ Iran Pairing Listener Ready{B_RST}')
     print(B_LINE)
     print(f'  {B_INFO}Listen Address :{B_RST} \033[1;97m{host}:{actual_port}{B_RST}')
-    print(f'  {B_INFO}One-Use Key    :{B_RST} \033[1;38;5;48m{server.code}{B_RST}')
+    code = ','.join([server.code, *v6[:16]])
+    print(f'  {B_INFO}One-Use Key    :{B_RST} \033[1;38;5;48m{code}{B_RST}')
     print(B_LINE)
     print(f'  {B_WARN}• Keep running and paste the key on the Foreign server. Press Ctrl+C to stop.{B_RST}')
     try: server.serve_forever(poll_interval=.25)
@@ -1620,19 +1681,65 @@ def pair_endpoint(value):
     return kind, host, int(port)
 
 
-def pair_connect(host, port, key, overrides, timeout, fallbacks):
-    paths = [('TCP/TLS', host, port), *sorted(fallbacks, key=lambda x: PAIR_CARRIERS.index(x[0]))]
-    for i, (kind, addr, number) in enumerate(paths):
+def temporary_gre(iran, abroad, remote):
+    local = abroad.call('default_source', dest=remote)
+    if local == remote or not any(r['ip'] == remote for r in addresses(iran.inventory()['addresses'])):
+        raise ValueError('SSH host does not own the selected Iran IPv4 address')
+    dev = 'tbpair' + secrets.token_hex(4)
+    key = str(secrets.randbelow(2147483646) + 1)
+    base = int(ipaddress.IPv4Address('10.0.0.0')) + 4 * secrets.randbelow(1 << 22)
+    ir, ab = (str(ipaddress.IPv4Address(base + i)) for i in (1, 2))
+    for node, peer in ((iran, ab), (abroad, ir)):
+        routes = json.loads(checked(node, ['ip', '-j', 'route', 'get', peer, 'fibmatch']))
+        if any(r.get('dst', 'default') not in ('default', '0.0.0.0/0') for r in routes):
+            raise RuntimeError('Temporary GRE would overlap an existing route')
+    # Both agents track links they create and delete them on close or SSH disconnect.
+    for node, src, dst, addr in ((iran, remote, local, ir), (abroad, local, remote, ab)):
+        checked(node, ['ip', 'link', 'add', 'name', dev, 'type', 'gre', 'local', src, 'remote', dst, 'key', key])
+        checked(node, ['ip', 'addr', 'add', addr + '/30', 'dev', dev])
+        checked(node, ['ip', 'link', 'set', 'dev', dev, 'mtu', '1400', 'up'])
+    return ir
+
+
+def pair_connect(host, port, key, overrides, timeout, fallbacks, ipv6=(), gre=None):
+    key, *advertised = key.split(',')
+    if len(advertised) > 16:
+        raise ValueError('Too many IPv6 pairing addresses')
+    if advertised and public_v6():
+        ipv6 = [str(ip) for ip in map(ipaddress.IPv6Address, advertised) if ip.is_global and not ip.is_multicast]
+    paths = [('TCP/TLS', host, port), *[('TCP/TLS', ip, port) for ip in ipv6],
+             *sorted(fallbacks, key=lambda x: PAIR_CARRIERS.index(x[0]))]
+    groups = {socket.AF_INET: [], socket.AF_INET6: []}
+    for kind, addr, number in paths:
         try:
-            node = PairedNode(addr, number, key, overrides, timeout=timeout)
-        except PairTransportError as exc:
-            if i + 1 == len(paths):
-                raise
-            print(f'Pairing {kind} unavailable: {exc}; trying {paths[i+1][0]}', file=sys.stderr)
-        else:
-            if i:
+            resolved = socket.getaddrinfo(addr, number, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            print(f'Pairing {kind}: {exc}', file=sys.stderr)
+            continue
+        for family, _, _, _, endpoint in resolved:
+            groups[family].append((kind, endpoint[0], number))
+    last = PairTransportError('No pairing address resolved')
+    for family, attempts in groups.items():
+        if family == socket.AF_INET6 and attempts and groups[socket.AF_INET]:
+            print('All configured IPv4 pairing paths failed. Trying IPv6.', flush=True)
+        for i, (kind, addr, number) in enumerate(attempts):
+            try:
+                node = PairedNode(addr, number, key, overrides, timeout=timeout)
+            except PairTransportError as exc:
+                last = exc
+                if i + 1 < len(attempts):
+                    print(f'Pairing {kind} unavailable: {exc}; trying {attempts[i+1][0]}', file=sys.stderr)
+            else:
                 print(f'Pairing connected via {kind} (pinned TLS)')
-            return node
+                return node
+    primary = next((addr for kind, addr, _ in groups[socket.AF_INET] if kind == 'TCP/TLS'), None)
+    if gre and primary and not ipaddress.ip_address(primary).is_loopback:
+        print('All configured IPv4 pairing paths failed; IPv6 unavailable or failed. Temporary GRE requires authenticated SSH.', flush=True)
+        peer = gre(primary)
+        if peer:
+            print('Using temporary GRE for pairing (pinned TLS).', flush=True)
+            return PairedNode(peer, port, key, overrides, timeout=timeout)
+    raise last
 
 
 class PairedNode:
@@ -1773,10 +1880,7 @@ class Node:
             self.proc.stdout.close()
 
 
-def show_networks(label, inv, candidates_only=False):
-    rows = addresses(inv['addresses'])
-    if candidates_only:
-        rows = network_candidates(rows) or [r for r in rows if usable(r)]
+def show_networks(label, inv, rows):
     print(f'\n{B_LINE}')
     print(f'  {B_TITLE}◆ {label} Networks{B_RST}')
     print(B_LINE)
@@ -1829,8 +1933,8 @@ def percentile(xs, quantile):
     return ordered[max(0, math.ceil(len(ordered) * quantile) - 1)]
 
 
-def choose_test_network(a, bi, iran_rows):
-    rows = show_networks('Abroad', bi, candidates_only=True)
+def choose_test_network(a, bi, iran_rows, abroad_rows):
+    rows = show_networks('Abroad', bi, abroad_rows)
     if not rows:
         raise ValueError('No active foreign network available')
     return match_iran_network(a, choose(rows, 'Abroad'), iran_rows)
@@ -1859,11 +1963,8 @@ def first_path(a, b, iran_rows, abroad_rows):
         for ar in sorted(iran_rows, key=lambda row: row != preferred):
             if ar['family'] != br['family'] or ar['ip'] == br['ip']:
                 continue
-            if ar.get('kind') in OVERLAYS or br.get('kind') in OVERLAYS:
-                if ar.get('kind') != br.get('kind'):
-                    continue
-                if ar.get('outer_remote') and br.get('outer_remote') and not server_pair(ar,br):
-                    continue
+            if any(r.get('kind') in OVERLAYS or r.get('managed_pair') for r in (ar, br)) and not paired_network(ar, br):
+                continue
             print(f"Checking {ar['ip']} / {br['ip']} ...", flush=True)
             try:
                 check_path(a, b, ar, br)
@@ -2644,8 +2745,29 @@ def download_label(row, fallback):
     return f'{value:.2f} AB' if value else 'FAILED AB'
 
 
+def measured_rows(report):
+    return [r for r in report.get('results', []) if r.get('status') in ('ok', 'partial')
+            and any(isinstance(v, (float, int)) and v > 0 for v in report_rates(r))]
+
+
+def top_lines(report):
+    rows = {r['profile']: r for r in measured_rows(report)}
+    def rate(x):
+        return f'{x:.1f}' if x and x > 0 else '-'
+    for i, (pid, way) in enumerate(top_recommendations(report), 1):
+        if pid not in rows:
+            continue
+        row = rows[pid]
+        up, down = report_rates(row)
+        ping, score = display_metrics(row)
+        mode = {'Direct': 'D', 'Reverse': 'R', 'Symmetric': 'S'}.get(way.split()[0], '-')
+        yield f'{i}. {pid} [{mode}]'
+        yield (f'   ↓{download_label(row, rate(down))} ↑{rate(up)} Mbps'
+               f' | Ping {ping} ms | Stability {score}')
+
+
 def print_results(report):
-    results = report.get('results', [])
+    results = measured_rows(report)
     ranking = report.get('ranking', [])
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
@@ -2665,20 +2787,14 @@ def print_results(report):
         pid = r.get('profile', '-')[:22]
         scr = (r.get('carrier_direction') or r.get('speed_orientation') or '-').upper()[:8]
         st = (r.get('status') or 'failed').upper()
-        if st == 'UNSUPPORTED':
-            st = 'N/A'
+
         s = r.get('summary') or {}
         d_mbps, rev_mbps = report_rates(r)
         d_str = f'{d_mbps:.2f} Mbps' if isinstance(d_mbps, (int, float)) and d_mbps > 0 else '-'
         r_str = download_label(r, f'{rev_mbps:.2f} Mbps' if isinstance(rev_mbps, (int, float)) and rev_mbps > 0 else '-')
         ping, score = display_metrics(r)
         rtt_str = f'{ping} ms' if ping != '-' else '-'
-        checks = r.get('connection', {})
-        if st != 'OK':
-            note = (r.get('reason') or st)[:25]
-            if st == 'N/A' and 'TCP mappings only' in r.get('reason', ''):
-                note = 'TCP only; no UDP'
-        elif s.get('udp_jitter_ms') is not None:
+        if s.get('udp_jitter_ms') is not None:
             note = f'jit={s["udp_jitter_ms"]:.1f}ms loss={s.get("udp_loss_percent", 0):.1f}%'
         elif s.get('rtt_p50_ms') is not None:
             note = f'p50={s["rtt_p50_ms"]:.1f}ms rtx={s.get("retransmits", 0)}'
@@ -2689,39 +2805,10 @@ def print_results(report):
     if any(r.get('foreign_download') for r in results):
         print('AB = Mbps measured locally at the Foreign exit; not used for ranking.')
     if ranking:
-        winner = next((r for r in results if r.get('profile') == ranking[0]), None)
-        if winner:
-            ws = winner.get('summary') or {}
-            wd = winner.get('direct') or {}
-            wr = winner.get('reverse') or {}
-            wg = tunnel_scripts(winner['profile'], winner.get('engine'))
-            print(f'| BEST TRANSPORT ({obj_name}): {winner["profile"]} [{winner.get("engine", "-")}] - {winner.get("crypto", "-")}')
-            if ws.get('up_mbps'):
-                print(f'|   Upload  (Iran -> Abroad) : {ws.get("up_mbps", 0):.2f} Mbps (floor {wd.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wd.get("retransmits", ws.get("retransmits", 0))})')
-            if winner.get('one_way') == 'up':
-                print(f'|   Download (Direct Foreign): {download_label(winner, "-")} (Mbps at Foreign exit; Iran not measured)')
-            elif ws.get('down_mbps'):
-                print(f'|   Download (Abroad -> Iran) : {ws.get("down_mbps", 0):.2f} Mbps (floor {wr.get("floor_mbps", ws.get("floor_mbps", 0)):.2f} Mbps, rtx {wr.get("retransmits", 0)})')
-            print(f'|   Latency & Stability      : p50={ws.get("rtt_p50_ms", 0):.2f} ms | p95={ws.get("rtt_p95_ms", 0):.2f} ms | stability={ws.get("stability", 0)*100:.0f}% | RAM={ws.get("rss_peak_mib", 0):.1f} MiB')
-            if ws.get('udp_jitter_ms') is not None:
-                print(f'|   Gaming UDP Metrics       : jitter={ws["udp_jitter_ms"]:.2f} ms | loss={ws.get("udp_loss_percent", 0):.2f}%')
-            print(f'|   Direct Tunnel Script     : {wg["direct_script"]}')
-            print(f'|   Reverse Tunnel Script    : {wg["reverse_script"]}')
-            print(f'|   Recommended Installer    : {wg["install_cmd"]}')
-            print('| TOP TRANSPORTS · carrier initiation')
-            for i, (pid, way) in enumerate(top_recommendations(report), 1):
-                print(f'|  {i}. {pid} — {way}')
-            print(line)
-            cmds = setup_commands(report)
-            if cmds:
-                print('| ONE-COMMAND SETUP (run on Iran server; then on Foreign: tuntunnel link apply <printed link>)')
-                for i, (pid, cmd) in enumerate(cmds, 1):
-                    print(f'|  {i}. {pid}')
-                    print(f'|     {cmd}')
-                print(line)
+        print('TOP TRANSPORTS | ↓ Download ↑ Upload | Ping p95 | Stability')
+        print(*top_lines(report), sep='\n')
     else:
-        print('| BEST TRANSPORT: None (no result met all ranking criteria)                                                                        |')
-        print(line)
+        print('No transport qualified.')
 
 
 def both_links_failed(connection):
@@ -2730,7 +2817,7 @@ def both_links_failed(connection):
 
 
 def format_saved_table(report):
-    """Report all selected transports, including failed and unmeasured rows."""
+    """Keep full diagnostics in JSON; show measured transports only."""
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
     a_ip = (report.get('a') or {}).get('chosen', {}).get('ip') or '-'
@@ -2741,7 +2828,7 @@ def format_saved_table(report):
 
     all_rows = report.get('results', [])
     passed = []
-    for r in all_rows:
+    for r in measured_rows(report):
         s = r.get('summary') or {}
         d, rv = report_rates(r)
         d_ok = isinstance(d, (int, float)) and d > 0
@@ -2783,9 +2870,7 @@ def format_saved_table(report):
                     return f'{value:.1f} Mbps'
                 return '-' if connection else '✗'
             status = 'OK' if r.get('status') == 'ok' else 'PARTIAL'
-            if d is None and rv is None:
-                status = ('NO SPEED' if any(c.get('status') == 'ok' for c in connection.values()) else
-                          {'filtered': 'FILTERED', 'failed': 'FAILED'}.get(r.get('status'), 'N/A'))
+
             vals = [
                 str(i),
                 (r.get('profile') or '-')[:24],
@@ -2800,12 +2885,13 @@ def format_saved_table(report):
             ]
             out.append(row_line(vals))
     out.append(bar('└', '┴', '┘'))
-    if any(r.get('foreign_download') for r in all_rows):
+    if any(r.get('foreign_download') for r, *_ in passed):
         out.append('AB = Mbps measured locally at the Foreign exit; not used for ranking.')
     out.append(selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {})))
 
-    for i, (pid, way) in enumerate(top_recommendations(report), 1):
-        out.append(f'{i}. {pid} — {way}')
+    if rank_idx:
+        out.append('TOP TRANSPORTS | ↓ Download ↑ Upload | Ping p95 | Stability')
+        out.extend(top_lines(report))
     cmds = setup_commands(report)
     if cmds:
         out.append('')
@@ -2879,7 +2965,8 @@ def main():
     parser.add_argument('--pair-via', type=pair_endpoint, action='append', default=[],
                         help=f'Preconfigured TCP stream ingress for pinned TLS: {PAIR_ENDPOINT_FORMAT}; repeatable')
     parser.add_argument('--pair-key', help='One-use pairing key from Iran server (prompted if omitted)')
-    parser.add_argument('--pair-bind', default='0.0.0.0', help='Iran listener bind address')
+    parser.add_argument('--pair-bind', help='Iran listener bind address (default: auto dual-stack)')
+    parser.add_argument('--pair-gre-ssh', default=os.environ.get('TT_PAIR_GRE_SSH'), help='Trusted Iran SSH alias for temporary GRE after pairing failure')
     parser.add_argument('--pair-port', type=int, default=47321, help='one-use pairing port; allow TCP from abroad host')
     parser.add_argument('--pair-timeout', type=int, default=15, help='Pairing TCP, TLS and authentication timeout in seconds (both hosts)')
     parser.add_argument('--a-ip', help='Explicit selected source IP on Iran')
@@ -2951,6 +3038,7 @@ def main():
         if opts.a_ip or opts.b_ip or opts.yes or opts.inventory or opts.iran_ssh or opts.pair_via:
             parser.error('Iran role only starts the one-use paired agent; networks are tested from the abroad server')
         return run_pair_server(opts.pair_bind, opts.pair_port, opts.pair_timeout)
+    pair_key = ''
     if opts.iran_ssh:
         if opts.iran_host or opts.pair_key or opts.pair_via or opts.iran_ssh == 'local':
             parser.error('--iran-ssh requires a remote SSH target and cannot be combined with --iran-host, --pair-key or --pair-via')
@@ -2986,19 +3074,35 @@ def main():
     nodes = []
     try:
         overrides = {t: getattr(opts, 'a_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')}
-        a = (Node(iran_host, overrides) if opts.iran_ssh else
-             pair_connect(iran_host, opts.pair_port, pair_key, overrides, opts.pair_timeout, opts.pair_via))
-        nodes.append(a)
         b = Node('local', {t: getattr(opts, 'b_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
         nodes.append(b)
+        def gre_fallback(remote):
+            target = opts.pair_gre_ssh
+            if not target and interactive and not opts.yes:
+                target = input('Iran SSH alias for temporary GRE [0 Back]: ').strip()
+            if target in ('0', 'back'):
+                raise KeyboardInterrupt
+            if not target:
+                return None
+            if target == 'local':
+                raise ValueError('GRE requires a remote SSH host')
+            control = Node(target)
+            nodes.append(control)
+            return temporary_gre(control, b, remote)
+        a = (Node(iran_host, overrides) if opts.iran_ssh else
+             pair_connect(iran_host, opts.pair_port, pair_key, overrides, opts.pair_timeout, opts.pair_via,
+                          gre=gre_fallback if not opts.inventory and (interactive or opts.pair_gre_ssh) else None))
+        nodes.append(a)
         if not opts.inventory:
             if not confirm_and_install_test_cores([('Foreign Server (Local)', b), (f'Iran Server ({iran_host})', a)], selected=selected, auto_yes=opts.yes):
                 return 0
         ai = a.inventory()
         bi = b.inventory()
+        ar, br = addresses(ai['addresses']), addresses(bi['addresses'])
+        ar_all, br_all = visible_networks(ar, br), visible_networks(br, ar)
         if opts.inventory:
-            show_networks('Iran', ai)
-            show_networks('Abroad', bi)
+            show_networks('Iran', ai, ar_all)
+            show_networks('Abroad', bi, br_all)
             return 0
         for node in (a, b):
             binary = node.inv['tools'].get('iperf3')
@@ -3012,18 +3116,18 @@ def main():
         print(f'Profile: {tuning["name"]}')
         if not opts.yes and not opts.concurrency:
             opts.concurrency = choose_workers()
-        ar_all = [r for r in addresses(ai['addresses']) if usable(r)]
-        br_all = [r for r in addresses(bi['addresses']) if usable(r)]
         if opts.a_ip and opts.b_ip:
-            show_networks('Iran', ai)
-            show_networks('Abroad', bi)
+            show_networks('Iran', ai, ar_all)
+            show_networks('Abroad', bi, br_all)
             aa = choose(ar_all, 'Iran', opts.a_ip)
             bb = choose(br_all, 'Abroad', opts.b_ip)
+            if any(r.get('kind') in OVERLAYS or r.get('managed_pair') for r in (aa, bb)) and not paired_network(aa, bb):
+                raise ValueError('Selected networks do not belong to the same pair')
             check_path(a, b, aa, bb)
         elif opts.yes:
-            aa, bb = first_path(a, b, network_candidates(ar_all), network_candidates(br_all))
+            aa, bb = first_path(a, b, ar_all, br_all)
         else:
-            aa, bb = choose_test_network(a, bi, ar_all)
+            aa, bb = choose_test_network(a, bi, ar_all, br_all)
             check_path(a, b, aa, bb)
         print('\nSelected path:', selected_path(aa, bb))
         print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(PROFILES))}')

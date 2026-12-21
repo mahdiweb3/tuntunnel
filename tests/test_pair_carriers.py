@@ -31,7 +31,7 @@ def run():
         return sp.Popen(['ip', 'netns', 'exec', ns, *args], **kw)
 
     sp.run(['mount', '-t', 'tmpfs', 'tmpfs', '/run/netns'], check=True)
-    outer = {'foreign': '10.211.21.1', 'iran': '10.211.21.2'}
+    outer = {'foreign': '11.211.21.1', 'iran': '11.211.21.2'}
     with ExitStack() as stack:
         for ns in outer:
             ip('netns', 'add', ns)
@@ -78,7 +78,7 @@ def run():
                                  '--pair-timeout', '5', '--pair-via', f'{kind}=127.0.0.1:{entry}', '--inventory'],
                                 input=match[1]+'\n', text=True, capture_output=True, timeout=20, env=env)
                 assert result.returncode == 0 and f'Pairing connected via {kind} (pinned TLS)' in result.stdout, (kind, result.stderr, [(f.name, f.read_text()[-1400:]) for f in tmp.glob('*.log') if f != log])
-                assert '10.211.21.2' in result.stdout, kind  # Iran inventory RPC crossed carrier.
+                assert '11.211.21.2' in result.stdout, kind  # Iran inventory RPC crossed carrier.
                 print(f'PASS {kind}: pinned TLS, one-use key and remote inventory over actual carrier', flush=True)
 
 

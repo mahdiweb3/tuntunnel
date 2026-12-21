@@ -159,7 +159,7 @@ def test_all_interactive_menus():
     created = []
     with patch.object(cli, 'local_ips', return_value={'1.1.1.1'}), patch.object(cli, 'create', side_effect=lambda ns: created.append((ns.profile, ns.name, ns.tunnel_port, ns.maps, ns.tune, ns.pool, ns.side, ns.restart_hours))):
         run_inputs(cli.configure_from_benchmark, ['2', 'my-t', '31443', '80=80', '6'], body)
-        run_inputs(cli.configure_from_benchmark, ['3'], body)
+        run_inputs(cli.configure_from_benchmark, ['0'], body)
     assert created == [('tt-tcp', 'my-t', 31443, '80=80', 'balance', 48, 'iran', 6)], created
 
     # 3. manage_tunnels_wizard + numeric tunnel name collision
@@ -183,8 +183,8 @@ def test_all_interactive_menus():
          patch.object(cli, 'tunnel_metrics', side_effect=lambda: mcalls.append('metrics')), \
          patch.object(cli, 'restart_all', side_effect=lambda: mcalls.append('restart_all')), \
          patch.object(cli, 'auto_refresh', side_effect=lambda **kw: mcalls.append(('ar', kw))):
-        run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '3', '4', '5', '6', '2', '0'])
-    assert mcalls == [('single', '1'), ('opt', '1'), 'status', 'metrics', 'restart_all', ('ar', {'off': True})], mcalls
+        run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '3', '4', '5', '6', '1', '3', '6', '2', '7', '0'])
+    assert mcalls == [('single', '1'), ('opt', '1'), 'status', 'metrics', 'restart_all', ('ar', {'hours': 3}), ('ar', {'off': True}), 'health'], mcalls
 
     # 4. single_tunnel_menu (1=edit, 2=info, 3=optimize, 4=switch_best, 5=start, 6=stop, 7=restart, 8=auto_restart, 9=logs, 0=back)
     scalls = []
@@ -200,7 +200,29 @@ def test_all_interactive_menus():
     assert scalls == [(None, None, None, None), (None, 'gaming', 48, None), ('tt-ws', 'gaming', 16, None),
                       'start', 'stop', 'restart', (None, None, None, 4), 'logs'], scalls
 
-    # 4b. edit_tunnel sub-menu: edit ONLY tunnel port (option 2) without touching transport, then save (9), and cancel (0)
+    with TemporaryDirectory() as units, patch.object(cli, 'UNITS', Path(units)), patch.object(cli, 'load', return_value=dummy) as load, patch.object(cli, 'matching_benchmark_for_tunnel', return_value=None), patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(stdout='inactive')), patch.object(cli, 'manage') as manage, patch.object(cli, 'health_check') as health, patch.object(cli, 'status_table') as status:
+        run_inputs(cli.single_tunnel_menu, ['status','health','watch-enable','y','delete','n','delete','y'], '1')
+        health.assert_called_once_with('1')
+        status.assert_called_once_with('1')
+        assert [x.args for x in manage.call_args_list] == [('watch-enable','1'),('remove','1')]
+        load.return_value = dict(dummy, profile='split-xhttp')
+        with patch.object(cli, 'share_split_xhttp') as share:
+            run_inputs(cli.single_tunnel_menu,['share','','0'],'1')
+            assert share.call_count == 1
+        load.return_value = dict(dummy, profile='spoof-wg')
+        with patch.object(cli,'spoof_ips_cmd') as ips, patch.object(cli,'_spoof_last_test_path', return_value=Path(units)/'last.json'), patch.object(cli,'_save_spoof_ips') as save:
+            (Path(units)/'last.json').write_text('{"feasible":true,"best_ips":["192.0.2.1"]}')
+            run_inputs(cli.single_tunnel_menu,['spoof_ips','list','add','192.0.2.2','remove','192.0.2.2','set','192.0.2.1','last','reset','0','0'],'1')
+            save.assert_called_once_with('1',['192.0.2.1'])
+            assert [x.args[1] for x in ips.call_args_list]==['list','add','list','remove','set','reset']
+    with patch.object(cli,'load',return_value=dummy), patch.object(cli.subprocess,'run',side_effect=KeyboardInterrupt) as logs:
+        cli.manage('logs','1')
+        assert logs.call_args.args[0][-4:]==['-n','all','-f','--no-pager']
+
+    with patch.object(cli,'all_tunnels',return_value=[dummy]),patch.object(cli,'unit_props',return_value={'MainPID':'42'}),patch.object(cli.os,'geteuid',return_value=0),patch.object(cli.subprocess,'run',return_value=SimpleNamespace(stdout=':443 pid=123,fd=1\n:8080 pid=42,fd=3\n',returncode=0)):
+        _, metrics=run_inputs(cli.tunnel_metrics,[])
+        assert metrics.splitlines()[-2].split()[5]=='1'
+    # Edit menu
     installed = []
     with TemporaryDirectory() as etmp, \
          patch.object(cli, 'ROOT', Path(etmp)), \
@@ -215,7 +237,8 @@ def test_all_interactive_menus():
         run_inputs(cli.edit_tunnel, ['5', '192.0.2.10', '0', '9'], '1')
         assert installed == []
         run_inputs(cli.edit_tunnel, ['2', '31999', '9'], '1')
-    assert installed == [('tt-tcp', 31999)], installed
+        run_inputs(cli.edit_tunnel, ['ports','tcp','8080=80','direction','direct','ips','192.0.2.1','192.0.2.2','pool','64','pp','v1','restart_hours','6','save'], '1')
+    assert installed == [('tt-tcp', 31999), ('tt-tcp', 30443)], installed
     assert run_inputs(cli.prompt, ['0'], 'Interval', '4', validator=cli.restart_interval, zero_is_value=True)[0] == 0
 
     # 5. update_menu + create_network_wizard + configure_tunnel_wizard + bench prompts

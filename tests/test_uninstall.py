@@ -9,13 +9,14 @@ import tempfile
 source = (Path(__file__).resolve().parent.parent / 'tunnel-extra.sh').read_text()
 body = source.split("<<'__TUNNEL_EXTRA_PY__'\n", 1)[1].rsplit('\n__TUNNEL_EXTRA_PY__', 1)[0]
 for answer, failure in [('no', ''), ('UNINSTALL', 'backup'), ('UNINSTALL', 'service'), ('UNINSTALL', '')]:
-    ns = {'__name__': 'test'}
+    ns: dict = {'__name__': 'test'}
     exec(compile(body, 'tunnel-extra.sh', 'exec'), ns)
     with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
         base = Path(temp)
         sandbox = lambda p: base / str(p).lstrip('/')
         ns.update(ROOT=sandbox('/etc/tunnel-extra'), BIN=sandbox('/opt/tunnel-extra/bin'),
                   SELF=sandbox('/usr/local/lib/tunnel-extra/tunnel-extra.sh'), UNITS=sandbox('/etc/systemd/system'))
+        ns['NET_CONF'] = sandbox('/etc/sysctl.d/99-tuntunnel.conf')
         ns['Path'] = sandbox
         ns['root_required'] = lambda: None
         ns['prompt'] = lambda *a: answer

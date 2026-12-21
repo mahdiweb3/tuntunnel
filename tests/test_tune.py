@@ -77,9 +77,16 @@ def test_text_report_keep3_and_table():
     assert 'Profile: Balance speed (balance-speed)' in tbl
     assert 'tt-httpsmux' in tbl and '333.4 Mbps' in tbl and '362.5 Mbps' in tbl and 'OK' in tbl
     assert 'gost-relay-h2' in tbl and '120.5 Mbps' in tbl and '✗' in tbl and 'PARTIAL' in tbl
-    for pid in ('dead-proto', 'filt-proto', 'link-only'):
-        assert any(pid in line and '0/10' in line for line in tbl.splitlines())
-    assert 'link-only' in tbl and 'NO SPEED' in tbl and 'not-supported' in tbl and 'N/A' in tbl
+    assert not any(pid in tbl for pid in ('dead-proto', 'filt-proto', 'link-only', 'not-supported'))
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        bench.print_results(rep)
+    text = buf.getvalue()
+    assert not any(s in text for s in ('dead-proto', 'filt-proto', 'BEST TRANSPORT', 'tuntunnel create'))
+    title, stats = text.split('\n1. ', 1)[1].splitlines()[:2]
+    assert title.startswith('tt-httpsmux') and 'Mbps' not in title
+    assert all(s in stats for s in ('↓362.5', '↑333.4', 'Ping 95.1', 'Stability', '/10'))
     assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 121
     assert 'ONE-COMMAND SETUP' in tbl
     parsed = cli.parse_saved_setups(tbl)

@@ -18,8 +18,16 @@ with tempfile.TemporaryDirectory() as tmp:
     d = cli.new_pair('qa', 'tt-tcp', '192.0.2.1', '192.0.2.2', 30555, cli.parse_maps('8080=80'))
     d['role'] = 'client'
     with patch.multiple(cli, ROOT=root, UNITS=root), patch.object(cli, 'run') as run:
+        stats = cli.traffic_sample(d, dict(IPIngressBytes='1000', IPEgressBytes='500', InvocationID='a'), None, 1)
+        stats = cli.traffic_sample(d, dict(IPIngressBytes='1001000', IPEgressBytes='500500', InvocationID='a'), stats, 3)
+        assert stats['rx']==4 and stats['tx']==2
+        assert cli.traffic_sample(d, dict(IPIngressBytes='0', IPEgressBytes='0', InvocationID='b'), stats, 4)['rx'] is None
+        assert cli.traffic_sample(d, {}, stats, 4)['tx'] is None
         cli.install_watch(d)
         assert 'watch-run qa' in (root / cli.watch_unit('qa')).read_text()
+        service = root / cli.unit_name('qa')
+        service.write_text('[Service]\n'); assert cli.needs_monitor('qa',d)
+        service.write_text('[Service]\nIPAccounting=yes\n'); assert not cli.needs_monitor('qa',d)
         assert cli.watch_action(d, 2, 0, 0, 5) == (0, 0)
         run.assert_not_called()
         assert cli.watch_action(d, 3, 0, 0, 5) == (1, 125)
@@ -33,6 +41,18 @@ with tempfile.TemporaryDirectory() as tmp:
             for age in (0, 100):
                 cli.write(path, cli.json.dumps(dict(checked=int(time.time())-age, ok=True, scope='test')))
                 assert cli.watch_status('qa')[0] == (age == 0)
+        for replies,step,expected in [([True]*5,0,0),([False]*7,1000000,0),([False]*4+[True]*3,0,1)]:
+            run.reset_mock()
+            samples=[]
+            def props(unit):
+                n=len(samples)*step
+                return dict(ActiveState='inactive' if len(samples)==len(replies) else 'active',InvocationID='a',IPIngressBytes=str(n),IPEgressBytes=str(n))
+            with patch.object(cli, 'unit_props',side_effect=props), patch.object(cli,'watch_probe',side_effect=replies), patch.object(cli.time,'sleep',side_effect=lambda n:samples.append(cli.json.loads(path.read_text()))),patch.object(cli.time,'monotonic',side_effect=lambda:100+len(samples)*25):
+                cli.watch_run(d)
+            assert run.call_count==expected and samples[-1]['retries']==0
+            if expected:assert samples[2]['analysis']=='reconnect requested' and samples[-1]['ok']
+            elif step:assert 'traffic present' in samples[-1]['analysis']
+            else:assert 'idle' in samples[-1]['analysis']
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
         s.listen()

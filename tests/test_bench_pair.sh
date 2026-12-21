@@ -13,26 +13,26 @@ ip link add tt-ir netns tt-ir type veth peer name tt-ab netns tt-ab
 ip -n tt-ir link set tt-ir up
 ip -n tt-ab link set tt-ab up
 for side in ir ab; do
-    addr=10.74.8.1
-    [ "$side" = ir ] || addr=10.74.8.2
+    addr=11.74.8.1
+    [ "$side" = ir ] || addr=11.74.8.2
     ip -n "tt-$side" link set lo up
     if [ "$side" = ab ] && [ "${TT_TEST_AUTO:-0}" = 1 ]; then
-        ip -n tt-ab addr add 10.74.8.3/24 dev tt-ab
-        ip netns exec tt-ir iptables -A INPUT -s 10.74.8.3 -j DROP
-        ip netns exec tt-ir iptables -A OUTPUT -d 10.74.8.3 -j DROP
+        ip -n tt-ab addr add 11.74.8.3/24 dev tt-ab
+        ip netns exec tt-ir iptables -A INPUT -s 11.74.8.3 -j DROP
+        ip netns exec tt-ir iptables -A OUTPUT -d 11.74.8.3 -j DROP
     fi
     ip -n "tt-$side" addr add "$addr/24" dev "tt-$side"
 done
 if [ "${TT_TEST_AUTO:-0}" = 1 ]; then
-    ip -n tt-ab route replace 10.74.8.0/24 dev tt-ab src 10.74.8.2
+    ip -n tt-ab route replace 11.74.8.0/24 dev tt-ab src 11.74.8.2
 fi
-ip netns exec tt-ab ping -c 1 -W 2 10.74.8.1 >/dev/null
-bench_ir=10.74.8.1 bench_ab=10.74.8.2
+ip netns exec tt-ab ping -c 1 -W 2 11.74.8.1 >/dev/null
+bench_ir=11.74.8.1 bench_ab=11.74.8.2
 if [ "${TT_TEST_GRE:-0}" = 1 ]; then
     bench_ir=10.74.9.1 bench_ab=10.74.9.2
     for side in ir ab; do
-        local_ip=10.74.8.1 remote_ip=10.74.8.2 inner="$bench_ir"
-        [ "$side" = ir ] || { local_ip=10.74.8.2 remote_ip=10.74.8.1 inner="$bench_ab"; }
+        local_ip=11.74.8.1 remote_ip=11.74.8.2 inner="$bench_ir"
+        [ "$side" = ir ] || { local_ip=11.74.8.2 remote_ip=11.74.8.1 inner="$bench_ab"; }
         ip -n "tt-$side" tunnel add tt-gre mode gre local "$local_ip" remote "$remote_ip"
         ip -n "tt-$side" address add "$inner/30" dev tt-gre
         # Avoid nested veth/GRE offload artifacts in the single-kernel fixture.
@@ -57,7 +57,7 @@ run_bench() {
         "$@"
     fi
 }
-run_bench ip netns exec tt-ir python3 -u src/bench.py --role iran --pair-bind 10.74.8.1 >"$scratch/iran.log" 2>&1 &
+run_bench ip netns exec tt-ir python3 -u src/bench.py --role iran --pair-bind 11.74.8.1 >"$scratch/iran.log" 2>&1 &
 for i in 1 2 3 4 5 6 7 8 9 10; do
     key=$(python3 -c 'from pathlib import Path;import re,sys;s=re.sub(r"\x1b\[[0-9;]*m","",Path(sys.argv[1]).read_text());m=re.search(r"One-Use Key\s*:\s*(\S+)",s); print(m.group(1) if m else "")' "$scratch/iran.log")
     [ -z "$key" ] || break
@@ -83,16 +83,16 @@ case "${TT_TEST_BLOCK:-none}" in
 esac
 if [ "${TT_TEST_RELEASE:-0}" = 1 ]; then seconds=5 omit=1; fi
 if [ "${TT_TEST_AUTO:-0}" = 1 ]; then
-    export TT_PAIR_VIA=reality=10.74.8.1:47321
+    export TT_PAIR_VIA=reality=11.74.8.1:47321
     set -- --pair-port 47322 "$@"
 else
     set -- --a-ip "$bench_ir" --b-ip "$bench_ab" "$@"
 fi
-run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 10.74.8.1 --yes --objective balance --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 "$@" --output "$report" >"$scratch/abroad.log" 2>&1 || rc=$?
+run_bench ip netns exec tt-ab python3 -u src/bench.py --role abroad --pair-key "$key" --iran-host 11.74.8.1 --yes --objective balance --seconds "$seconds" --omit "$omit" --streams 1 --camouflage localhost:43943 "$@" --output "$report" >"$scratch/abroad.log" 2>&1 || rc=$?
 cat "$scratch/abroad.log"
 if [ "${TT_TEST_AUTO:-0}" = 1 ]; then
-    grep -q 'Checking 10.74.8.1 / 10.74.8.3' "$scratch/abroad.log"
-    grep -q 'Verified byte exchange: 10.74.8.1 to 10.74.8.2' "$scratch/abroad.log"
+    grep -q 'Checking 11.74.8.1 / 11.74.8.3' "$scratch/abroad.log"
+    grep -q 'Verified byte exchange: 11.74.8.1 to 11.74.8.2' "$scratch/abroad.log"
 fi
 [ "${rc:-0}" -eq 0 ] || [ "$rc" -eq 2 ] || exit "$rc"
 python3 - "$scratch/iran.log" "$report" "${TT_TEST_BLOCK:-none}" <<'PY'
@@ -113,10 +113,10 @@ if os.environ.get('TT_TEST_RELEASE') == '1':
     assert not failures, failures
 if os.environ.get('TT_TEST_GRE') == '1':
     import cli
-    d = cli.new_pair('smoke', 'tt-tcp', '10.74.8.1', '10.74.8.2', 30443, cli.parse_maps('443=443'),
+    d = cli.new_pair('smoke', 'tt-tcp', '11.74.8.1', '11.74.8.2', 30443, cli.parse_maps('443=443'),
                      carrier='gre', subnet='10.74.9.0/30')
     assert cli.matching_benchmark_for_tunnel(d, purpose='switch'), 'saved GRE benchmark is not visible in management'
-    assert not cli.matching_benchmark_for_tunnel(dict(d, abroad_ip='10.74.8.3'), purpose='switch')
+    assert not cli.matching_benchmark_for_tunnel(dict(d, abroad_ip='11.74.8.3'), purpose='switch')
     import subprocess
     for side, role in (('ir', 'client'), ('ab', 'server')):
         code = "import cli; d=cli.new_pair('smoke', 'tt-tcp', '10.74.9.1', '10.74.9.2', 30443, cli.parse_maps('443=443')); assert cli.matching_benchmark_for_tunnel(dict(d, role=%r), purpose='switch')" % role
@@ -165,11 +165,12 @@ for side in ('iran', 'abroad'):
         assert bool(re.search(pattern, links)) == (r['status'] != 'filtered'), (side, r['profile'])
     assert log.count('TUNTUNNEL BENCHMARK SUMMARY') == 1, side
     if os.environ.get('TT_TEST_GRE') == '1':
-        assert 'Network: gre | Servers: 10.74.8.1 <-> 10.74.8.2 | Test IPs: 10.74.9.1 <-> 10.74.9.2' in log, side
+        assert 'Network: gre | Servers: 11.74.8.1 <-> 11.74.8.2 | Test IPs: 10.74.9.1 <-> 10.74.9.2' in log, side
     assert '\nFinished | elapsed ' in log
     verdict = log.split('TUNTUNNEL BENCHMARK SUMMARY', 1)[1]
     for r in rows:
-        assert r['profile'][:16] in verdict, (side, r['profile'])
+        shown = any(line.split('|')[2].strip() == r['profile'][:22] for line in verdict.splitlines() if line.count('|') >= 9)
+        assert shown == (r['status'] in ('ok','partial') and bool(r.get('summary'))), (side, r['profile'])
         assert r['stability_score'] is None or 0 <= r['stability_score'] <= 10, r['profile']
         if r['status'] == 'filtered':
             assert r['stability_score'] == 0, r['profile']
