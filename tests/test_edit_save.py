@@ -22,11 +22,11 @@ with tempfile.TemporaryDirectory() as tmp:
         return subprocess.CompletedProcess(argv, 0, '', '')
     def apply(d,role,staged,binary):
         cli.write(folder/'pair.json', (staged/'pair.json').read_text())
-    with patch('builtins.input', side_effect=['3','2','9']), patch.object(cli,'stage_bundle'), \
+    with patch('builtins.input', side_effect=['3','2','save']), patch.object(cli,'stage_bundle'), \
          patch.object(cli,'_install',side_effect=apply), patch.object(cli,'check_entry_ports'), \
          patch.object(cli,'make_certificate',side_effect=lambda p:(p/'cert.pem').touch()), \
          patch.object(cli,'prerequisites'), patch.object(cli,'root_required'), \
          patch.object(cli.subprocess,'run',side_effect=system), patch.object(cli,'show'), redirect_stdout(io.StringIO()):
         cli.edit_tunnel(name)
     assert cli.load(name) == dict(data, profile='gost-relay-tls', framed_udp=True, certificate='')
-print('PASS: edit 3/2/9 survives 90s stop, preserves ports, pool and direction')
+print('PASS: edit 3/2/save survives 90s stop, preserves ports, pool and direction')

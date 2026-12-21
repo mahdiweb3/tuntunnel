@@ -36,4 +36,16 @@ with socket.socket() as busy:
         try: cli.check_entry_ports(d,'server')
         except RuntimeError as exc: assert 'shomal-rgrpc' in str(exc)
         else: raise AssertionError('busy port accepted')
-print('PASS: benchmark roles, foreign create refused, port owner identified')
+ids = ['tt-tcp','tt-ws','tt-httpsmux','tt-tcpmux','tt-reverse-tcp','tt-reverse-ws']
+rows = [dict(profile=p, status='partial' if i == 5 else 'ok', speed_orientation='reverse' if i >= 4 else 'direct',
+             summary=dict(down_mbps=900 if i==5 else 50-i, up_mbps=100+i, rtt_p95_ms=10)) for i,p in enumerate(ids)]
+body = bench.format_saved_table(dict(report, results=rows[::-1], ranking=ids[::-1], objective='balance-speed'))
+assert [pid for pid, _, _ in cli.parse_saved_setups(body)] == ids
+assert body.index('tt-reverse-tcp') < body.index('tt-reverse-ws')
+with patch.object(cli, 'local_ips', return_value={'192.0.2.1'}), patch.object(cli,'create') as create:
+    for number in (5,6):
+        with patch.object(cli,'menu_input',side_effect=['7',str(number),'qa','30443','443=443','0']):
+            cli.configure_from_benchmark(body)
+        selected=create.call_args.args[0]
+        assert (selected.profile,selected.direction,selected.side)==(ids[number-1],'reverse','iran')
+print('PASS: benchmark roles and numbered selection beyond four')

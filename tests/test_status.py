@@ -23,6 +23,7 @@ with socket.socket() as listener:
 assert cli.forward_checks(d, 'abroad')[0][0] == 'FAILED'
 d['maps'][0]['network'] = 'udp'
 assert cli.forward_checks(d, 'iran')[0][0] == 'UNVERIFIED'
+d.update(port=34567, iran_ip='127.0.0.1', abroad_ip='127.0.0.2')
 with patch.object(cli, 'load', return_value=d), patch.object(cli, 'matching_benchmark_for_tunnel', return_value=None), patch.object(cli.subprocess, 'run'), patch.object(cli, 'health_check') as health, patch.object(cli, 'status_table') as status, patch('builtins.input', side_effect=['health', 'status', '0']), redirect_stdout(io.StringIO()):
     cli.single_tunnel_menu('example')
     health.assert_called_once_with('example')

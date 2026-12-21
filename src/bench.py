@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.5.7.3'
+TT_VERSION = '3.5.7.4'
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -186,13 +186,13 @@ PROFILES = _expanded
 
 OBJECTIVES = {
     # ponytail: 3-4s steady-state after omit=1 cuts full benchmark runtime ~2x
-    'gaming': dict(name='Gaming', description='Lowest p95 RTT, then stability (UDP loss and jitter)',
+    'gaming': dict(name='Gaming', description='Lowest p95 RTT, then highest stability score',
                    streams=1, seconds=3, rounds=1, mux=4, tick=10, window=512, fec=3,
                    pad_max=0, quantum_size=4096, quantum_flush_ms=0),
-    'ultra-speed': dict(name='Ultra speed', description='Highest speed in either direction, then the other direction',
+    'ultra-speed': dict(name='Ultra speed', description='Highest inter-host download',
                         streams=16, seconds=4, rounds=1, mux=16, tick=20, window=4096, fec=0,
                         pad_max=32, quantum_size=65536, quantum_flush_ms=2),
-    'balance-speed': dict(name='Balance speed', description='Highest speed in either direction, then lowest p95 RTT',
+    'balance-speed': dict(name='Balance speed', description='Highest download, then highest stability score',
                           streams=4, seconds=4, rounds=1, mux=8, tick=30, window=2048, fec=3,
                           pad_max=64, quantum_size=16384, quantum_flush_ms=1),
     'balance': dict(name='Balance', description='Most stable transfers, then lowest p95 RTT',
@@ -543,26 +543,28 @@ def rank_key(result, objective='balance-speed'):
         value = s.get(name)
         return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else default
 
-    fast, other = sorted((metric('up_mbps', 0), metric('down_mbps', 0)), reverse=True)
-    if fast <= 0:
+    up, down = metric('up_mbps', 0), metric('down_mbps', 0)
+    if max(up, down) <= 0:
         return (0,)
+    group = 2 if result['status'] == 'ok' else 1
     if objective == 'ultra-speed':
-        return (1, fast, other)
+        return (group, down)
+    score = result.get('stability_score')
+    if score is None:
+        score = stability_score(result)
+    if objective == 'balance-speed':
+        return (group, down, score)
     latency = metric('loaded_rtt_p95_ms') or metric('rtt_p95_ms')
     if not latency:
         return (0,)
-    if objective == 'balance-speed':
-        return (1, fast, -latency)
     stability = metric('stability')
+    cv = metric('throughput_cv')
+    consistency = (stability or 0, -cv if cv is not None else -math.inf)
+    if objective == 'gaming':
+        return (group, -latency, score, *consistency)
     if stability is None or not 0 < stability <= 1:
         return (0,)
-    consistency = (stability, -metric('throughput_cv', float('inf')))
-    if objective == 'gaming':
-        loss, jitter = metric('udp_loss_percent'), metric('udp_jitter_ms')
-        if not result.get('gaming_udp_ok') or loss is None or jitter is None:
-            return (0,)
-        return (1, -latency, -loss, -jitter, *consistency)
-    return (1, *consistency, -latency)
+    return (group, *consistency, -latency)
 
 
 def summarize(runs, latency, loaded, rounds):
@@ -2708,7 +2710,7 @@ def top_recommendations(report):
             for pid in report.get('ranking', [])[:4]]
 
 
-def setup_commands(report, top=4):
+def setup_commands(report, top=None):
     """One `tuntunnel create` per top-ranked transport, carrying the exact tested objective params."""
     obj = report.get('objective') or 'balance-speed'
     a_ip = (report.get('a') or {}).get('chosen', {}).get('ip')
@@ -2746,8 +2748,10 @@ def download_label(row, fallback):
 
 
 def measured_rows(report):
-    return [r for r in report.get('results', []) if r.get('status') in ('ok', 'partial')
-            and any(isinstance(v, (float, int)) and v > 0 for v in report_rates(r))]
+    rows = [r for r in report.get('results', []) if r.get('status') in ('ok', 'partial')
+            and any(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in report_rates(r))]
+    objective = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
+    return sorted(rows, key=lambda r: (r['status'] == 'ok', rank_key(r, objective)), reverse=True)
 
 
 def top_lines(report):
@@ -2768,7 +2772,7 @@ def top_lines(report):
 
 def print_results(report):
     results = measured_rows(report)
-    ranking = report.get('ranking', [])
+    ranking = [r['profile'] for r in results]
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
     line = '+' + '-' * 143 + '+'
@@ -2780,10 +2784,7 @@ def print_results(report):
     hdr = f'| {"#":>2} | {"PROFILE":<22} | {"MODE":<8} | {"STATUS":<8} | {"UPLOAD (IR-AB)":>15} | {"DOWNLOAD (AB-IR)":>16} | {"RTT p95":>9} | {"STABILITY":>9} | {"DETAILS / REASON":<25} |'
     print(hdr)
     print(line)
-    rank_idx = {pid: i + 1 for i, pid in enumerate(ranking)}
-    ordered = sorted(results, key=lambda r: (0 if r.get('profile') in rank_idx else 1,
-                                             rank_idx.get(r.get('profile'), 999)))
-    for i, r in enumerate(ordered, 1):
+    for i, r in enumerate(results, 1):
         pid = r.get('profile', '-')[:22]
         scr = (r.get('carrier_direction') or r.get('speed_orientation') or '-').upper()[:8]
         st = (r.get('status') or 'failed').upper()
@@ -2806,7 +2807,7 @@ def print_results(report):
         print('AB = Mbps measured locally at the Foreign exit; not used for ranking.')
     if ranking:
         print('TOP TRANSPORTS | ↓ Download ↑ Upload | Ping p95 | Stability')
-        print(*top_lines(report), sep='\n')
+        print(*top_lines(dict(report, ranking=ranking)), sep='\n')
     else:
         print('No transport qualified.')
 
@@ -2834,13 +2835,6 @@ def format_saved_table(report):
         d_ok = isinstance(d, (int, float)) and d > 0
         r_ok = isinstance(rv, (int, float)) and rv > 0
         passed.append((r, d if d_ok else None, rv if r_ok else None, s))
-
-    rank_idx = {pid: i for i, pid in enumerate(report.get('ranking', []))}
-    passed.sort(key=lambda x: (
-        0 if x[0].get('profile') in rank_idx else (1 if (x[1] and x[2]) else 2),
-        rank_idx.get(x[0].get('profile'), 999),
-        -max(x[1] or 0, x[2] or 0),
-    ))
 
     cols = [('#', 3, '>'), ('TRANSPORT', 24, '<'), ('ENGINE', 14, '<'),
             ('UPLOAD (IR-AB)', 15, '>'), ('DOWNLOAD (AB-IR)', 16, '>'),
@@ -2889,7 +2883,9 @@ def format_saved_table(report):
         out.append('AB = Mbps measured locally at the Foreign exit; not used for ranking.')
     out.append(selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {})))
 
-    if rank_idx:
+    if 'results' in report:
+        report = dict(report, ranking=[r['profile'] for r, *_ in passed])
+    if report.get('ranking'):
         out.append('TOP TRANSPORTS | ↓ Download ↑ Upload | Ping p95 | Stability')
         out.extend(top_lines(report))
     cmds = setup_commands(report)
@@ -2899,8 +2895,7 @@ def format_saved_table(report):
         for i, (pid, cmd) in enumerate(cmds, 1):
             out.append(f'  {i}. {pid}')
             out.append(f'     {cmd}')
-        for _, cmd in setup_commands(report, top=len(rank_idx))[len(cmds):]:
-            out.append(f'  Tested: {cmd}')
+
     return '\n'.join(out) + '\n'
 
 
@@ -3144,7 +3139,7 @@ def main():
                           'each reachable orientation is measured independently; parallel profiles share bandwidth',
                           'rtt=TCP connect plus verified random echo from remote backend, not ICMP ping',
                           'stability score: 10 × transfer completion × echo success / (1 + throughput CV); null if not tested',
-                          'Balance Speed ranks fastest inter-host direction first, then lowest p95 RTT; Foreign local exit is excluded'])
+                          'OK before partial; speed profiles rank download first, Balance Speed breaks ties by stability; Foreign local exit is excluded'])
         run_list = [p for p in PROFILES if p['id'] in selected]
         total = len(run_list)
         try:
@@ -3325,8 +3320,7 @@ def main():
                 report['results'].append(dict(winner, speed_by_orientation=measured))
 
 
-        key = lambda row: rank_key(row, opts.objective)
-        report['ranking'] = [row['profile'] for row in sorted(report['results'], key=key, reverse=True) if key(row)[0]]
+        report['ranking'] = [r['profile'] for r in measured_rows(report)]
         report['duration_seconds'] = round(time.monotonic() - started, 2)
         path = save_report(opts.output, report)
         ui(f'Finished | elapsed {report["duration_seconds"]:.1f}s')

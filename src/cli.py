@@ -42,7 +42,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.5.7.3'
+VERSION = '3.5.7.4'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -2014,11 +2014,44 @@ def watch_unit(name):
     return f'tunnel-extra-watch@{name_ok(name)}.service'
 
 
-def needs_monitor(name, d):
+def ensure_monitor(d, *, starting=False):
+    name = d['name']
     service = UNITS / unit_name(name)
-    return not (UNITS / watch_unit(name)).exists() or (
-        PROFILES[d['profile']]['engine'] != 'native' and service.is_file()
-        and 'IPAccounting=yes' not in service.read_text().splitlines())
+    watch = watch_unit(name)
+    if not service.is_file():
+        return
+    text = service.read_text()
+    missing = not (UNITS / watch).is_file()
+    changes = []
+    if not any(watch in line.split('=', 1)[1].split() for line in text.splitlines() if line.startswith('Wants=')):
+        changes.append(f'[Unit]\nWants={watch}')
+    if PROFILES[d['profile']]['engine'] != 'native' and 'IPAccounting=yes' not in text.splitlines():
+        changes.append('[Service]\nIPAccounting=yes')
+    if missing:
+        # Legacy bundles lack probe mappings. Avoid reconnect loops until the next config apply.
+        install_watch(d, passive=not l3_watch(d))
+    if changes:
+        backup = ROOT / 'backups' / 'pre-monitor' / service.name
+        if not backup.exists():
+            write(backup, text)
+        write(service, text.rstrip() + '\n' + '\n'.join(changes) + '\n', 0o644)
+    if missing or changes:
+        run(['systemctl', 'daemon-reload'])
+    if not starting and unit_props(service.name).get('ActiveState') == 'active':
+        if changes and not missing:
+            run(['systemctl', 'restart', watch])
+        elif unit_props(watch).get('ActiveState') != 'active':
+            run(['systemctl', 'start', watch])
+
+
+def sync_monitors():
+    if os.geteuid() != 0:
+        return
+    for d in all_tunnels():
+        try:
+            ensure_monitor(d)
+        except (RuntimeError, ValueError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
+            print(f"Monitoring {d['name']}: {exc}", file=sys.stderr)
 
 
 def watch_status(name):
@@ -2041,7 +2074,7 @@ def watch_status(name):
         return None, 'waiting for first check'
 
 
-def install_watch(d):
+def install_watch(d, *, passive=False):
     name = d['name']
     write(UNITS / watch_unit(name), f"""[Unit]
 Description=TunTunnel data path watchdog {name}
@@ -2049,6 +2082,7 @@ After={unit_name(name)}
 StartLimitIntervalSec=0
 
 [Service]
+{"Environment=TT_TRAFFIC_ONLY=1" if passive else ""}
 ExecStart={SELF} watch-run {name}
 Restart=on-failure
 RestartSec=10
@@ -2130,6 +2164,12 @@ def watch_run(d):
             retries += 1
         if state != 'active':
             time.sleep(5)
+            continue
+        if os.environ.get('TT_TRAFFIC_ONLY') == '1':
+            sample = traffic_sample(d, unit_props(unit), sample, time.monotonic())
+            write(path, json.dumps(dict(checked=int(time.time()), ok=None, traffic=sample,
+                                        analysis='traffic only', scope='legacy service')))
+            time.sleep(25)
             continue
         if not entry and not split and (worker is None or not worker.is_alive()):
             worker = threading.Thread(target=watch_serve,args=(d,stop,seen),daemon=True)
@@ -2900,13 +2940,12 @@ def _run_benchmark_engine():
             os.environ['TE_SUBPROCESS'] = old_subprocess
 
 
-def parse_saved_setups(text, *, tested=False):
-    """Extract up to 4 `tuntunnel create ...` setup entries from a saved benchmark text report."""
+def parse_saved_setups(text):
+    """Read current and legacy setup commands without executing shell text."""
     out = []
+    parser_ = parser()
     for ln in (text or '').splitlines():
-        s = ln.strip()
-        if tested:
-            s = s.removeprefix('Tested: ')
+        s = ln.strip().removeprefix('Tested: ')
         if s.startswith('tuntunnel create '):
             try:
                 argv = shlex.split(s)[2:]
@@ -2915,37 +2954,42 @@ def parse_saved_setups(text, *, tested=False):
                     argv.pop()
                 if len(argv) % 2 or not set(argv[::2]) <= allowed:
                     continue
-                ns = parser().parse_args(['create', *argv])
+                ns = parser_.parse_args(['create', *argv])
                 if ns.side != 'iran' or not ns.profile or not ns.iran_ip or not ns.abroad_ip:
                     continue
             except (ValueError, SystemExit):
                 continue
             out.append((ns.profile, ns, s))
-            if not tested and len(out) == 4:
-                break
+
     return out
 
 
 def configure_from_benchmark(text):
-    """Let user pick and configure one of the top 4 benchmark transports right from the table view."""
+    """Use the displayed row number, including partial results and legacy Tested entries."""
     setups = parse_saved_setups(text)
-    if not setups:
+    table = re.findall(r'^│\s*([0-9]+)\s*│\s*([^│]+?)\s*│', text, re.M)
+    if table:
+        if any(int(number) != i for i, (number, _) in enumerate(table, 1)):
+            raise ValueError('Invalid benchmark row numbering.')
+        by_profile = {pid: (pid, ns, cmd) for pid, ns, cmd in setups}
+        setups = [by_profile.get(pid) for _, pid in table]
+    if not any(setups):
         try:
             menu_input('[0] Back to Benchmark Menu (Enter): ')
         except (EOFError, KeyboardInterrupt):
             pass
         return
     ips = local_ips()
-    pair = setups[0][1]
+    pair = next(item[1] for item in setups if item)
     iran, abroad = valid_ip(pair.iran_ip), valid_ip(pair.abroad_ip)
-    if any((valid_ip(ns.iran_ip), valid_ip(ns.abroad_ip)) != (iran, abroad) for _, ns, _ in setups):
+    if any((valid_ip(ns.iran_ip), valid_ip(ns.abroad_ip)) != (iran, abroad) for _, ns, _ in filter(None, setups)):
         raise ValueError('Mixed server pairs in benchmark report.')
     if (iran in ips) == (abroad in ips):
         raise ValueError('Cannot identify local benchmark endpoint. Check the selected IPs on both hosts.')
     if abroad in ips:
         print(f'Foreign host {abroad} | Iran: {iran}')
         try:
-            code = menu_input('Iran setup link | [0] Back: ').strip()
+            code = menu_input('Select a row on Iran, then paste its setup link here | [0] Back: ').strip()
         except EOFError:
             return
         if code.lower() in ('', '0', 'b', 'back'):
@@ -2955,13 +2999,21 @@ def configure_from_benchmark(text):
             raise ValueError('Setup link does not match this benchmark pair.')
         join(argparse.Namespace(code=code, side='abroad', role='auto', name=None, dry_run=False, yes=False))
         return
-    opts = [(str(i), f"Configure #{i}: {pid}  (tune={ns.tune or 'default'}, pool={ns.pool})")
-            for i, (pid, ns, _) in enumerate(setups, 1)]
-    try:
-        pick = choose('Quick-Setup Top Transport (Iran server)', opts, exit_label='Back to Benchmark Menu')
-    except Back:
-        return
+    while True:
+        try:
+            pick = menu_input(f'Quick Setup | Transport # [1-{len(setups)}] | [0] Back: ').strip()
+        except (KeyboardInterrupt, EOFError):
+            return
+        if pick.lower() in ('0', 'b', 'back'):
+            return
+        if pick.isdecimal() and len(pick) <= len(str(len(setups))) and 1 <= int(pick) <= len(setups):
+            if setups[int(pick) - 1]:
+                break
+            print('Missing setup data for this row. Run a new benchmark.')
+            continue
+        print('Enter a transport number from the final table.')
     pid, ns, _ = setups[int(pick) - 1]
+    print(f'#{pick} {pid} | {ns.direction or profile_direction(pid)} | {ns.tune} | pool {ns.pool}')
     default_name = re.sub(r'[^a-z0-9-]+', '-', pid.lower()).strip('-')[:18] or 'tunnel'
     try:
         ns.name = prompt('Tunnel name', default_name, validator=name_ok)
@@ -4517,7 +4569,6 @@ def edit_tunnel(name, args=None):
                 ('ports', f"Forwarded Ports & Protocol ({cur_maps} | {cur_net})"),
                 ('tport', f"Tunnel Port ({d['port']})"),
                 ('profile', f"Transport Method ({d['profile']})"),
-                ('direction', f"Direction ({d.get('direction', 'reverse')})"),
                 ('ips', f"Server IPs ({d['iran_ip']} <-> {d['abroad_ip']})"),
                 ('pool', f"Connection Pool ({d.get('pool', 48)})"),
             ]
@@ -4526,11 +4577,19 @@ def edit_tunnel(name, args=None):
             if non_native and d.get('role') == 'client':
                 e_opts.append(('restart_hours', f"Auto-Restart ({int(d.get('restart_hours') or 0)}h)"))
             e_opts.append(('save', 'Save & Apply Changes' + (' *' if d != original else '')))
+            e_opts += [
+                ('start', 'Start Service'), ('stop', 'Stop Service'), ('restart', 'Restart Service'),
+            ]
             try:
                 field = choose(f"Edit Tunnel: {name}", e_opts, exit_label='Cancel')
             except Back:
                 return
             try:
+                if field in ('start', 'stop', 'restart'):
+                    if d != original:
+                        print('Service actions use saved settings. Pending changes are not applied.')
+                    manage(field, name)
+                    continue
                 if field == 'save':
                     if d == original:
                         print('No changes made.')
@@ -4553,8 +4612,6 @@ def edit_tunnel(name, args=None):
                     d['direction'] = profile_direction(d['profile'])
                     if PROFILES[d['profile']]['engine'] == 'native':
                         d['proxy_protocol'] = 'off'
-                elif field == 'direction':
-                    d['direction'] = choose('Tunnel Direction', [('reverse', 'Reverse Tunnel'), ('direct', 'Direct Tunnel')], default=d.get('direction', 'reverse'))
                 elif field == 'ips':
                     iran_ip = prompt('Iran Server IP', d['iran_ip'], validator=valid_ip)
                     abroad_ip = prompt('Foreign Server IP', d['abroad_ip'], validator=valid_ip)
@@ -4720,7 +4777,7 @@ def matching_benchmark_for_tunnel(d, directory=None, *, purpose=None):
                 path = re.search(r'Path:\s*([^\s|]+)\s*<->\s*([^\s|]+)', body)
                 if carrier != 'none' or not all(ip.is_global for ip in servers) or not path or pair(path.groups()) != servers:
                     continue
-            setups = [item for item in parse_saved_setups(body, tested=purpose is not None)
+            setups = [item for item in parse_saved_setups(body)
                       if pair((item[1].iran_ip, item[1].abroad_ip)) == expected]
         except (OSError, ValueError):
             continue
@@ -4728,7 +4785,7 @@ def matching_benchmark_for_tunnel(d, directory=None, *, purpose=None):
             setups = [item for item in setups if item[0] == d['profile']
                       and (item[1].direction or profile_direction(item[0])) == direction_for(d)]
         elif purpose == 'switch':
-            setups = compatible_transports(d, setups)[:4]
+            setups = compatible_transports(d, setups)
         if setups:
             return p, setups
     return None
@@ -4965,7 +5022,7 @@ def single_tunnel_menu(tname):
             st = subprocess.run(['systemctl', 'is-active', unit_name(tname)], capture_output=True, text=True, check=False).stdout.strip() or 'inactive'
             matched = matching_benchmark_for_tunnel(d, purpose='switch')
             opts = [
-                ('edit', 'Edit Tunnel (Ports, Transport, IPs, Pool)'),
+                ('edit', 'Edit Tunnel (Settings & Service)'),
                 ('info', 'View Tunnel Info'),
                 ('optimize', 'Optimize Tunnel (apply best parameters)'),
             ]
@@ -4977,30 +5034,20 @@ def single_tunnel_menu(tname):
             if PROFILES.get(d['profile'], {}).get('engine') == 'split-xhttp':
                 opts.append(('share', 'Share Client Link (VLESS + XHTTP)'))
             opts += [
-                ('start', 'Start Service'),
-                ('stop', 'Stop Service'),
-                ('restart', 'Restart Service'),
-            ]
-            if PROFILES[d['profile']]['engine'] != 'native' and d.get('role') == 'client':
-                opts.append(('auto_restart', f"Auto-Restart ({d.get('restart_hours', 0)}h)"))
-            opts += [
                 ('logs', 'Logs (live, Ctrl+C to return)'),
-                ('status', 'Status (Service & Forwarding)'),
                 ('health', 'Health Check (Diagnostics)'),
+                ('status', 'Status (Service & Forwarding)'),
                 ('delete', 'Delete Tunnel'),
             ]
-            if needs_monitor(tname, d):
-                opts.insert(-1, ('watch-enable', 'Enable traffic analysis & watchdog (both hosts)'))
             act = choose(f"Tunnel: {tname} [{d['profile']} | {d.get('direction','direct')} | service: {st}]", opts)
             if act == 'info':
                 show(d, d.get('role', 'server'), status=st, include_link=False)
-            elif act == 'watch-enable':
-                if prompt('Restart this tunnel and enable checks? Enable on both hosts. [y/N]', 'n').lower() in ('y', 'yes'):
-                    manage(act, tname)
-            elif act == 'status':
-                status_table(tname)
+            elif act == 'logs':
+                manage('logs', tname)
             elif act == 'health':
                 health_check(tname)
+            elif act == 'status':
+                status_table(tname)
             elif act == 'edit':
                 edit_tunnel(tname)
             elif act == 'optimize':
@@ -5012,13 +5059,6 @@ def single_tunnel_menu(tname):
             elif act == 'share':
                 uid = prompt('Client UUID (from Xray / 3x-ui / Ovira)', str(uuid.uuid4()))
                 share_split_xhttp(tname, uid)
-            elif act == 'auto_restart':
-                cur_rh = int(d.get('restart_hours') or 0)
-                new_rh = prompt('Auto-restart every N hours (0 = off, 1-168)', str(cur_rh),
-                                validator=restart_interval, zero_is_value=True)
-                edit_tunnel(tname, argparse.Namespace(restart_hours=new_rh, dry_run=False))
-            elif act in ('start', 'stop', 'restart', 'logs'):
-                manage(act, tname)
             elif act == 'delete':
                 ans = prompt(f"Delete tunnel '{tname}' permanently? [y/N]", 'n')
                 if ans.lower() in ('y', 'yes'):
@@ -5037,10 +5077,8 @@ def manage_tunnels_wizard():
             act = choose('Manage Tunnels', [
                 ('tunnels', 'Manage Tunnels (Info, Edit, Optimize, Service)'),
                 ('optimize', 'Optimize Tunnel (Apply best parameters)'),
-                ('status', 'Status (Live tunnel table)'),
                 ('metrics', 'Tunnel Metrics & Traffic Analysis (RX/TX, health, recovery)'),
                 ('restart_all', 'Restart All (Every tunnel at once)'),
-                ('autorefresh', 'Auto Refresh (Periodic restart every N hours)'),
                 ('health', 'Health Check (All Tunnels)'),
             ], allow_link=True)
         except Back:
@@ -5055,21 +5093,12 @@ def manage_tunnels_wizard():
             elif act == 'optimize':
                 tname = select_tunnel_prompt('Select Tunnel to Optimize')
                 optimize_tunnel_wizard(tname, matched=matching_benchmark_for_tunnel(load(tname), purpose='optimize'))
-            elif act == 'status':
-                status_table()
             elif act == 'health':
                 health_check()
             elif act == 'metrics':
                 tunnel_metrics()
             elif act == 'restart_all':
                 restart_all()
-            elif act == 'autorefresh':
-                mode = choose('Auto Refresh Timer', [('enable', 'Enable periodic restart (every N hours)'), ('disable', 'Disable auto-refresh timer')])
-                if mode == 'disable':
-                    auto_refresh(off=True)
-                else:
-                    hrs = prompt('Restart interval in hours (1-168)', '4', validator=lambda v: int(v) if 1 <= int(v) <= 168 else (_ for _ in ()).throw(ValueError('Hours must be 1..168')))
-                    auto_refresh(hours=hrs)
         except Back:
             continue
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
@@ -5243,6 +5272,7 @@ def update(tag=None, *, beta=False):
                 os.replace(pending, alias)
             finally:
                 pending.unlink(missing_ok=True)
+    sync_monitors()
     print(f'Updated to {tag}. Backup: {backup}')
     print('Configuration preserved; running tunnels were not restarted.')
     return True
@@ -5274,6 +5304,7 @@ def update_menu():
 
 
 def wizard():
+    sync_monitors()
     update_label = 'Update TunTunnel'
     try:
         latest = latest_release_version(2)
@@ -5344,11 +5375,6 @@ def manage(action, name=None):
     if action == 'watch-run':
         root_required()
         watch_run(d)
-    elif action == 'watch-enable':
-        root_required()
-        if needs_monitor(name, d):
-            print('Enable the watchdog on both hosts; mismatched versions cannot verify the path.')
-            edit_tunnel(name, argparse.Namespace(restart_hours=d.get('restart_hours', 0), dry_run=False, watch=True))
     elif action == 'code':
         if side_for(d, d.get('role', 'server')) == 'iran':
             print(setup_link(d))
@@ -5366,8 +5392,11 @@ def manage(action, name=None):
             print()
     elif action in ('start', 'restart', 'stop'):
         root_required()
-        if action == 'stop' and (UNITS/watch_unit(name)).exists():
-            run(['systemctl','stop',watch_unit(name)])
+        if action == 'stop':
+            if (UNITS / watch_unit(name)).exists():
+                run(['systemctl', 'stop', watch_unit(name)])
+        else:
+            ensure_monitor(d, starting=True)
         units = [unit_name(d['name'])]
         adapter = unit_name(d['name'], adapter=True)
         if (UNITS / adapter).exists():
@@ -5376,6 +5405,7 @@ def manage(action, name=None):
         if action != 'stop':
             if (UNITS / watch_unit(name)).exists():
                 run(['systemctl', 'start', watch_unit(name)])
+                run(['systemctl', 'is-active', '--quiet', watch_unit(name)])
             for unit in units:
                 run(['systemctl', 'is-active', '--quiet', unit])
             status_table(d['name'])
@@ -5466,7 +5496,6 @@ def parser():
     ed = sub.add_parser('edit', help='Edit existing tunnel configuration')
     ed.add_argument('name')
     ed.add_argument('--profile', choices=list(PROFILES))
-    ed.add_argument('--direction', choices=['direct', 'reverse'])
     ed.add_argument('--iran-ip')
     ed.add_argument('--abroad-ip')
     ed.add_argument('--tunnel-port', type=lambda v: port(v, 'Tunnel port'))
@@ -5506,7 +5535,7 @@ def parser():
     for name in ('status', 'health', 'metrics'):
         p = sub.add_parser(name)
         p.add_argument('name', nargs='?')
-    for name in ('logs', 'start', 'restart', 'stop', 'remove', 'code', 'test', 'watch-run', 'watch-enable'):
+    for name in ('logs', 'start', 'restart', 'stop', 'remove', 'code', 'test', 'watch-run'):
         p = sub.add_parser(name)
         p.add_argument('name')
     for name in ('link-up', 'link-down'):

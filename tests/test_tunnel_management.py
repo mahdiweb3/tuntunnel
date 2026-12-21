@@ -183,10 +183,11 @@ def test_all_interactive_menus():
          patch.object(cli, 'tunnel_metrics', side_effect=lambda: mcalls.append('metrics')), \
          patch.object(cli, 'restart_all', side_effect=lambda: mcalls.append('restart_all')), \
          patch.object(cli, 'auto_refresh', side_effect=lambda **kw: mcalls.append(('ar', kw))):
-        run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '3', '4', '5', '6', '1', '3', '6', '2', '7', '0'])
-    assert mcalls == [('single', '1'), ('opt', '1'), 'status', 'metrics', 'restart_all', ('ar', {'hours': 3}), ('ar', {'off': True}), 'health'], mcalls
+        _, overview = run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '3', '4', '5', '0'])
+    assert 'Auto Refresh' not in overview and 'Live tunnel table' not in overview
+    assert mcalls == [('single', '1'), ('opt', '1'), 'metrics', 'restart_all', 'health'], mcalls
 
-    # 4. single_tunnel_menu (1=edit, 2=info, 3=optimize, 4=switch_best, 5=start, 6=stop, 7=restart, 8=auto_restart, 9=logs, 0=back)
+    # Per-tunnel menu
     scalls = []
     matched = (Path('benchmark-x.txt'), cli.parse_saved_setups(body))
     with patch.object(cli, 'load', return_value=dummy), \
@@ -194,17 +195,20 @@ def test_all_interactive_menus():
          patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(stdout='active')), \
          patch.object(cli, 'edit_tunnel', side_effect=lambda n, a=None: scalls.append((getattr(a, 'profile', None), getattr(a, 'tune', None), getattr(a, 'pool', None), getattr(a, 'restart_hours', None)))), \
          patch.object(cli, 'manage', side_effect=lambda act, n: scalls.append(act)):
-        _, sout = run_inputs(cli.single_tunnel_menu, ['1', '2', '3', '1', 'y', '4', '1', 'y', '5', '6', '7', '8', '4', '9', '0'], '1')
+        _, sout = run_inputs(cli.single_tunnel_menu, ['1', '2', '3', '1', 'y', '4', '1', 'y', '0'], '1')
     assert 'Servers: Iran 1.1.1.1 <-> Abroad 2.2.2.2' in sout and 'Pool: 48' in sout
     assert not any(x in sout for x in ('Setup Link', 'Link Test', 'tuntunnel://'))
-    assert scalls == [(None, None, None, None), (None, 'gaming', 48, None), ('tt-ws', 'gaming', 16, None),
-                      'start', 'stop', 'restart', (None, None, None, 4), 'logs'], scalls
+    assert scalls == [(None, None, None, None), (None, 'gaming', 48, None), ('tt-ws', 'gaming', 16, None)], scalls
+    assert not any(x in sout for x in ('Enable traffic', 'Start Service', 'Stop Service', 'Restart Service', 'Auto-Restart'))
 
     with TemporaryDirectory() as units, patch.object(cli, 'UNITS', Path(units)), patch.object(cli, 'load', return_value=dummy) as load, patch.object(cli, 'matching_benchmark_for_tunnel', return_value=None), patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(stdout='inactive')), patch.object(cli, 'manage') as manage, patch.object(cli, 'health_check') as health, patch.object(cli, 'status_table') as status:
-        run_inputs(cli.single_tunnel_menu, ['status','health','watch-enable','y','delete','n','delete','y'], '1')
+        run_inputs(cli.single_tunnel_menu, ['4','5','6','delete','n','delete','y'], '1')
+        _, screen = run_inputs(cli.edit_tunnel, ['start','stop','restart','0'], '1')
+        assert not any(label in screen for label in ('Logs (', 'Status (', 'Health Check'))
+        assert 'Direction (' not in screen and 'Auto-Restart' in screen
         health.assert_called_once_with('1')
         status.assert_called_once_with('1')
-        assert [x.args for x in manage.call_args_list] == [('watch-enable','1'),('remove','1')]
+        assert [x.args for x in manage.call_args_list] == [(a,'1') for a in ('logs','remove','start','stop','restart')]
         load.return_value = dict(dummy, profile='split-xhttp')
         with patch.object(cli, 'share_split_xhttp') as share:
             run_inputs(cli.single_tunnel_menu,['share','','0'],'1')
@@ -233,11 +237,11 @@ def test_all_interactive_menus():
          patch.object(cli, 'show'):
         run_inputs(cli.edit_tunnel, ['0'], '1')
         assert installed == []
-        run_inputs(cli.edit_tunnel, ['9'], '1')
-        run_inputs(cli.edit_tunnel, ['5', '192.0.2.10', '0', '9'], '1')
+        run_inputs(cli.edit_tunnel, ['save'], '1')
+        run_inputs(cli.edit_tunnel, ['4', '192.0.2.10', '0', 'save'], '1')
         assert installed == []
-        run_inputs(cli.edit_tunnel, ['2', '31999', '9'], '1')
-        run_inputs(cli.edit_tunnel, ['ports','tcp','8080=80','direction','direct','ips','192.0.2.1','192.0.2.2','pool','64','pp','v1','restart_hours','6','save'], '1')
+        run_inputs(cli.edit_tunnel, ['2', '31999', 'save'], '1')
+        run_inputs(cli.edit_tunnel, ['ports','tcp','8080=80','ips','192.0.2.1','192.0.2.2','pool','64','pp','v1','restart_hours','6','save'], '1')
     assert installed == [('tt-tcp', 31999), ('tt-tcp', 30443)], installed
     assert run_inputs(cli.prompt, ['0'], 'Interval', '4', validator=cli.restart_interval, zero_is_value=True)[0] == 0
 

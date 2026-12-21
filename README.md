@@ -2,7 +2,7 @@
 
 [English](README.md) | [فارسی](README.fa.md)
 
-**Version `3.5.7.3`** · Check after installation: `tuntunnel --version`
+**Version `3.5.7.4`** · Check after installation: `tuntunnel --version`
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -10,14 +10,20 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 
 *Main menu captured from the script. Host-specific details were redacted.*
 
-**3.5.7.3** — The watchdog checks the path and tracks service RX/TX where supported. See Tunnel Metrics; enable traffic analysis on both hosts for old units. Counters include protocol overhead. Idle traffic or latency alone does not trigger a restart. Optimize previews persistent host-wide network changes; apply separately on each endpoint. Original values: `/etc/tunnel-extra/backups/network-original.conf`. Pairing tries configured IPv4 paths before IPv6. Temporary GRE requires authenticated SSH and working GRE routing. Both endpoints should use the same release.
+**3.5.7.4**
+
+**Quick Setup:** Enter any numbered row in the final benchmark table on the Iran server. The first four are highlights, not a selection limit. For example, enter `5` for the fifth row, review its transport and direction, set the tunnel name, ports and restart interval, then confirm. Paste the private setup link on the foreign server. `0` returns without creating a tunnel. If an older report lacks setup data for that row, run a new benchmark.
+
+**Ranking:** `OK` rows come before `Partial`. Ultra Speed favors download. Balance Speed uses download, then stability. Gaming uses the lowest p95 ping, then stability. Balance keeps its previous scoring. A partial measurement does not confirm both directions.
+
+The watchdog checks the path and tracks service RX/TX where supported. Monitoring starts automatically with each tunnel. Legacy units without probe mappings track traffic until their configuration is reapplied. Counters include protocol overhead. Idle traffic or latency alone does not trigger a restart. Optimize previews persistent host-wide network changes; apply separately on each endpoint. Original values: `/etc/tunnel-extra/backups/network-original.conf`. Pairing tries configured IPv4 paths before IPv6. Temporary GRE requires authenticated SSH and working GRE routing. Both endpoints should use the same release.
 
 ## Contents
 
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.5.7.3)](#supported-protocols--transports-v3573)
+- [Supported Protocols & Transports (v3.5.7.4)](#supported-protocols--transports-v3574)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -40,7 +46,7 @@ Enter `00` at any menu prompt to return directly to the main menu. `0` goes back
 
 ### Install or verify this release
 
-To select this build after publication, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.7.3`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
+To select this release, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.7.4`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
 
 The release ZIP contains the launcher and source. `tuntunnel-linux-amd64` is the CLI, while `tuntunnel-core-linux-amd64` and `tuntunnel-core-linux-arm64` are transport engines, not replacements for the CLI. Check downloaded files against `SHA256SUMS` before running them.
 
@@ -138,7 +144,7 @@ Choose **Update TunTunnel** or run:
 tuntunnel update
 ```
 
-The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash, embedded Python, and that the launcher version matches the release tag, backs up the installed launcher, and replaces it atomically. Configuration, engines, and running tunnel services are unchanged. Latest stable and latest beta never downgrade a newer build. Select **Latest beta version** or run `tuntunnel update --beta` to opt in. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Versions that reject four-part release numbers (including v2.8.3) need the installation command above once.
+The updater checks the latest stable release on GitHub, downloads its ZIP and `SHA256SUMS`, validates Bash, embedded Python, and that the launcher version matches the release tag, backs up the installed launcher, and replaces it atomically. The updater preserves tunnel settings and engines. It may register a monitor or enable traffic counters without restarting the tunnel. Latest stable and latest beta never downgrade a newer build. Select **Latest beta version** or run `tuntunnel update --beta` to opt in. In the interactive menu, Manual version can install an older release. After installation, the selected version opens in the same terminal. A native installation becomes the equivalent source launcher and still requires Python 3. Versions that reject four-part release numbers (including v2.8.3) need the installation command above once.
 
 Review downloaded scripts before running them as root. Only use a repository and branch you trust.
 
@@ -155,7 +161,7 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.5.7.3)
+## Supported Protocols & Transports (v3.5.7.4)
 
 Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 
@@ -201,11 +207,19 @@ Every selected transport has `stability_score` in JSON and a `STABILITY` column 
 
 The benchmark attempts to remove engines it installed for the test while preserving existing installations. Cleanup can fail after abrupt termination, power loss, or loss of remote connectivity: inspect both servers if interrupted. Other prerequisite packages may be installed through the system package manager and may persist.
 
-The latest three benchmark text reports live in `/root/tuntunnel/`. From **Find Best Tunnel Method**, choose **Run New Benchmark** or open a saved result. The full catalog is printed before testing. The connection and speed progress views omit profiles that fail their connection check. Only measured results appear in the final table. JSON retains failures. The top four show throughput, p95 and stability beneath each name. Pick **Configure #1–#4** for a ranked transport instead of pasting a command.
+The latest three benchmark text reports live in `/root/tuntunnel/`. From **Find Best Tunnel Method**, choose **Run New Benchmark** or open a saved result. The full catalog is printed before testing. The connection and speed progress views omit profiles that fail their connection check. Only measured results appear in the final table. JSON retains failures. The top four show throughput, p95 and stability beneath each name. On Iran, enter any final table row number, including partial results. Confirm the settings and paste the resulting link on the foreign host. Use 0 to go back.
 
-Top four are ranked by the selected profile, with the second criterion breaking ties: **Gaming**: lowest p95 RTT, then stability (UDP loss, jitter and consistency); **Ultra speed**: fastest measured direction, then the other; **Balance speed**: fastest measured direction, then lowest p95 RTT; **Balance**: highest completion rate and lowest throughput variation, then lowest p95 RTT. RTT under load is preferred when available. A one-way result can rank in speed profiles. Split-XHTTP download (`AB`) measures HTTPS throughput locally at the foreign exit, without Iran. It does not count as inter-host download and does not affect ranking.
+OK rows precede partial rows. Within each group, **Gaming** ranks by lowest p95 RTT, then highest stability score; **Ultra speed** by highest download; **Balance speed** by highest download, then highest stability score; **Balance**: highest completion rate and lowest throughput variation, then lowest p95 RTT. RTT under load is preferred when available. A one-way result can rank in speed profiles. Split-XHTTP download (`AB`) measures HTTPS throughput locally at the foreign exit, without Iran. It does not count as inter-host download and does not affect ranking.
 
 ## Management
+
+### Where to find each control
+
+- **Tunnel Management:** Manage Tunnels, Optimize Tunnel, Tunnel Metrics & Traffic Analysis, Restart All and Health Check (All Tunnels). To see all statuses, run `tuntunnel status`. Auto Refresh is now CLI-only. Removing the menu entry does not cancel an existing timer; use `tuntunnel auto-refresh --off` to disable it.
+- **Manage Tunnels → select a tunnel:** Edit Tunnel, View Tunnel Info, Optimize Tunnel, Logs, Health Check, Status and Delete Tunnel. Switch to Best Transport appears for a compatible benchmark. Spoof IP management and Split-XHTTP sharing appear only for the corresponding transport.
+- **Edit Tunnel:** forwarded ports and protocol, tunnel port, transport, server IPs, pool, optional Proxy Protocol, Auto-Restart on eligible clients, Save & Apply Changes, Start, Stop and Restart. Direction is no longer an independent edit option. Service actions use saved settings, not pending edits.
+
+Monitoring follows the tunnel automatically. A manual stop also stops its monitor. On both hosts, open the updated manager to register older services. Traffic-only monitoring on legacy units cannot verify the path until probe mappings are installed.
 
 | Task | Menu / command |
 | --- | --- |
@@ -221,7 +235,7 @@ Removing a tunnel changes service and network configuration. Back up its configu
 
 Creation and benchmark show both server addresses separately from the GRE (or other overlay) IPs. **Optimize Tunnel** applies measured parameters for the current transport and direction when available; otherwise it offers a labeled preset without changing the pool. **Switch to Best Transport** requires a saved benchmark matching the ordered server IPs and the tunnel path. Rerun older overlay benchmarks without outer addresses. Coordinate transport changes on both hosts. Optimize each host separately; a temporary interruption is possible. New standalone private networks get a boot service.
 
-Use `tuntunnel edit NAME --restart-hours N` to schedule restarts on the dialing side only (0 disables, 1–168 hours). Enable the data-path watchdog on both hosts running matching versions. An active service alone does not prove traffic can pass.
+Use `tuntunnel edit NAME --restart-hours N` to schedule restarts on the dialing side only (0 disables, 1–168 hours). Use matching versions on both hosts. Select a tunnel for Logs, Health Check and Status. Start, stop and restart are under **Edit Tunnel**. An active service alone does not prove traffic can pass.
 
 ## Command-line reference
 

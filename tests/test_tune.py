@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark -> one-command setup: tune presets reach generated configs; top-4 commands parse back into `create`."""
+"""Benchmark -> one-command setup: tune presets reach generated configs; all commands parse back into `create`."""
 import shlex
 import tempfile
 from pathlib import Path
@@ -43,7 +43,7 @@ def test_setup_commands_parse():
                   ranking=['tt-tcpmux', 'reality-grpc', 'httpupgrade-tls', 'kcp-aes', 'xray-wss'],
                   results=[dict(profile='kcp-aes', speed_orientation='direct')])
     cmds = bench.setup_commands(report)
-    assert [p for p, _ in cmds] == report['ranking'][:4]
+    assert [p for p, _ in cmds] == report['ranking']
     for pid, cmd in cmds:
         argv = shlex.split(cmd)
         assert argv[:2] == ['tuntunnel', 'create']
@@ -90,7 +90,7 @@ def test_text_report_keep3_and_table():
     assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 121
     assert 'ONE-COMMAND SETUP' in tbl
     parsed = cli.parse_saved_setups(tbl)
-    assert len(parsed) == 1 and parsed[0][0] == 'tt-httpsmux' and parsed[0][1].tune == 'balance-speed'
+    assert [p for p, _, _ in parsed] == ['tt-httpsmux', 'gost-relay-h2'] and parsed[0][1].tune == 'balance-speed'
 
     with tempfile.TemporaryDirectory() as tmp:
         import json
@@ -138,20 +138,21 @@ def test_ranking_priorities():
 
     ahead('gaming', row(ping=10, cv=.2), row(ping=20, cv=.01))
     ahead('gaming', row(cv=.01), row(cv=.2))
-    ahead('ultra-speed', row(up=400, down=0, ping=None), row(up=250, down=240))
-    ahead('ultra-speed', row(up=400, down=100), row(up=400, down=50))
-    ahead('balance-speed', row(up=400, down=0, ping=50), row(up=300, down=300, ping=5))
-    ahead('balance-speed', row(up=10, down=450, ping=50), row(up=400, down=100, ping=5))
-    ahead('balance-speed', row(up=400, down=0, ping=10), row(up=400, ping=30))
+    for profile in ('ultra-speed', 'balance-speed'):
+        ahead(profile, row(up=5, down=101), row(up=900, down=100))
+        ahead(profile, row(up=5, down=1), dict(row(down=900), status='partial'))
+    ahead('balance-speed', dict(row(ping=50), stability_score=9), dict(row(ping=5), stability_score=7))
+    ahead('gaming', dict(row(ping=10), stability_score=1), dict(row(ping=11), stability_score=10))
+    ahead('gaming', dict(row(cv=.2), stability_score=9), dict(row(cv=.01), stability_score=7))
     split = dict(row(up=400, down=0), one_way='up', foreign_download=dict(status='ok', mbps=9999))
     assert bench.rank_key(split, 'ultra-speed') == bench.rank_key(row(up=400, down=0), 'ultra-speed')
     assert bench.download_label(split, '-') == '9999.00 AB'
     ahead('balance', row(cv=.01, ping=50), row(cv=.2, ping=10))
     ahead('balance', row(ping=10), row(ping=20))
     ahead('balance', row(cv=.2), row(cv=.01, stability=.5))
-    for profile in ('gaming', 'balance', 'balance-speed'):
+    for profile in ('gaming', 'balance'):
         assert not bench.rank_key(row(ping=None), profile)[0]
-    assert not bench.rank_key(dict(row(), gaming_udp_ok=False), 'gaming')[0]
+    ahead('gaming', row(ping=20), dict(row(ping=1), status='partial', gaming_udp_ok=False))
     assert not bench.rank_key(row(up=float('nan'), down=0), 'ultra-speed')[0]
 
 
