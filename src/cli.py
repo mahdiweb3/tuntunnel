@@ -42,7 +42,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.5.7.4'
+VERSION = '3.6.0.0'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -109,6 +109,8 @@ def _self_path():
     if '__file__' in globals():
         return Path(__file__).resolve()
     return SELF
+
+from extended import extended_profiles, extended_bundle
 
 PROFILES = {
     'tcp-tls': dict(engine='sing-box'),
@@ -204,6 +206,7 @@ PROFILES = {
     'tt-tun': dict(engine='tuntunnel-core', transport='tun', raw=True, direction='direct'),
     'tt-reverse-tun': dict(engine='tuntunnel-core', transport='tun', raw=True, direction='reverse'),
 }
+PROFILES.update((p['id'], p) for p in extended_profiles())
 # ponytail: give every bidirectional single-ID transport its own opposite-direction profile ID (e.g. tcp-stealth-direct, smux-tls-reverse).
 _CLI_ALT_PAIRS = {'faketcp-pck': 'bp-direct-faketcp', 'bp-direct-faketcp': 'faketcp-pck', 'kcp-aes': 'bp-direct-kcp', 'bp-direct-kcp': 'kcp-aes'}
 def _cli_rev(p):
@@ -374,6 +377,12 @@ def spoof_ports(d):
     return recv_port, local_wg_udp, remote_wg_port
 
 
+def needs_framing(d):
+    p = PROFILES[d['profile']]
+    return (not p.get('extended') and p['engine'] in ('gost','sing-box','xray','rathole','backpack')
+            and any(m['network'] != 'tcp' for m in d['maps']))
+
+
 def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', subnet='10.203.88.0/30', direction=None, adapter_port=None, link_id=None, vxlan_port=4789, proxy_protocol='off', spoof_ips=None, spoof_send='tcp', spoof_recv='udp', spoof_port=443, xhttp_path=None, download_address=None, download_tls_name=None, download_port=None, split_uplink=None):
     if profile not in PROFILES:
         raise ValueError('Unknown transport profile.')
@@ -401,7 +410,7 @@ def new_pair(name, profile, iran, abroad, tunnel_port, maps, carrier='none', sub
         vxlan_port=vxlan_port or 4789, pool=48, server_name='tunnel-extra.local', certificate='',
         proxy_protocol=proxy_protocol or 'off',
     )
-    if profile == 'gost-relay-tls' and any(m.get('network') in ('udp','both') for m in maps):
+    if needs_framing(data):
         data['framed_udp'] = True
     if engine == 'spoof':
         data['spoof_ips'] = parse_spoof_ips(spoof_ips or list(DEFAULT_SPOOF_IPS))
@@ -690,10 +699,13 @@ def cert_pin(path):
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(path).read_text())).hexdigest()
 
 
-def make_certificate(directory):
+def make_certificate(directory, pair=None):
+    san = 'DNS:tunnel-extra.local'
+    if pair and PROFILES[pair['profile']].get('transport','').startswith('naive-'):
+        san += ',IP:' + str(ipaddress.ip_address(addresses(pair)[direction_for(pair)=='direct']))
     run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-         '-nodes', '-days', '3650', '-subj', '/CN=tunnel-extra.local',
-         '-addext', 'subjectAltName=DNS:tunnel-extra.local',
+         '-nodes', '-days', '180' if ',IP:' in san else '3650', '-subj', '/CN=tunnel-extra.local',
+         '-addext', 'subjectAltName='+san,
          '-addext', 'basicConstraints=critical,CA:TRUE',
          '-keyout', str(directory / 'key.pem'), '-out', str(directory / 'cert.pem')])
     (directory / 'key.pem').chmod(0o600)
@@ -743,9 +755,13 @@ def watch_hosts(d):
 
 def watch_probe(d, timeout=8, exit_only=False):
     import ssl, http.client
-    nonce = secrets.token_bytes(16)
+    nonce = b'TT2' + secrets.token_bytes(13)
     msg = nonce + watch_mac(d, nonce, b'q')
     expected = watch_mac(d, nonce, b'r')
+    def verified(reply):
+        if secrets.compare_digest(reply,watch_mac(d,nonce,b'b')):
+            return None  # peer reached, backend listener missing
+        return secrets.compare_digest(reply,expected)
     local, peer = watch_hosts(d)
     try:
         if PROFILES[d['profile']]['engine'] == 'split-xhttp':
@@ -771,11 +787,11 @@ def watch_probe(d, timeout=8, exit_only=False):
                 sock.bind((local,0))
                 sock.connect((peer,watch_port(d,not l3_watch(d))))
                 sock.send(msg)
-                return secrets.compare_digest(sock.recv(33),expected)
+                return verified(sock.recv(33))
         with socket.create_connection((local,watch_port(d,True)),timeout=timeout) as sock:
             sock.sendall(msg)
             with sock.makefile('rb') as r:
-                return secrets.compare_digest(r.read(32),expected)
+                return verified(r.read(32))
     except (OSError,http.client.HTTPException):
         return False
 
@@ -815,7 +831,8 @@ def watch_serve(d, stop, seen):
                         msg = r.read(48)
                 if len(msg)!=48 or not secrets.compare_digest(msg[16:],watch_mac(d,msg[:16],b'q')):
                     continue
-                reply = watch_mac(d,msg[:16],b'r')
+                missing = msg.startswith(b'TT2') and watch_ports(d,False)
+                reply = watch_mac(d,msg[:16],b'b' if missing else b'r')
                 if conn is not None:
                     conn.sendall(reply)
                 elif addr is not None:
@@ -1345,6 +1362,22 @@ def config_bundle(d, role, directory):
     validate(d)
     p = PROFILES[d['profile']]
     engine = p['engine']
+    if p.get('extended'):
+        iran, abroad = addresses(d)
+        remote = iran if direction_for(d) == 'reverse' else abroad
+        bind = remote if d['carrier'] != 'none' or ipaddress.ip_address(remote).is_private else ('::' if ':' in remote else '0.0.0.0')
+        used = {d['port']} | {m[k] for m in d['maps'] for k in ('entry','target')}
+        ap = d['adapter_port']
+        if ap in used:
+            raise ValueError('Adapter port conflicts with a mapping.')
+        dest = next_free_port(ap, used)
+        cert = directory / 'cert.pem'
+        pem = d.get('certificate') or cert.read_text()
+        if role == 'client' and not cert.exists():
+            write(cert,pem)
+        maps = [dict(entry=endpoint(map_host(d,m,'entry_bind'),m['entry']), target=endpoint(map_host(d,m,'target'),m['target']),network=m['network']) for m in d['maps']]
+        return extended_bundle(dict(p,direction=direction_for(d)),role=='server',bind,remote,d['port'],ap,dest,maps,d['secret'],
+                               str(cert),str(directory/'key.pem'),pem,d['server_name'],d.get('tune'),d.get('proxy_protocol','off'))
     if engine == 'native':
         return []
     if engine == 'split-xhttp':
@@ -1474,18 +1507,25 @@ def config_bundle(d, role, directory):
         return config_bundle(inner_d, role, directory) + [
             dict(engine='tuntunnel-core', name='pp.json', config=dict(mode='pp', proxy_protocol=pp, maps=pp_maps))
         ]
-    # Native GOST drops empty datagrams. Old links keep native UDP on both ends.
-    if d['profile'] == 'gost-relay-tls' and d.get('framed_udp') and any(m['network'] != 'tcp' for m in d['maps']):
+    # Preserve empty and large datagrams. Old pairs retain native UDP.
+    if d.get('framed_udp') and needs_framing(d):
         used = {d['port']} | {m[k] for m in d['maps'] for k in ('entry', 'target')}
         ap = next_free_port(d['adapter_port'], used)
         cp = next_free_port(ap, used | {ap})
         inner = dict(d, entry_bind='127.0.0.1', target='127.0.0.1', maps=[dict(entry=ap, target=cp, network='tcp')])
+        direct_engine = engine in ('sing-box','xray')
+        if direct_engine and direction_for(d)=='reverse':
+            iran_ip,abroad_ip=addresses(d)
+            inner.update(direction='direct',carrier='none',iran_ip=abroad_ip,abroad_ip=iran_ip)
         maps = [dict(entry=endpoint(map_host(d, m, 'entry_bind'), m['entry']),
                      target=endpoint(map_host(d, m, 'target'), m['target']), network=m['network']) for m in d['maps']]
         iran = side_for(d, role) == 'iran'
         core = dict(mode='direct', connect=iran, maps=maps, token=base64.b64encode(hashlib.sha256(('udp:' + d['secret']).encode()).digest()).decode())
-        core['peer' if iran else 'listen'] = endpoint('127.0.0.1', ap if iran else cp)
-        return [dict(engine='gost', name=f'{role}.json', config=make_config(inner, role, directory)),
+        dial = role=='client' if direct_engine else iran
+        core.update(connect=dial,mode='direct' if dial==iran else 'reverse')
+        core['peer' if dial else 'listen'] = endpoint('127.0.0.1', ap if dial else cp)
+        suffix = 'toml' if engine=='rathole' else 'json'
+        return [dict(engine=engine, name=f'{role}.{suffix}', config=make_config(inner, role, directory)),
                 dict(engine='tuntunnel-core', name='core.json', config=core)]
     if not needs_adapter(d):
         suffix = 'toml' if engine in ('kariz', 'backhaul', 'rathole') else 'json'
@@ -1677,7 +1717,7 @@ def _link_action(d, role, up):
                      '-j', 'TCPMSS', '--clamp-mss-to-pmtu'], check=False)
 
 
-def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_split_xhttp=False, require_extra=False, require_cc=False, require_profile=False):
+def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_split_xhttp=False, require_extra=False, require_cc=False, require_profile=False, require_extended=False):
     """tuntunnel-core: local build first, else the checksummed asset of this tuntunnel release."""
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
     if not arch:
@@ -1685,11 +1725,11 @@ def core_binary(require_cdn=False, require_udp=False, require_pp=False, require_
     flags = [flag for required, flag in ((require_cdn, '-cdn-support'), (require_udp, '-udp-support'),
                                          (require_pp, '-proxy-protocol-support'),
                                          (require_split_xhttp, '-split-xhttp-support'), (require_split_xhttp, '-watch-support'),
-                                         (require_extra, '-extra-transports-support'), (require_cc, '-socket-cc-support'), (require_profile, '-profile-support')) if required]
+                                         (require_extended, '-extended-support'), (require_extra, '-extra-transports-support'), (require_cc, '-socket-cc-support'), (require_profile, '-profile-support')) if required]
     def supported(path):
         return path.is_file() and os.access(path, os.X_OK) and all(
             run([str(path), flag], check=False, timeout=5).returncode == 0 for flag in flags)
-    suffix = ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '') + ('-ext' if require_extra else '') + ('-cc' if require_cc else '') + ('-profile' if require_profile else '')
+    suffix = ('-extended' if require_extended else '') + ('-cdn' if require_cdn else '') + ('-udp' if require_udp else '') + ('-pp' if require_pp else '') + ('-split' if require_split_xhttp else '') + ('-ext' if require_extra else '') + ('-cc' if require_cc else '') + ('-profile' if require_profile else '')
     target = BIN / f'tuntunnel-core-{VERSION}{suffix}'
     for cand in (_self_path().with_name(f'tuntunnel-core-linux-{arch}'),
                  _self_path().parent / '.tools' / 'tuntunnel-core', target, QUICK_CORE,
@@ -1751,7 +1791,18 @@ def download_engine(engine, pin=None):
         raise RuntimeError('Unsupported CPU architecture.')
     repo, tag = RELEASES[engine]
     tag = pin or tag
-    target = BIN / f'{engine}-{tag}'
+    if engine=='gost' and not pin:
+        local = _self_path().parent / '.tools' / f'gost-tt-{arch}'
+        custom = BIN / f'gost-tt-{arch}'
+        if local.is_file() and local.resolve()!=custom.resolve():
+            BIN.mkdir(parents=True,exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=BIN) as tmp:
+                staged = Path(tmp)/custom.name
+                shutil.copy2(local,staged)
+                os.replace(staged,custom)
+        if custom.is_file():
+            return custom
+    target = BIN / (f'{engine}-{tag}-glibc' if engine=='sing-box' else f'{engine}-{tag}')
     if target.is_file() and os.access(target, os.X_OK):
         return target
     local_candidates = [
@@ -1759,6 +1810,10 @@ def download_engine(engine, pin=None):
         Path('/usr/local/bin') / engine,
     ]
     for cand in ([] if pin else local_candidates):
+        if engine=='sing-box' and cand.is_file():
+            info = run([cand,'version'],check=False).stdout
+            if not all(x in info for x in ('with_naive_outbound','CGO: enabled',tag.lstrip('v'))):
+                continue
         if cand.is_file() and os.access(cand, os.X_OK):
             BIN.mkdir(parents=True, exist_ok=True)
             shutil.copy2(cand, target)
@@ -1766,7 +1821,7 @@ def download_engine(engine, pin=None):
             return target
     version = tag.lstrip('v')
     if engine == 'sing-box':
-        asset, member = f'sing-box-{version}-linux-{arch}.tar.gz', f'sing-box-{version}-linux-{arch}/sing-box'
+        asset, member = f'sing-box-{version}-linux-{arch}-glibc.tar.gz', f'sing-box-{version}-linux-{arch}/sing-box'
     elif engine == 'xray':
         xarch = '64' if arch == 'amd64' else 'arm64-v8a'
         asset, member = f'Xray-linux-{xarch}.zip', 'xray'
@@ -1792,6 +1847,8 @@ def download_engine(engine, pin=None):
         pkg = temp_dir / asset
         with urllib.request.urlopen(f'{base}/{asset}', timeout=120) as resp:
             pkg.write_bytes(resp.read())
+        if engine=='sing-box' and tag=='v1.14.4' and hashlib.sha256(pkg.read_bytes()).hexdigest()!={'amd64': '231e57c18378f780a08de832844a1ca9716e17a7bcf82964b350844d243c03ac', 'arm64': '241cb4ccbf1a003235f8a969cc25d28cc74487df52721f6de28be7e37eae2ae9'}[arch]:
+            raise RuntimeError('sing-box checksum mismatch')
         for sums_name in (f'{asset}.sha256', 'checksums.txt', f'{asset}.dgst', 'SHA256SUMS'):
             try:
                 with urllib.request.urlopen(f'{base}/{sums_name}', timeout=30) as resp:
@@ -1939,6 +1996,7 @@ def stage_bundle(d, role, directory):
     for item in watch_bundle(d, role, directory):
         if item['engine'] == 'tuntunnel-core':
             binary = core_binary(require_cdn=bool(d.get('cdn')), require_cc=bool(item['config'].get('congestion')),
+                                 require_extended=item['config'].get('transport') in ('ssh-ws','masque-udp','masque-ip'),
                                  require_profile='keepalive' in item['config'] or item['config'].get('congestion') == 'cubic',
                                  require_udp=any(m.get('network') in ('udp', 'both') for m in item['config'].get('maps', [])),
                                  require_pp=item['config'].get('proxy_protocol', 'off') in ('v1', 'v2'),
@@ -1946,6 +2004,8 @@ def stage_bundle(d, role, directory):
                                  require_extra=item['config'].get('mode') == 'tun' or item['config'].get('transport') in ('httpmux', 'httpsmux', 'quantum', 'ipx-icmp'))
         else:
             binary = download_engine(item['engine'], pin=item.get('pin'))
+        if item['engine']=='gost' and PROFILES[d['profile']]['transport'] in ('wt','ohttps') and not Path(binary).name.startswith('gost-tt-'):
+            raise RuntimeError('WT/OHTTPS need the TunTunnel GOST build (scripts/build_extended.sh).')
         primary = primary or binary
         cfg = directory / item['name']
         write(cfg, json.dumps(item['config'], indent=2) if isinstance(item['config'], dict) else item['config'])
@@ -2093,8 +2153,8 @@ PrivateTmp=true
 """, 0o644)
 
 
-def watch_action(d, failures, retries, next_retry, now):
-    threshold = 3 if d['role']=='client' else 5
+def watch_action(d, failures, retries, next_retry, now, listener=False):
+    threshold = 3 if listener or d['role']=='client' else 5
     if failures < threshold or now < next_retry:
         return retries, next_retry
     unit = unit_name(d['name'])
@@ -2140,6 +2200,51 @@ def traffic_text(data):
     return f"{speed}{probe} | {data.get('analysis','waiting')} | missed {data.get('misses',0)} | retries {data.get('retries',0)}"
 
 
+def watch_ports(d, entry):
+    # Inspect local sockets without injecting test payloads into user services.
+    if entry and l3_watch(d):
+        return []
+    host = d['entry_bind' if entry else 'target']
+    if not entry and host not in ('127.0.0.1','::1','localhost','0.0.0.0','::'):
+        return []
+    try:
+        result = run(['ss','-H','-lntu'],check=False,timeout=3)
+    except (OSError,subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    allowed = {'*',host,'::' if ':' in host else '0.0.0.0'}
+    if ':' not in host:
+        allowed.add('::')
+    if host == 'localhost':
+        allowed.update(('127.0.0.1','::1','::'))
+    opened = set()
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts)>=5:
+            addr,_,port = parts[4].rpartition(':')
+            if addr.strip('[]') in allowed:
+                opened.add((parts[0],port))
+    return [f'{proto}:{port}' for m in d['maps'] for port in [str(m['entry' if entry else 'target'])]
+            for proto in ('tcp','udp') if m['network'] in (proto,'both') and (proto,port) not in opened]
+
+
+def watch_queue(d):
+    if d['carrier']=='none' or not tune(d):
+        return
+    target = policy(d).get('txqueuelen')
+    if not target:
+        return
+    dev = device(d)
+    try:
+        current = int((Path('/sys/class/net')/dev/'tx_queue_len').read_text())
+        if current < target:
+            run(['ip','link','set','dev',dev,'txqueuelen',str(target)],timeout=3)
+            print(f'{dev}: restored queue {current} to {target}',flush=True)
+    except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired):
+        print(f'{dev}: queue check unavailable',flush=True)
+
+
 def watch_run(d):
     import threading
     validate(d)
@@ -2154,6 +2259,7 @@ def watch_run(d):
     worker = None
     last = sample = baseline = None
     slow = healthy = 0
+    missing_counts = {}
     while True:
         state = unit_props(unit).get('ActiveState')
         if state == 'inactive':
@@ -2180,7 +2286,7 @@ def watch_run(d):
         elif split:
             ok = watch_probe(d,exit_only=True)
         else:
-            ok = seen.wait(35)
+            ok = seen.wait(45)
             seen.clear()
         now = time.monotonic()
         props = unit_props(unit)
@@ -2188,11 +2294,29 @@ def watch_run(d):
             continue
         sample = traffic_sample(d, props, sample, now)
         latency = round((now-started)*1000,1) if ok and (entry or split) else None
-        if ok:
+        missing = watch_ports(d,entry)
+        missing_counts = {key: missing_counts.get(key,0)+1 for key in missing or ()}
+        if ok is None or (not entry and missing):
+            healthy = failures = slow = 0
+            ok = False
+            label = 'backend unavailable; tunnel restart suppressed'
+        elif entry and missing:
+            healthy = slow = 0
+            ok = False
+            failures = max(missing_counts.values())
+            label = 'entry listener missing'
+            before = retries
+            if failures >= 3:
+                retries,next_retry = watch_action(d,failures,retries,next_retry,now,listener=True)
+            if retries > before:
+                label = 'listener recovery requested'
+        elif ok:
             failures = 0
             healthy += 1
             if healthy >= 3:
                 retries = next_retry = 0
+                if healthy % 3 == 0:
+                    watch_queue(d)
             if latency is not None:
                 if baseline is not None and latency > max(150, baseline*3):
                     slow += 1
@@ -2200,7 +2324,7 @@ def watch_run(d):
                     slow = 0
                 baseline = latency if baseline is None else baseline*.9 + latency*.1
             label = 'high latency' if slow >= 3 else 'verified'
-            if sample['rx'] == sample['tx'] == 0:
+            if slow < 3 and sample['rx'] == sample['tx'] == 0:
                 label = 'idle, verified'
         else:
             healthy = slow = 0
@@ -2215,14 +2339,19 @@ def watch_run(d):
                 label = 'reconnect requested'
             elif now < next_retry:
                 label = 'awaiting recovery'
+        if missing:
+            label += ': ' + ', '.join(missing)
+        elif missing is None:
+            label += '; listener check unavailable'
         if label != last:
             print(f'{unit}: {label}',flush=True)
             last = label
         write(path,json.dumps(dict(checked=int(time.time()),ok=ok,misses=failures,retries=retries,
-                                   traffic=sample,analysis=label,probe_ms=latency,
+                                   traffic=sample,analysis=label,probe_ms=latency,missing_ports=missing,
                                    scope='exit listener' if split and not entry else 'tunnel path')))
         if entry or split:
-            time.sleep(25)
+            interval = 10 if failures or slow >= 3 else 35
+            time.sleep(max(1, interval - (time.monotonic()-started)))
 
 
 def check_entry_ports(d, role):
@@ -2590,7 +2719,7 @@ def create(args):
         args.profile = args.mode
     if not getattr(args, 'profile', None):
         raise ValueError('--profile (or --mode) is required.')
-    eng = CREATE_PROFILES[args.profile]['engine']
+    eng = PROFILES[args.profile]['engine']
     direction = getattr(args, 'direction', None)
     eff_dir = direction or profile_direction(args.profile)
     net = 'tcp' if (eng == 'split-xhttp' or (eng == 'backhaul' and eff_dir != 'direct')) else args.network
@@ -2631,11 +2760,14 @@ def create(args):
     with tempfile.TemporaryDirectory(prefix='te-stage-') as temp:
         staged = Path(temp) / data['name']
         staged.mkdir(mode=0o700)
-        make_certificate(staged)
+        make_certificate(staged,data)
         data['certificate'] = (staged / 'cert.pem').read_text()
         data['key'] = (staged / 'key.pem').read_text()
         write(staged / 'pair.json', json.dumps(dict(data, role=role), indent=2))
         install(data, role, staged, stage_bundle(data, role, staged))
+    if getattr(args,'paired',False):
+        show(data, role, include_link=False)
+        return setup_link(data)
     show(data, role)
 
 
@@ -2656,7 +2788,7 @@ def join(args):
                 write(staged / 'key.pem', data['key'])
                 write(staged / 'cert.pem', data['certificate'])
             else:
-                make_certificate(staged)
+                make_certificate(staged,data)
                 data['certificate'] = (staged / 'cert.pem').read_text()
                 data['key'] = (staged / 'key.pem').read_text()
         else:
@@ -2745,7 +2877,7 @@ def compact_transport(key):
                'kariz':'KZ', 'hysteria2':'Hy2', 'reality':'Re', 'vless':'VL', 'shadowtls':'ST',
                'httpupgrade':'Up', 'faketcp':'FT', 'pango':'P', 'xhttp':'XH', 'native':'N',
                'httpsmux':'HSM', 'httpmux':'HM', 'wssmux':'WSM', 'quantum':'Q', 'tcpmux':'TM',
-               'mkcp':'MK', 'chacha':'Cha', 'stealth':'St', 'tcpraw':'Raw', 'split':'Split', 'yamux':'Ya', 'h2mux':'H2M', 'xray':'XR', 'tt':'TT'}
+               'masque':'MQ', 'mkcp':'MK', 'chacha':'Cha', 'stealth':'St', 'tcpraw':'Raw', 'split':'Split', 'yamux':'Ya', 'h2mux':'H2M', 'xray':'XR', 'tt':'TT'}
     return ''.join(aliases.get(part, part) for part in key.split('-'))
 
 
@@ -2924,7 +3056,8 @@ def saved_benchmarks(limit=3, directory=None):
 
 def _run_benchmark_engine():
     src = zlib.decompress(base64.b64decode(BENCH_ZLIB_B64)).decode()
-    ns = {'__name__': '__bench__', '__file__': str(SELF), 'input': menu_input}
+    ns = {'__name__': '__bench__', '__file__': str(SELF), 'input': menu_input,
+          'select_transport': select_transport, 'apply_transport': apply_transport}
     exec(compile(src, 'tunnel_bench.py', 'exec'), ns)
     old_argv, old_subprocess = sys.argv[:], os.environ.get('TE_SUBPROCESS')
     os.environ['TE_SUBPROCESS'] = '1'
@@ -2964,7 +3097,7 @@ def parse_saved_setups(text):
     return out
 
 
-def configure_from_benchmark(text):
+def configure_from_benchmark(text, paired=False):
     """Use the displayed row number, including partial results and legacy Tested entries."""
     setups = parse_saved_setups(text)
     table = re.findall(r'^│\s*([0-9]+)\s*│\s*([^│]+?)\s*│', text, re.M)
@@ -2974,6 +3107,8 @@ def configure_from_benchmark(text):
         by_profile = {pid: (pid, ns, cmd) for pid, ns, cmd in setups}
         setups = [by_profile.get(pid) for _, pid in table]
     if not any(setups):
+        if paired:
+            return
         try:
             menu_input('[0] Back to Benchmark Menu (Enter): ')
         except (EOFError, KeyboardInterrupt):
@@ -2987,20 +3122,12 @@ def configure_from_benchmark(text):
     if (iran in ips) == (abroad in ips):
         raise ValueError('Cannot identify local benchmark endpoint. Check the selected IPs on both hosts.')
     if abroad in ips:
-        print(f'Foreign host {abroad} | Iran: {iran}')
-        try:
-            code = menu_input('Select a row on Iran, then paste its setup link here | [0] Back: ').strip()
-        except EOFError:
-            return
-        if code.lower() in ('', '0', 'b', 'back'):
-            return
-        data = decode_code(code)
-        if (valid_ip(data['iran_ip']), valid_ip(data['abroad_ip'])) != (iran, abroad):
-            raise ValueError('Setup link does not match this benchmark pair.')
-        join(argparse.Namespace(code=code, side='abroad', role='auto', name=None, dry_run=False, yes=False))
+        print('Enter the transport number on the Iran server to establish the tunnel.')
         return
     while True:
         try:
+            if paired:
+                print(f'Install on both servers | tunnel 30443 | mappings {pair.maps}')
             pick = menu_input(f'Quick Setup | Transport # [1-{len(setups)}] | [0] Back: ').strip()
         except (KeyboardInterrupt, EOFError):
             return
@@ -3015,48 +3142,64 @@ def configure_from_benchmark(text):
     pid, ns, _ = setups[int(pick) - 1]
     print(f'#{pick} {pid} | {ns.direction or profile_direction(pid)} | {ns.tune} | pool {ns.pool}')
     default_name = re.sub(r'[^a-z0-9-]+', '-', pid.lower()).strip('-')[:18] or 'tunnel'
-    try:
-        ns.name = prompt('Tunnel name', default_name, validator=name_ok)
-        ns.tunnel_port = port(prompt('Tunnel port', str(ns.tunnel_port or 30443), validator=lambda v: port(v, 'Tunnel port')), 'Tunnel port')
-        ns.maps = prompt('Port mappings (entry=target, comma-separated)', ns.maps or '443=443',
-                         validator=lambda v: v if parse_maps(v, ns.network or 'both') else v)
-        if PROFILES[pid]['engine'] != 'native':
-            ns.restart_hours = prompt('Auto-restart every N hours on dialing side (0 = off, 1-168)', '0',
-                                      validator=restart_interval, zero_is_value=True)
-    except Back:
-        return
+    if paired:
+        ns.name = default_name
+        ns.restart_hours = 0
+    else:
+        try:
+            ns.name = prompt('Tunnel name', default_name, validator=name_ok)
+            ns.tunnel_port = port(prompt('Tunnel port', str(ns.tunnel_port or 30443), validator=lambda v: port(v, 'Tunnel port')), 'Tunnel port')
+            ns.maps = prompt('Port mappings (entry=target, comma-separated)', ns.maps or '443=443',
+                             validator=lambda v: v if parse_maps(v, ns.network or 'both') else v)
+            if PROFILES[pid]['engine'] != 'native':
+                ns.restart_hours = prompt('Auto-restart every N hours on dialing side (0 = off, 1-168)', '0',
+                                          validator=restart_interval, zero_is_value=True)
+        except Back:
+            return
     ns.side = 'iran'
-    ns.yes = False
-    create(ns)
+    ns.yes = not (ROOT/'tunnels'/ns.name).exists()
+    if paired and (not ns.yes or (UNITS/unit_name(ns.name)).exists()):
+        raise ValueError('Tunnel name already in use. Choose a new name.')
+    ns.paired = paired
+    return create(ns)
+
+
+def quick_core():
+    global QUICK_CORE
+    core = Path(os.environ['TT_QUICK_DIR']) / 'core'
+    if core.is_file() and hashlib.sha256(core.read_bytes()).hexdigest() in QUICK_PINS:
+        core.chmod(0o700)
+        QUICK_CORE = core
+
+
+def select_transport(text):
+    quick_core()
+    return configure_from_benchmark(text, paired=True)
+
+
+def apply_transport(code, report):
+    data = decode_code(code)
+    if (data['iran_ip'], data['abroad_ip']) != (report['a']['chosen']['ip'],report['b']['chosen']['ip']):
+        raise ValueError('Setup endpoints differ from benchmark.')
+    if data['profile'] not in report['ranking'] or (ROOT/'tunnels'/data['name']).exists() or (UNITS/unit_name(data['name'])).exists():
+        raise ValueError('Unmeasured profile or tunnel name already in use.')
+    quick_core()
+    join(argparse.Namespace(code=code, side='abroad', role='auto', name=None, dry_run=False, yes=True))
 
 
 def run_benchmark_setup():
     global QUICK_CORE
-    before = {p.name: p.stat().st_mtime_ns for p, _ in saved_benchmarks()}
     with tempfile.TemporaryDirectory(prefix='tt-quick-') as cache:
         previous = os.environ.get('TT_QUICK_DIR')
         os.environ['TT_QUICK_DIR'] = cache
         try:
             _run_benchmark_engine()
         finally:
+            QUICK_CORE = None
             if previous is None:
                 os.environ.pop('TT_QUICK_DIR', None)
             else:
                 os.environ['TT_QUICK_DIR'] = previous
-        after = saved_benchmarks()
-        if not after:
-            return
-        path = after[0][0]
-        if before.get(path.name) == path.stat().st_mtime_ns:
-            return
-        core = Path(cache) / 'core'
-        if core.is_file() and hashlib.sha256(core.read_bytes()).hexdigest() in QUICK_PINS:
-            core.chmod(0o700)
-            QUICK_CORE = core
-        try:
-            configure_from_benchmark(path.read_text(encoding='utf-8', errors='replace'))
-        finally:
-            QUICK_CORE = None
 
 
 def find_best_tunnel_wizard():
@@ -3453,17 +3596,7 @@ def configure_tunnel_wizard():
                         continue
                     state['carrier'] = 'wg'
                 else:
-                    carrier = choose(f"Private Overlay Carrier ({state['iran_ip']} <-> {state['abroad_ip']})", [
-                        ('none', 'None (Direct over server IPs)'),
-                        ('gre', 'GRE Private Network'),
-                        ('gretap', 'GRETAP Ethernet Network'),
-                        ('vxlan', 'VXLAN Private Network'),
-                        ('ipip', 'IPIP Private Network'),
-                    ], default=state.get('carrier', 'none'))
-                    if carrier != 'none' and (':' in state['iran_ip'] or ':' in state['abroad_ip']):
-                        print(f'  {C_RED}Overlay carriers require IPv4 server addresses.{C_RST}')
-                        continue
-                    state['carrier'] = carrier
+                    state['carrier'] = 'none'
                 step = 10
             elif step == 10:
                 profile = PROFILES[state['profile']]
@@ -3514,15 +3647,6 @@ def configure_tunnel_wizard():
                     spoof_port = prompt('Spoofed source port', state.get('spoof_port', '443'), validator=port)
                     subnet = prompt('WireGuard private /30 subnet', subnet, validator=valid_subnet)
                     state.update(subnet=subnet, spoof_send=spoof_send, spoof_recv=spoof_recv, spoof_port=spoof_port)
-                elif state['carrier'] != 'none':
-                    subnet = prompt('Private /30 subnet', subnet, validator=valid_subnet)
-                    state['subnet'] = subnet
-                    if state['carrier'] != 'ipip':
-                        link_id = prompt('GRE key / VXLAN VNI', link_id, validator=valid_link_id)
-                        state['link_id'] = link_id
-                    if state['carrier'] == 'vxlan':
-                        vxlan_port = prompt('VXLAN UDP port', vxlan_port, validator=port)
-                        state['vxlan_port'] = vxlan_port
                 cdn = None
                 if state['carrier'] == 'none' and profile['engine'] == 'tuntunnel-core' and profile['transport'] in CORE_WS:
                     if prompt('Use a WebSocket CDN? [y/N]', 'y' if state.get('cdn') else 'n').lower() in ('y', 'yes'):
@@ -3564,11 +3688,11 @@ def configure_tunnel_wizard():
                     spoof_send=spoof_send, spoof_recv=spoof_recv, spoof_port=spoof_port,
                     xhttp_path=xhttp_path, download_address=download_address,
                     download_tls_name=download_tls_name, download_port=download_port, split_uplink=split_uplink,
-                    side=state['side'], role='auto', dry_run=False, yes=False
+                    side=state['side'], role='auto', dry_run=False, yes=not (ROOT/'tunnels'/state['name']).exists()
                 ))
                 return
         except Back:
-            step = {1: 0, 4: 0 if state.get('mode') == 'join' else 2}.get(step, step - 1)
+            step = {1: 0, 4: 0 if state.get('mode') == 'join' else 2, 10: 8}.get(step, step - 1)
 
 
 # Private networks are standalone interfaces, not port-forwarding profiles.
@@ -4630,7 +4754,7 @@ def edit_tunnel(name, args=None):
     d['role'] = role
     if d['profile'] != previous_profile:
         d.pop('framed_udp', None)
-        if d['profile'] == 'gost-relay-tls' and any(m['network'] != 'tcp' for m in d['maps']):
+        if needs_framing(d):
             d['framed_udp'] = True
     if not bbr_eligible(d):
         d.pop('local_bbr3', None)
@@ -4642,11 +4766,15 @@ def edit_tunnel(name, args=None):
     with tempfile.TemporaryDirectory(prefix='te-edit-') as tmp:
         staged = Path(tmp) / 'staged'
         staged.mkdir(mode=0o700)
-        if (folder / 'cert.pem').exists() and (folder / 'key.pem').exists():
+        naive_change = d['profile'] != previous_profile and d['profile'].startswith('naive-')
+        if not naive_change and (folder / 'cert.pem').exists() and (folder / 'key.pem').exists():
             shutil.copy2(folder / 'cert.pem', staged / 'cert.pem')
             shutil.copy2(folder / 'key.pem', staged / 'key.pem')
         else:
-            make_certificate(staged)
+            if d['profile'].startswith('naive-'):
+                make_certificate(staged,d)
+            else:
+                make_certificate(staged)
             d['certificate'] = (staged / 'cert.pem').read_text()
         if (staged / 'key.pem').exists():
             d['key'] = (staged / 'key.pem').read_text()
@@ -5355,6 +5483,58 @@ def wizard():
             print(f'  {C_RED}Error: {exc}{C_RST}')
 
 
+def remove_tunnel(name):
+    root_required()
+    folder = ROOT / 'tunnels' / name
+    if folder.is_symlink():
+        raise ValueError('Invalid tunnel directory.')
+    d = load(name) if (folder / 'pair.json').exists() else None
+    if d is not None and d.get('name') != name:
+        raise ValueError('Tunnel name mismatch.')
+    units = [watch_unit(name), unit_name(name,adapter=True), unit_name(name), unit_name(name,link=True)]
+    # Legacy link/adapter names can also be independent tunnel names.
+    for prefix in ('adapter-', 'link-'):
+        if (ROOT / 'tunnels' / (prefix+name)).exists():
+            units.remove(unit_name(prefix+name))
+        if name.startswith(prefix) and (ROOT / 'tunnels' / name[len(prefix):]).exists():
+            raise ValueError('Ambiguous tunnel unit name.')
+    if name=='refresh' or (name.startswith('net-') and (ROOT/'networks'/(name[4:]+'.json')).exists()):
+        raise ValueError('Reserved systemd unit name.')
+    def loaded():
+        rows = run(['systemctl','list-units','--all','--plain','--no-legend','--no-pager',*units]).stdout
+        return {row[0]:row[2] for line in rows.splitlines() if len(row:=line.split())>=3 and row[0] in units}
+    states = loaded()
+    for u in units:
+        path = UNITS / u
+        if path.is_file() or states.get(u) not in (None,'inactive','failed'):
+            run(['systemctl','stop',u])
+        if path.is_file() and u != watch_unit(name):
+            run(['systemctl','disable',u])
+        if states.get(u)=='failed':
+            run(['systemctl','reset-failed',u],check=False)
+    if d and d['carrier'] != 'none':
+        link_action(d, d.get('role','server'), up=False)
+    for u in units:
+        for suffix in ('wants','requires','upholds'):
+            for link in UNITS.glob(f'*.{suffix}/{u}'):
+                if link.is_symlink():
+                    link.unlink()
+        drop = UNITS / (u + '.d')
+        if drop.is_symlink():
+            drop.unlink()
+        elif drop.is_dir():
+            shutil.rmtree(drop)
+        (UNITS / u).unlink(missing_ok=True)
+    run(['systemctl','daemon-reload'])
+    remaining = [u for u,state in loaded().items() if state!='inactive']
+    if remaining:
+        raise RuntimeError('Tunnel units still present: '+', '.join(remaining))
+    if folder.exists():
+        shutil.rmtree(folder)
+    (ROOT/'backups'/'pre-monitor'/unit_name(name)).unlink(missing_ok=True)
+    print(f'Tunnel {name} removed.')
+
+
 def manage(action, name=None):
     if action == 'list':
         status_table(probe=False)
@@ -5371,6 +5551,8 @@ def manage(action, name=None):
     if action == 'restart-all':
         restart_all()
         return
+    if action == 'remove':
+        return remove_tunnel(name_ok(name))
     d = load(name)
     if action == 'watch-run':
         root_required()
@@ -5411,26 +5593,6 @@ def manage(action, name=None):
             status_table(d['name'])
         else:
             print(f"Tunnel {d['name']} stopped.")
-    elif action == 'remove':
-        root_required()
-        backup = ROOT / 'backups' / (d['name'] + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        copy_tunnel(ROOT / 'tunnels' / d['name'], backup)
-        units = [u for u in (watch_unit(name), unit_name(name, adapter=True), unit_name(name), unit_name(name, link=True)) if (UNITS / u).exists()]
-        for u in units:
-            shutil.copy2(UNITS / u, backup / u)
-        for u in units:
-            run(['systemctl', 'disable', '--now', u])
-        for u in units:
-            drop = UNITS / (u + '.d')
-            if drop.is_dir():
-                shutil.move(str(drop), str(backup / drop.name))
-            (UNITS / u).unlink()
-        if d['carrier'] != 'none':
-            link_action(d, d.get('role', 'server'), up=False)
-        shutil.rmtree(ROOT / 'tunnels' / d['name'])
-        run(['systemctl', 'daemon-reload'])
-        print(f"Tunnel {d['name']} removed. Backup retained: {backup}")
 
 
 def parser():
@@ -5440,8 +5602,8 @@ def parser():
     sub.add_parser('uninstall', help='Back up and uninstall TunTunnel on this host')
     c = sub.add_parser('create', help='Create tunnel pair and connection code')
     c.add_argument('--name', default='main')
-    c.add_argument('--profile', choices=list(CREATE_PROFILES))
-    c.add_argument('--mode', choices=list(CREATE_PROFILES), help='Alias for --profile (e.g. --mode split-xhttp)')
+    c.add_argument('--profile', choices=list(PROFILES))
+    c.add_argument('--mode', choices=list(PROFILES), help='Alias for --profile (e.g. --mode split-xhttp)')
     c.add_argument('--direction', default=None, choices=['direct', 'reverse'])
     c.add_argument('--side', default='iran', choices=['iran', 'abroad'])
     c.add_argument('--role', default='auto', choices=['auto', 'server', 'client'])

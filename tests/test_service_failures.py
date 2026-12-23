@@ -33,8 +33,26 @@ with tempfile.TemporaryDirectory() as tmp, patch.object(cli, 'ROOT', Path(tmp)),
     drop = unit.with_name(unit.name + '.d') / 'guard.conf'
     cli.write(drop, '[Service]')
     cli.write(pair, json.dumps(dict(name='qa', carrier='none')))
-    with patch.object(cli, 'run'):
-        cli.manage('remove', 'qa')
-    assert not folder.exists() and not unit.exists() and not drop.exists()
-    assert any((p / drop.parent.name / drop.name).exists() for p in (cli.ROOT / 'backups').iterdir())
+    watch = cli.watch_unit('qa')
+    stale = cli.UNITS / 'multi-user.target.wants' / watch
+    stale.parent.mkdir()
+    stale.symlink_to(cli.UNITS/watch)
+    config = cli.UNITS / (watch+'.d') / 'extra.conf'
+    cli.write(config,'[Service]')
+    other = cli.UNITS / cli.watch_unit('qa2')
+    other.touch()
+    active = {watch,unit.name}
+    def system(argv,**kwargs):
+        if argv[1]=='stop': active.discard(argv[2])
+        if argv[1]=='list-units': return SimpleNamespace(stdout=''.join(u+' loaded active running test\n' for u in active))
+        return SimpleNamespace(returncode=0,stdout='')
+    with patch.object(cli,'run',side_effect=system):
+        cli.manage('remove','qa')
+        assert not active and not stale.is_symlink() and not config.exists()
+        assert not folder.exists() and not unit.exists() and not drop.exists() and other.exists()
+        assert not list(cli.ROOT.glob('backups/qa-*'))
+        (cli.UNITS/watch).touch()
+        active.add(watch)
+        cli.manage('remove','qa')
+        assert not active and not (cli.UNITS/watch).exists() and other.exists()
 print('PASS: timeouts, failure rollback, removal guard, invalid input')

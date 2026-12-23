@@ -2,7 +2,7 @@
 
 [English](README.md) | [فارسی](README.fa.md)
 
-**Version `3.5.7.4`** · Check after installation: `tuntunnel --version`
+**Version `3.6.0.0`** · Check after installation: `tuntunnel --version`
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -10,9 +10,9 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 
 *Main menu captured from the script. Host-specific details were redacted.*
 
-**3.5.7.4**
+**3.6.0.0**
 
-**Quick Setup:** Enter any numbered row in the final benchmark table on the Iran server. The first four are highlights, not a selection limit. For example, enter `5` for the fifth row, review its transport and direction, set the tunnel name, ports and restart interval, then confirm. Paste the private setup link on the foreign server. `0` returns without creating a tunnel. If an older report lacks setup data for that row, run a new benchmark.
+**Quick Setup:** Use version 3.6.0.0 on both hosts. After a live paired benchmark, choose a row on Iran to install on both hosts over the existing TLS session. No link paste. `0` cancels. Review mappings before choosing. Saved reports are offline and still require manual link transfer.
 
 **Ranking:** `OK` rows come before `Partial`. Ultra Speed favors download. Balance Speed uses download, then stability. Gaming uses the lowest p95 ping, then stability. Balance keeps its previous scoring. A partial measurement does not confirm both directions.
 
@@ -23,7 +23,7 @@ The watchdog checks the path and tracks service RX/TX where supported. Monitorin
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.5.7.4)](#supported-protocols--transports-v3574)
+- [Supported Protocols & Transports (v3.6.0.0)](#supported-protocols--transports-v3600)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -46,7 +46,7 @@ Enter `00` at any menu prompt to return directly to the main menu. `0` goes back
 
 ### Install or verify this release
 
-To select this release, open **Update TunTunnel**, choose **Manual version**, and enter `v3.5.7.4`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
+To select this release, open **Update TunTunnel**, choose **Manual version**, and enter `v3.6.0.0`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
 
 The release ZIP contains the launcher and source. `tuntunnel-linux-amd64` is the CLI, while `tuntunnel-core-linux-amd64` and `tuntunnel-core-linux-arm64` are transport engines, not replacements for the CLI. Check downloaded files against `SHA256SUMS` before running them.
 
@@ -154,16 +154,18 @@ Review downloaded scripts before running them as root. Only use a repository and
 2. Choose **Install / Configure Tunnel** and select the server location.
 3. Choose direct or reverse direction and a transport profile.
 4. Enter the tunnel name. Select the Iran network by number or enter its IP manually. Enter the corresponding foreign IP, the tunnel port, protocol (`tcp`, `both`, or `udp` where supported), and mappings such as `443=443`.
-5. Choose no private carrier, or configure GRE, GRETAP, VXLAN, or IPIP and the requested network settings. Optionally enable WebSocket CDN (`wss://host/path`) on native WS profiles or Proxy Protocol (`off`, `v2`, `v1`) to forward real client IPs to the backend.
-6. Set **Auto-Restart** at the last step, then review and confirm the configuration. Only the Iran server generates a setup link. Keep it private.
+5. The wizard uses the two selected IP addresses without an extra overlay prompt. Create private networks separately if needed.
+6. Set **Auto-Restart**. For manual creation, transfer the private setup link from Iran to the foreign host.
 7. On the foreign server, apply the setup link from **Install / Configure Tunnel** or with `tuntunnel link apply`.
 8. Open **Tunnel Management** on each server and check status and health. Test the mapped service end to end.
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.5.7.4)
+## Supported Protocols & Transports (v3.6.0.0)
 
-Choose from **121 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
+Choose from **163 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
+
+Extended profiles (both directions): GOST `wt h3 h3-masque ssh phts h2c mtcp mtls mws mwss ohttp ohttps otls utls`, plus `anytls snell naive-h2 naive-h3 ssh-ws masque-udp masque-ip`. WT and OHTTPS require the patched GOST build (`sh scripts/build_extended.sh` on both hosts from the source tree). Naive requires a glibc sing-box build with Naive outbound. For UDP framing, recreate the pair with matching versions on both ends.
 
 TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran) setups. Reverse-only engines (Rathole, BackPack) run in Direct mode via the supervised `tuntunnel-core` bridge.
 
@@ -195,7 +197,7 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 
 1. Open **Find Best Tunnel Method** to view previous results or start a new benchmark. Choose **Iran Server** on the Iran host.
 2. Leave the pairing listener running and copy its one-use key.
-3. On **Foreign Server**, enter the Iran server IP/Domain and key. Review engine installation requests before approving.
+3. Enter the Iran IP/domain and the one-use key on the foreign server. Missing benchmark tools are staged automatically.
 4. Choose **Select Speed Profile** and concurrency (default 25, maximum 64, `--concurrency`). Select the foreign network by number or IP. TunTunnel matches the Iran route and checks both directions. Pairing fallback remains automatic; it does not select the test network.
 5. Compare measured throughput and latency in both directions. Keep firewall and provider limitations in mind; unsupported or unavailable engines may be skipped.
 
@@ -205,9 +207,9 @@ Use repeatable `--pair-via TYPE=HOST:PORT` (or the Foreign menu) to supply **alr
 
 Every selected transport has `stability_score` in JSON and a `STABILITY` column in the final display and saved text. Scores from 0 to 10 combine transfer completion, echo success and throughput consistency in this run. Failed tests score 0; unsupported or skipped tests have no score (`null` / `-`). The score is not an uptime estimate and does not change objective ranking.
 
-The benchmark attempts to remove engines it installed for the test while preserving existing installations. Cleanup can fail after abrupt termination, power loss, or loss of remote connectivity: inspect both servers if interrupted. Other prerequisite packages may be installed through the system package manager and may persist.
+If benchmark binaries are available, the foreign console offers to remove them from both benchmark caches. Existing system installations are not removed.
 
-The latest three benchmark text reports live in `/root/tuntunnel/`. From **Find Best Tunnel Method**, choose **Run New Benchmark** or open a saved result. The full catalog is printed before testing. The connection and speed progress views omit profiles that fail their connection check. Only measured results appear in the final table. JSON retains failures. The top four show throughput, p95 and stability beneath each name. On Iran, enter any final table row number, including partial results. Confirm the settings and paste the resulting link on the foreign host. Use 0 to go back.
+The last three reports are in `~/tuntunnel/`. Live rows refill as failed transports drop out. Additional tables and the complete ranked results follow.
 
 OK rows precede partial rows. Within each group, **Gaming** ranks by lowest p95 RTT, then highest stability score; **Ultra speed** by highest download; **Balance speed** by highest download, then highest stability score; **Balance**: highest completion rate and lowest throughput variation, then lowest p95 RTT. RTT under load is preferred when available. A one-way result can rank in speed profiles. Split-XHTTP download (`AB`) measures HTTPS throughput locally at the foreign exit, without Iran. It does not count as inter-host download and does not affect ranking.
 

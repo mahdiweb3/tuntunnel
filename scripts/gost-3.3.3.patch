@@ -1,0 +1,108 @@
+--- a/dialer/http3/wt/dialer.go
++++ b/dialer/http3/wt/dialer.go
+@@ -97,7 +97,7 @@
+ 
+ 					return quic.DialEarly(ctx, udpConn.(net.PacketConn), udpAddr, tlsCfg, cfg)
+ 				},
+-				QUICConfig: &quic.Config{
++				QUICConfig: &quic.Config{EnableStreamResetPartialDelivery: true,
+ 					KeepAlivePeriod:      d.md.keepAlivePeriod,
+ 					HandshakeIdleTimeout: d.md.handshakeTimeout,
+ 					MaxIdleTimeout:       d.md.maxIdleTimeout,
+--- a/listener/http3/wt/listener.go
++++ b/listener/http3/wt/listener.go
+@@ -91,7 +91,7 @@
+ 	mux := http.NewServeMux()
+ 	mux.Handle(l.md.path, http.HandlerFunc(l.upgrade))
+ 
+-	quicCfg := &quic.Config{
++	quicCfg := &quic.Config{EnableStreamResetPartialDelivery: true,
+ 		KeepAlivePeriod:      l.md.keepAlivePeriod,
+ 		HandshakeIdleTimeout: l.md.handshakeTimeout,
+ 		MaxIdleTimeout:       l.md.maxIdleTimeout,
+--- a/dialer/obfs/http/dialer.go
++++ b/dialer/obfs/http/dialer.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"crypto/tls"
++	"errors"
+ 	"net"
+ 
+ 	"github.com/go-gost/core/dialer"
+@@ -13,10 +14,11 @@
+ 
+ func init() {
+ 	registry.DialerRegistry().Register("ohttp", NewDialer)
+-	registry.DialerRegistry().Register("ohttps", NewDialer)
++	registry.DialerRegistry().Register("ohttps", NewTLSDialer)
+ }
+ 
+ type obfsHTTPDialer struct {
++	config     *tls.Config
+ 	tlsEnabled bool
+ 	md         metadata
+ 	logger     logger.Logger
+@@ -40,8 +42,8 @@
+ 	}
+ 
+ 	return &obfsHTTPDialer{
+-		tlsEnabled: true,
+-		logger:     options.Logger,
++		tlsEnabled: true, config: options.TLSConfig,
++		logger: options.Logger,
+ 	}
+ }
+ 
+@@ -75,9 +77,11 @@
+ 	}
+ 
+ 	if d.tlsEnabled {
+-		conn = tls.Client(conn, &tls.Config{
+-			ServerName: host,
+-		})
++		if d.config == nil || d.config.InsecureSkipVerify {
++			conn.Close()
++			return nil, errors.New("verified TLS required")
++		}
++		conn = tls.Client(conn, d.config)
+ 	}
+ 
+ 	return &obfsHTTPConn{
+--- a/listener/obfs/http/listener.go
++++ b/listener/obfs/http/listener.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"crypto/tls"
+ 	"net"
+ 	"time"
+ 
+@@ -21,10 +22,16 @@
+ 
+ func init() {
+ 	registry.ListenerRegistry().Register("ohttp", NewListener)
++	registry.ListenerRegistry().Register("ohttps", func(opts ...listener.Option) listener.Listener {
++		l := NewListener(opts...).(*obfsListener)
++		l.secure = true
++		return l
++	})
+ }
+ 
+ type obfsListener struct {
+ 	net.Listener
++	secure  bool
+ 	logger  logger.Logger
+ 	md      metadata
+ 	options listener.Options
+@@ -68,6 +75,9 @@
+ 	ln = limiter_wrapper.WrapListener(l.options.Service, ln, l.options.TrafficLimiter)
+ 	ln = climiter.WrapListener(l.options.ConnLimiter, ln)
+ 
++	if l.secure {
++		ln = tls.NewListener(ln, l.options.TLSConfig)
++	}
+ 	l.Listener = ln
+ 	return
+ }

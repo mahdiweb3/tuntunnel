@@ -87,7 +87,7 @@ def test_text_report_keep3_and_table():
     title, stats = text.split('\n1. ', 1)[1].splitlines()[:2]
     assert title.startswith('tt-httpsmux') and 'Mbps' not in title
     assert all(s in stats for s in ('↓362.5', '↑333.4', 'Ping 95.1', 'Stability', '/10'))
-    assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 121
+    assert {p['id'] for p in bench.PROFILES} == set(cli.CREATE_PROFILES) and len(bench.PROFILES) == 163
     assert 'ONE-COMMAND SETUP' in tbl
     parsed = cli.parse_saved_setups(tbl)
     assert [p for p, _, _ in parsed] == ['tt-httpsmux', 'gost-relay-h2'] and parsed[0][1].tune == 'balance-speed'
@@ -250,6 +250,32 @@ if __name__ == '__main__':
     txt = out.getvalue()
     assert 'proto-1 ' in txt and 'proto-91 ' in txt and 'Showing' not in txt and shown <= 40, (shown, len(txt))
     assert not bench.both_links_failed({'direct': {'status': 'failed'}, 'reverse': {'status': 'ok'}})
+    import re
+    grid = ['---','| # | PROFILE | ENGINE | MODE | LINK | STATUS | RTT ms | STAB |','---']
+    grid += [f'| {i} | proto-{i} | core | DIR | OK | {"QUEUED" if i>128 else "OK"} | - | - |' for i in range(1,164)] + ['---']
+    with patch('os.get_terminal_size', return_value=os.terminal_size((168,39))), patch.dict(os.environ,TERM='xterm'):
+        for snapshot in (True,False):
+            out = FakeTTY()
+            shown = bench.draw_bench_board(out,0,line='results' if snapshot else None,live=None if snapshot else 'live',rows=grid if snapshot else [s.replace(' OK | OK ', ' OK | QUEUED ') for s in grid])
+            ids = sorted(map(int,re.findall(r'proto-(\d+)',out.getvalue())))
+            assert ids == list(range(1,164 if snapshot else 129)), ids[30:36]
+            assert shown < 39
+            assert out.getvalue().count('Table 2/') == int(snapshot)
+        for dropped,first,last in [(0,129,163),(1,2,129)]:
+            out = FakeTTY()
+            rows = grid[:3]+grid[3+dropped:]
+            bench.draw_bench_board(out,0,live='live',rows=rows)
+            assert sorted(map(int,re.findall(r'proto-(\d+)',out.getvalue()))) == list(range(first,last+1))
+        import contextlib
+        rep = dict(results=[dict(status='ok',direct=dict(mbps=100),reverse=dict(mbps=80),summary={})])
+        final = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.print_results(dict(rep,results=[dict(bench.measured_rows(rep)[0],profile=f'proto-{n}') for n in range(1,164)] + [dict(profile='blocked',status='failed')]), final)
+        out = FakeTTY()
+        assert bench.draw_bench_board(out,0,**final) == 0
+        text = out.getvalue()
+        assert 'blocked' not in text and 'Table 2/2' in text
+        assert sorted(map(int,re.findall(r'proto-(\d+)',text))) == list(range(1,164))
     assert not bench.both_links_failed({'direct': {'status': 'failed'}})
     assert bench.both_links_failed({'direct': {'status': 'failed'}, 'reverse': {'status': 'failed'}})
 

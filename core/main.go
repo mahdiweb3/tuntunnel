@@ -686,7 +686,11 @@ func run(ctx context.Context, cfg config, ready chan<- bound) error {
 		n.mu.Unlock()
 		n.wg.Wait()
 	}()
-	if !cfg.Connect {
+	if !cfg.Connect && car.masque() {
+		if b.Peer, err = n.serveMasque(); err != nil {
+			return err
+		}
+	} else if !cfg.Connect {
 		lc := net.ListenConfig{Control: car.control}
 		l, err := lc.Listen(ctx, "tcp", cfg.Listen)
 		if err != nil {
@@ -759,8 +763,9 @@ func main() {
 	profileSupport := flag.Bool("profile-support", false, "check CUBIC and carrier keepalive support")
 	ccSupport := flag.Bool("socket-cc-support", false, "check per-carrier congestion support")
 	extraSupport := flag.Bool("extra-transports-support", false, "check httpmux/httpsmux/quantum/tun support and exit")
+	ext := flag.Bool("extended-support", false, "SSH-WS and MASQUE")
 	flag.Parse()
-	if *watchSupport || *profileSupport || *ccSupport || *cdnSupport || *udpSupport || *ppSupport || *splitSupport || *extraSupport {
+	if *ext || *watchSupport || *profileSupport || *ccSupport || *cdnSupport || *udpSupport || *ppSupport || *splitSupport || *extraSupport {
 		return
 	}
 	if *check != "" {

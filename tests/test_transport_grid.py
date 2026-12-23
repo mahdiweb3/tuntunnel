@@ -11,11 +11,18 @@ def check(app):
         keys = [k for k in app.CREATE_PROFILES if not direction or app.profile_direction(k) == direction]
         for w, h in [(80, 24), (120, 32), (180, 40)]:
             buf = io.StringIO()
-            with patch('shutil.get_terminal_size', return_value=os.terminal_size((w, h))), patch('builtins.input', return_value=str(len(keys))), redirect_stdout(buf):
+            cells = []
+            def next_page(*args):
+                lines = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', buf.getvalue()).splitlines()
+                assert len(lines) < h and max(map(len, lines)) < w, (w,h,len(lines))
+                cells.extend(re.findall(r'(\d+) (\S+)', '\n'.join(lines[1:])))
+                buf.seek(0); buf.truncate()
+                if len(cells)<len(keys):
+                    assert 'n/p' in lines[0]
+                    return 'n'
+                return str(len(keys))
+            with patch('shutil.get_terminal_size', return_value=os.terminal_size((w, h))), patch('builtins.input', side_effect=next_page), redirect_stdout(buf):
                 assert app.choose('Select Transport Method', [(k,k) for k in keys]) == keys[-1]
-            lines = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', buf.getvalue()).splitlines()
-            assert len(lines) < h and max(map(len, lines)) < w, (w,h,len(lines))
-            cells = re.findall(r'(\d+) (\S+)', '\n'.join(lines[1:]))
             assert sorted(int(i) for i,_ in cells) == list(range(1,len(keys)+1)), cells[:2]
             assert len(set(name for _,name in cells)) == len(keys)
             if w == 180:

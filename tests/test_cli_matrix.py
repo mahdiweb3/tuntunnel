@@ -78,7 +78,7 @@ def run_case(profile, direction, cdn=False):
             cp, cam = camouflage_server(tmp)
             d['camouflage'] = f'localhost:{cp}'  # /etc/hosts, no DNS in netns
             time.sleep(.5)
-        cli.make_certificate(tmp)
+        cli.make_certificate(tmp,d)
         d['certificate'], d['key'] = (tmp / 'cert.pem').read_text(), (tmp / 'key.pem').read_text()  # same as real create()
         env = None
         if cdn:
@@ -188,15 +188,18 @@ def run_case(profile, direction, cdn=False):
 
 def main():
     cdn = '--cdn' in sys.argv
-    names = [x for x in sys.argv[1:] if x != '--cdn'] or [
+    if sys.argv[1:]==['--extended']:
+        names = [k for k,p in cli.PROFILES.items() if p.get('extended')]
+    else:
+        names = [x for x in sys.argv[1:] if x != '--cdn'] or [
         name for name, p in cli.CREATE_PROFILES.items()
         if not cdn or (p['engine'] == 'tuntunnel-core' and p['transport'] in cli.CORE_WS)
     ]
     bad = 0
     for name in names:
-        for direction in ('direct', 'reverse'):
-            p = cli.PROFILES[name]
-            if p.get('transport') in ('paqet', 'pck'):
+        p = cli.PROFILES[name]
+        for direction in ([p['direction']] if sys.argv[1:]==['--extended'] else ('direct','reverse')):
+            if p.get('transport') in ('paqet', 'pck', 'tun'):
                 status, why = run_raw_case(name, direction)
             else:
                 status, why = run_case(name, direction, cdn=cdn)
@@ -229,7 +232,7 @@ def run_raw_case(profile, direction):
             d['certificate'] = (tmp / 'cert.pem').read_text()
             d['key'] = (tmp / 'key.pem').read_text()
             echo = tmp / 'echo.py'
-            echo.write_text('import socket\ns=socket.socket();s.bind(("127.0.0.1",41802));s.listen()\n'
+            echo.write_text('import socket\ns=socket.socket();s.bind(("0.0.0.0",41802));s.listen()\n'
                             'while True:\n c,_=s.accept()\n with c:\n  while b:=c.recv(65536):c.sendall(b)\n')
             processes.append(subprocess.Popen(['ip', 'netns', 'exec', names[1], sys.executable, str(echo)]))
             # ns0 = Iran (entry side), ns1 = abroad (target side); server side follows direction
@@ -245,9 +248,10 @@ def run_raw_case(profile, direction):
                         processes.append(subprocess.Popen(['ip', 'netns', 'exec', ns] +
                             cli.engine_argv(item['engine'], exe, cfg),
                             stdout=log, stderr=log, cwd=tmp))
+            peer = ('10.203.88.2', 41802) if cli.PROFILES[profile]['transport'] == 'tun' else ('127.0.0.1', 41801)
             check = tmp / 'check.py'
             check.write_text('import socket,time,os\nend=time.monotonic()+30\nb=os.urandom(2097152)\n'
-                'while True:\n try:\n  with socket.create_connection(("127.0.0.1",41801),1) as c:\n'
+                f'while True:\n try:\n  with socket.create_connection({peer!r},1) as c:\n'
                 '   c.settimeout(10);c.sendall(b);got=bytearray()\n'
                 '   while len(got)<len(b):\n    x=c.recv(65536)\n    if not x:break\n    got.extend(x)\n'
                 '   assert got==b\n   break\n except (OSError,AssertionError):\n'

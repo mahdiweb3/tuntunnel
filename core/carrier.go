@@ -64,6 +64,10 @@ func newCarrier(cfg config) (*carrier, error) {
 		k.mimic, k.mux, k.raw = true, true, true
 	case "httpsmux":
 		k.mimic, k.mux, k.secure, k.raw = true, true, true, true
+	case "masque-udp", "masque-ip":
+		k.secure = true
+	case "ssh-ws":
+		k.ws, k.secure = true, true
 	case "quantum":
 		k.quantum, k.mux, k.secure, k.raw = true, true, true, true
 	default:
@@ -106,6 +110,13 @@ func newCarrier(cfg config) (*carrier, error) {
 				return nil, err
 			}
 			k.tlsServer = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}}
+		}
+	}
+	if k.masque() {
+		for _, t := range []*tls.Config{k.tlsClient, k.tlsServer} {
+			if t != nil {
+				t.NextProtos = []string{"h3"}
+			}
 		}
 	}
 	if k.ws {
@@ -202,7 +213,7 @@ type fconn struct {
 const fin = 0xFFFFFFFF
 
 func (k *carrier) frame(c net.Conn) net.Conn {
-	if !k.mux && !k.ws {
+	if !k.mux && !k.ws && !k.masque() {
 		return c
 	}
 	return &fconn{Conn: c}
@@ -308,6 +319,9 @@ func (k *carrier) wrapTransport(c net.Conn) net.Conn {
 }
 
 func (k *carrier) dialBase(ctx context.Context) (net.Conn, error) {
+	if k.masque() {
+		return k.dialMasque(ctx)
+	}
 	if k.mimic {
 		c, err := k.dialer().DialContext(ctx, "tcp", k.cfg.Peer)
 		if err != nil {
@@ -363,7 +377,11 @@ func (k *carrier) dialBase(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	wc.SetReadLimit(1 << 24)
-	return websocket.NetConn(context.Background(), wc, websocket.MessageBinary), nil
+	c := websocket.NetConn(context.Background(), wc, websocket.MessageBinary)
+	if k.cfg.Transport == "ssh-ws" {
+		return k.sshStream(c)
+	}
+	return c, nil
 }
 
 // open returns one stream to the peer: a fresh connection, or a smux stream on a pooled session.
@@ -487,7 +505,15 @@ func (n *node) servePeers(l net.Listener) {
 		}
 		wc.SetReadLimit(1 << 24)
 		nc := &notifyConn{Conn: websocket.NetConn(n.ctx, wc, websocket.MessageBinary), done: make(chan struct{})}
-		handle(nc)
+		if k.cfg.Transport == "ssh-ws" {
+			c, err := k.sshStream(nc)
+			if err != nil {
+				return
+			}
+			handle(c)
+		} else {
+			handle(nc)
+		}
 		select {
 		case <-nc.done:
 		case <-n.ctx.Done():

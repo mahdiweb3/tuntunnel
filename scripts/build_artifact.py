@@ -13,6 +13,9 @@ tree = ast.parse(cli)
 version = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                and any(isinstance(t, ast.Name) and t.id == 'VERSION' for t in n.targets))
 bench = (root / 'src' / 'bench.py').read_bytes().replace(b'@TT_VERSION@', version.encode())
+shared = (root / 'src' / 'extended.py').read_text()
+marker = 'from extended import extended_profiles, extended_bundle'
+bench = bench.replace(marker.encode(),shared.encode())
 compile(bench, 'embedded-bench', 'exec')
 node = next(n for n in tree.body if isinstance(n, ast.Assign) and
             any(isinstance(t, ast.Name) and t.id == 'BENCH_ZLIB_B64' for t in n.targets))
@@ -28,7 +31,7 @@ for target_node, new_lines in sorted(repls, key=lambda x: x[0].lineno, reverse=T
 # Pin only locally built cores, never hashes supplied by a peer.
 cores = [root / '.tools' / 'tuntunnel-core', *root.glob('tuntunnel-core-linux-*')]
 pins = sorted({hashlib.sha256(p.read_bytes()).hexdigest() for p in cores if p.is_file()})
-cli = ''.join(lines).replace('QUICK_PINS = ()', f'QUICK_PINS = {tuple(pins)!r}')
+cli = ''.join(lines).replace(marker,shared).replace('QUICK_PINS = ()', f'QUICK_PINS = {tuple(pins)!r}')
 compile(cli, 'embedded-cli', 'exec')
 template = root / 'tunnel-extra.sh'
 if not template.exists():

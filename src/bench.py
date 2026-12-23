@@ -37,7 +37,9 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.5.7.4'
+TT_VERSION = '3.6.0.0'
+
+from extended import extended_profiles, extended_bundle
 
 PROFILES = [
     # === 1. GOST v3: Direct (Iran client -> Abroad server) ===
@@ -152,6 +154,8 @@ PROFILES = [
     dict(id='tt-reverse-tun', engine='tuntunnel-core', transport='tun', raw=True, direction='reverse',
          crypto='TunTunnel L3 TUN + IPX (Reverse: AB->IR)', url=TT),
 ]
+for _ext in extended_profiles():
+    PROFILES.append(dict(_ext, crypto=_ext['transport']+' / '+_ext['direction'], url={'gost':GST,'sing-box':SB,'tuntunnel-core':TT}[_ext['engine']]))
 _ALT_PAIRS = {'faketcp-pck': 'bp-direct-faketcp', 'bp-direct-faketcp': 'faketcp-pck', 'kcp-aes': 'bp-direct-kcp', 'bp-direct-kcp': 'kcp-aes'}
 def carrier_reverse(p):
     return p.get('direction') == 'reverse' or (p['engine'] in ('backpack', 'rathole', 'backhaul')
@@ -380,7 +384,6 @@ def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
     print(f'\n{B_LINE}')
     print(f'  {B_TITLE}◆ Tunnel Cores & Benchmark Prerequisites{B_RST}')
     print(B_LINE)
-    any_missing = []
     for label, node, st in states:
         print(f'  {B_TITLE}[{label}]{B_RST}')
         for tool in list(CORE_TOOLS) + engines:
@@ -388,25 +391,8 @@ def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
             if p:
                 print(f'    {B_ACCENT}•{B_RST} {tool:<10} : {B_OK}✓ Installed{B_RST} \033[2;37m({p}){B_RST}')
             else:
-                any_missing.append((label, tool))
                 print(f'    {B_ACCENT}•{B_RST} {tool:<10} : {B_WARN}✗ Not Installed (Required for test){B_RST}')
     print(B_LINE)
-    missing_names = sorted({t for _, t in any_missing})
-    core_summary = ', '.join(missing_names)
-    if missing_names and not auto_yes:
-        while True:
-            try:
-                ans = input(
-                    f'  {B_TITLE}Do you agree to install these tunnel cores ({core_summary}) for testing? [Y/n]:{B_RST} '
-                ).strip().lower()
-            except EOFError:
-                return False
-            if ans in ('', 'y', 'yes', '1', 'ok'):
-                break
-            if ans in ('n', 'no', '0'):
-                print(f'  {B_WARN}⚠ Skipping core installation by user choice.{B_RST}')
-                return False
-            print(f'  {B_ERR}Please enter y (yes) or n (no).{B_RST}')
     abroad_entry = next(((l, n, s) for l, n, s in states if 'Abroad' in l or 'Foreign' in l or 'Local' in l), None)
     ordered = ([abroad_entry] + [x for x in states if x[0] != abroad_entry[0]]) if abroad_entry else states
     for label, node, st in ordered:
@@ -993,51 +979,75 @@ def draw_bench_board(out, shown, line=None, live=None, rows=None):
         width, height = os.get_terminal_size(out.fileno())
     except OSError:
         width, height = 80, 24
-    title = live or (line if rows else None)
-    visible = [title] if title else []
-    if rows and height >= 6:
-        top, header, separator, *body, bottom = rows
-        limit = max(1, height - 6)
-        metrics = 'RTT ms' in header
-        if len(body) <= limit and (not metrics or len(header) < width):
-            visible += [top, header, separator, *body, bottom]
+    if not width or not height:
+        width, height = 80, 24
+    if not rows:
+        if live:
+            print(live[:width-1], file=out)
+        out.flush()
+        return int(bool(live))
+    top, header, separator, *body, bottom = rows
+    total = len(body)
+    limit = max(1, height - 7)
+    cols = min(4, max(1, (width + 2) // 42))
+    wide = total <= limit and max(map(len, rows)) < width
+    capacity = limit * cols
+    pages = max(1, math.ceil(total / capacity))
+    pending = next((i for i,r in enumerate(body) if 'TESTING' in r or 'QUEUED' in r), max(0,total-1))
+    page = pending // capacity
+    if line and line.startswith('Connection catalog'):
+        live, line, page = line, None, 0
+    size = max(1,(width-1-3*(cols-1)) // cols)
+    speed = 'UPLOAD' in header
+    def cell(r):
+        p = [s.strip() for s in r.split('|')]
+        if len(p)<7:
+            return r[:size]
+        num, name = p[1:3]
+        up, dn, status = (p[5],p[6],p[4]) if 'RTT p95' in header else p[4:7]
+        status = {'TESTING':'..','QUEUED':'Q','PARTIAL':'PART'}.get(status,status)
+        if speed:
+            def rate(v):
+                v = v.replace(' Mbps','')
+                return str(round(float(v))) if len(v)>5 and v.replace('.','',1).isdigit() else v
+            pair = f'{rate(up)}/{rate(dn)}'
         else:
-            cols = min(4, max(1, (width + 2) // 41))
-            if cols > 1 or metrics:
-                short = {'QUEUED': 'Q', 'TESTING': '..', 'FAILED': 'FAIL', 'PARTIAL': 'PART', 'NO SPEED': 'NOSPD'}
-                def cell(r):
-                    parts = [x.strip() for x in r.split('|')]
-                    if len(parts) < 7:
-                        return r[:38].ljust(38)
-                    d, rv, st = (short.get(parts[i], parts[i].replace(' Mbps', 'M')) for i in (4, 5, 6))
-                    if metrics:
-                        return f'{parts[1]:>2} {parts[2][:12]:<12} {d[:4]:>4}/{rv[:4]:<4} {st[:4]:<4} {parts[7][:5]:>5} {parts[8].split("/")[0]:>2}'
-                    return f'{parts[1]:>2} {parts[2][:15]:<15} {d[:6]:>6}/{rv[:6]:<6} {st[:5]:<5}'
-                cells = [cell(r) for r in body]
-                per = math.ceil(len(cells) / cols)
-                ch = f'{"#":>2} {"PROFILE":<15} {"DIR":>6}/{"REV":<6} {"ST":<5}'
-                if metrics:
-                    left, right = ('UP', 'DN') if 'UPLOAD (IR-AB)' in header else ('MODE', 'LN')
-                    ch = f'{"#":>2} {"PROFILE":<12} {left:>4}/{right:<4} {"ST":<4} {"RTT":>5} {"S":>2}'
-                g_hdr = ' | '.join([ch] * cols)
-                g_rule = '-' * len(g_hdr)
-                grid = [' | '.join(cells[c * per + i] if c * per + i < len(cells) else ' ' * len(ch) for c in range(cols)) for i in range(per)]
-                if len(grid) <= limit:
-                    visible += [g_rule, g_hdr, g_rule, *grid, g_rule]
-                else:
-                    active = next((i for i, ln in enumerate(grid) if '..' in ln), 0)
-                    start = max(0, min(active - limit // 3, len(grid) - limit))
-                    visible += [g_rule, g_hdr, g_rule, *grid[start:start + limit], g_rule,
-                                f'  Rows {start + 1}-{start + limit}/{len(grid)} ({len(body)} transports; widen/heighten terminal to fit all)']
-            else:
-                active = next((i for i, ln in enumerate(body) if 'TESTING' in ln), 0)
-                start = max(0, min(active - limit // 3, len(body) - limit))
-                visible += [top, header, separator, *body[start:start + limit], bottom,
-                            f'  Showing {start + 1}-{start + limit}/{len(body)} rows · full results below after the test']
-    for item in visible:
-        print(item[:max(1, width - 1)], file=out)
+            pair = up
+        ping = p[7].replace(' ms','') if len(p)>8 else '-'
+        score = p[8].split('/')[0] if len(p)>9 else '-'
+        if num == '#':
+            pair, status, ping, score = ('UP/DN' if speed else 'MODE'), 'ST', 'RTT', 'S'
+        tail = f'{pair:>{11 if speed else 4}} {status:<4} {ping:>5} {score:>2}'
+        room = size-5-len(tail)
+        if size < 36:
+            tail = f'{pair} {status}'
+            room = max(1,size-5-len(tail))
+        if len(name)>room and room>2:
+            name = name[:room//2]+'~'+name[-max(1,room-room//2-1):]
+        return f'{num:>3} {name[:room]:<{room}} {tail}'[:size]
+    for index in range(pages) if line else (page,):
+        start = index*capacity
+        chunk = body[start:start+capacity]
+        visible = [(line if not index else 'Continued') if line else live or '']
+        if wide:
+            visible += rows
+        else:
+            ch = ' | '.join([cell(header)]*cols)
+            rule = '-'*len(ch)
+            visible.extend((rule,ch,rule))
+            cells = list(map(cell,chunk))
+            per = math.ceil(len(cells)/cols)
+            for i in range(per):
+                visible.append(' | '.join(cells[i::per]))
+            visible.append(rule)
+        if pages>1:
+            visible.append(f'Table {index+1}/{pages} · {start+1}-{start+len(chunk)}/{total} transports')
+        if not line and len(visible)>=height:
+            visible = ([visible[0]] + visible[4:4+limit])[:max(0,height-1)]
+        for item in visible:
+            print(item[:max(1,width-1)], file=out)
     out.flush()
-    return len(visible)
+    return 0 if line else len(visible)
 """
 _board_ui = {}
 exec(BOARD_UI, _board_ui)
@@ -1127,6 +1137,15 @@ def run(argv, timeout=20):
 
 def find_tool(name):
     candidates = [root / 'bin' / name]
+    if name in (*ENGINE_TOOLS,'tuntunnel-core','gost-dtls','spoof'):
+        candidates.append(pathlib.Path.home()/'.cache'/'tuntunnel-bench'/name)
+    if name in ('gost','sing-box','tuntunnel-core'):
+        folder = pathlib.Path(os.environ.get('TE_SOURCE') or sys.argv[0]).resolve().parent
+        arch = {'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
+        if name=='gost':
+            candidates.extend([folder/'.tools'/f'gost-tt-{arch}',pathlib.Path('/opt/tunnel-extra/bin')/f'gost-tt-{arch}'])
+        if os.environ.get('TE_SOURCE'):
+            candidates.append(folder/'.tools'/name)
     if name == 'tuntunnel-core' and os.environ.get('TE_SOURCE'):
         folder = pathlib.Path(os.environ['TE_SOURCE']).resolve().parent
         arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
@@ -1142,6 +1161,10 @@ def find_tool(name):
     for p in dict.fromkeys(candidates):
         if not p.is_file() or not os.access(p, os.X_OK):
             continue
+        if name == 'sing-box':
+            info = run([str(p),'version'],timeout=5)['stdout']
+            if not all(x in info for x in ('1.14.4','with_naive_outbound','CGO: enabled')):
+                continue
         if name == 'tuntunnel-core':
             try:
                 flags = ['-extra-transports-support', '-split-xhttp-support', '-udp-support']
@@ -1197,7 +1220,7 @@ def install_engines(names):
     os.environ['PATH'] = str(bin_dir) + os.pathsep + os.environ.get('PATH', '')
     dl_urls = {
         "backpack": f"https://github.com/AminMGMT/BackPack/releases/download/v1.8.5/backpack_linux_{arch}.tar.gz",
-        "sing-box": f"https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-linux-{arch}.tar.gz",
+        "sing-box": f"https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-{arch}-glibc.tar.gz",
         "xray": f"https://github.com/XTLS/Xray-core/releases/download/v25.1.30/Xray-linux-{xarch}.zip",
         "kariz": f"https://github.com/Erfan-XRay/Kariz/releases/download/v2.8.5/kariz-v2.8.5-{'x86_64' if arch == 'amd64' else 'aarch64'}-linux.tar.gz",
         "gost": f"https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_{arch}.tar.gz",
@@ -1254,6 +1277,8 @@ def install_engines(names):
         member_name = 'gost' if name == 'gost-dtls' else name
         try:
             if not fetch_file(dl_urls[name], archive): raise RuntimeError('download failed')
+            if name=='sing-box' and hashlib.sha256(archive.read_bytes()).hexdigest()!={'amd64': '231e57c18378f780a08de832844a1ca9716e17a7bcf82964b350844d243c03ac', 'arm64': '241cb4ccbf1a003235f8a969cc25d28cc74487df52721f6de28be7e37eae2ae9'}[arch]:
+                raise RuntimeError('sing-box checksum mismatch')
             if archive.suffix == '.zip':
                 with zipfile.ZipFile(archive) as z:
                     members = [n for n in z.namelist() if pathlib.PurePosixPath(n).name == member_name]
@@ -1318,6 +1343,8 @@ def dispatch(op, k):
         return True
     if op == 'ui_done':
         with ui_lock:
+            if k.get('final'):
+                ui_shown = draw_bench_board(sys.stderr, ui_shown, **k['final'])
             ui_shown = draw_bench_board(sys.stderr, ui_shown, k['text'])
         try:
             rdir = pathlib.Path(os.environ.get('TT_REPORT_DIR') or (pathlib.Path.home() / 'tuntunnel'))
@@ -1341,6 +1368,26 @@ def dispatch(op, k):
         except OSError as exc:
             raise RuntimeError(f"Could not save benchmark report: {exc}") from exc
         return True
+    if op == 'benchmark_bins':
+        files = [pathlib.Path(fp) for fp in installed_files if pathlib.Path(fp).is_file()]
+        cache = pathlib.Path.home()/'.cache'/'tuntunnel-bench'
+        cached = [cache/n for n in (*ENGINE_TOOLS,'tuntunnel-core','gost-dtls','spoof') if (cache/n).is_file()]
+        if cache.is_symlink():
+            raise ValueError('Unsafe benchmark cache path')
+        if k.get('remove'):
+            for path in cached:
+                path.unlink()
+            return dispatch('cleanup_installed',{})
+        if k.get('keep') and files:
+            cache.mkdir(mode=0o700,parents=True,exist_ok=True)
+            for src in files:
+                if src.parent != root/'bin' or src.is_symlink():
+                    raise ValueError('Invalid benchmark binary')
+                with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                    dst = pathlib.Path(tmp)/src.name
+                    shutil.copyfile(src,dst); dst.chmod(0o700)
+                    dst.replace(cache/src.name)
+        return sorted({p.name for p in files+cached})
     if op == "cleanup_installed":
         removed = []
         for fp in sorted(list(installed_files)):
@@ -1563,6 +1610,17 @@ class PairHandler(socketserver.StreamRequestHandler):
             def forward():
                 try:
                     for line in reader:
+                        request = json.loads(line)
+                        if request.get('op') == 'select_transport':
+                            if self.server.selector is None:
+                                result = dict(ok=False,error='Quick setup requires the updated Iran launcher.')
+                            else:
+                                ready = threading.Event()
+                                result = {}
+                                self.server.selection = (request['args']['text'],result,ready)
+                                ready.wait()
+                            writer.write(json.dumps(result).encode()+b'\n'); writer.flush()
+                            continue
                         proc.stdin.write(line); proc.stdin.flush()
                         if json.loads(line).get('op') == 'finish': return
                 except (OSError, ValueError): pass
@@ -1589,6 +1647,19 @@ class PairHandler(socketserver.StreamRequestHandler):
 class PairServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    selector = selection = None
+
+    def service_actions(self):
+        if self.selection:
+            text,result,ready = self.selection
+            self.selection = None
+            try:
+                result.update(ok=True,result=self.selector(text))
+            except Exception as exc:
+                result.update(ok=False,error=str(exc) or 'Setup cancelled')
+            finally:
+                ready.set()
 
     def server_bind(self):
         if self.server_address[0] == '::' and socket.has_dualstack_ipv6():
@@ -1646,6 +1717,7 @@ def run_pair_server(bind=None, port=47321, timeout=15):
         server = PairServer(bind, port, timeout)
     except OSError as exc:
         raise RuntimeError(f'Pairing listener failed on {bind}:{port}: {exc}') from exc
+    server.selector = globals().get('select_transport')
     host, actual_port = server.server_address[:2]
     print(f'\n{B_LINE}')
     print(f'  {B_TITLE}◆ Iran Pairing Listener Ready{B_RST}')
@@ -1919,8 +1991,10 @@ def checked(node, argv, timeout=30):
 
 
 def command(engine, binary, path):
-    if str(path).endswith('.sh') or engine == 'gost':
+    if str(path).endswith('.sh'):
         return ['bash', path]
+    if engine == 'gost':
+        return [binary, '-C', path]
     if engine == 'tuntunnel-core':
         return [binary, '-config', path]
     if engine in ('backpack', 'backhaul'):
@@ -1995,6 +2069,8 @@ IPIP_LOCK = threading.Lock()
 
 
 def profile_engines(p):
+    if p.get('extended'):
+        return list(dict.fromkeys([p['engine'], 'tuntunnel-core']))
     if p['engine'] == 'native':
         return []
     engines = ['gost-dtls' if p['engine'] == 'gost' and p['transport'] == 'relay+dtls' else p['engine']]
@@ -2077,17 +2153,19 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
     started, metered = [], []
     def launch(node, role, config, engine):
         pname = f"{p['id']}-{role}"
-        suffix = '.sh' if engine in ('gost', 'gost-dtls') else ('.toml' if engine in ('backpack', 'backhaul', 'kariz', 'rathole') else '.json')
-        if engine in ('gost', 'gost-dtls'):
+        suffix = '.sh' if engine in ('gost', 'gost-dtls') and isinstance(config,str) else ('.toml' if engine in ('backpack', 'backhaul', 'kariz', 'rathole') else '.json')
+        if suffix == '.sh':
             config = config.replace('/usr/local/bin/gost', shlex.quote(node.inv['tools'][engine]))
         path = node.write(pname + suffix,
                           config if isinstance(config, str) else json.dumps(config))
         binary = node.inv['tools'][engine]
+        if engine=='tuntunnel-core' and p.get('extended') and p['engine']==engine:
+            checked(node,[binary,'-extended-support'])
         if engine in ('sing-box', 'kariz'):
             checked(node, [binary, 'check', '-c', path])
         elif engine == 'xray':
             checked(node, [binary, 'run', '-test', '-c', path])
-        elif engine in ('gost', 'gost-dtls'):
+        elif suffix == '.sh':
             checked(node, ['bash', '-n', path])
         elif engine == 'tuntunnel-core':
             if any(m.get('network') in ('udp', 'both') for m in config['maps']):
@@ -2445,7 +2523,8 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             return result
         else:
             step('Starting tunnel & TLS')
-            shared = getattr(opts, '_shared_cert', None)
+            naive = p['transport'].startswith('naive-')
+            shared = None if naive else getattr(opts, '_shared_cert', None)
             if shared:
                 cert_pem, key_pem = shared
                 server.write(f"{p['id']}-cert.pem", cert_pem)
@@ -2453,56 +2532,69 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             else:
                 checked(server, ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
                                  '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=tunnel-bench.local',
-                                 '-addext', 'subjectAltName=DNS:tunnel-bench.local'], timeout=30)
+                                 '-addext', 'subjectAltName=DNS:tunnel-bench.local' + (',IP:'+sr['ip'] if naive else '')], timeout=30)
                 cert_pem = server.call('read', name=f"{p['id']}-cert.pem")
             client.write(f"{p['id']}-ca.pem", cert_pem)
             if p['engine'] == 'rathole' and p['transport'] == 'tls':
                 server.call('pkcs12', name=f"{p['id']}-key.pem.p12", key=key, cert=cert, password=token)
-            bp_ip, bp_client_ip, bp_port = sr['ip'], cr['ip'], tunnel
-            if p.get('outer_tls'):
-                inner, bridge = free(server, loop), free(client, loop)
-                adapter = dict(engine='sing-box', transport=None)
-                ss, cs = configs(adapter, sr['ip'], cr['ip'], tunnel, bridge, inner, token,
-                                 cert, key, cert_pem, ca, objective=opts.objective)
-                launch(server, 'tls-server', ss, 'sing-box')
-                launch(client, 'tls-client', cs, 'sing-box')
-                bp_ip, bp_client_ip, bp_port = loop, loop, inner
-            mtu = min(1200, ar['mtu']-100, br['mtu']-100)
-            if mtu < 576: raise ValueError('selected interface MTU too small')
-            profile = dict(p, camouflage=getattr(opts, 'camouflage', 'www.microsoft.com:443'))
-            if p['engine'] == 'gost' and p['transport'] == 'relay+dtls':
-                profile['reliable_ports'] = (free(client, loop), free(server, loop))
-            if wrapped:
-                relay, bridge_dst = free(server, loop), free(client, loop)
-                profile = dict(profile, direction='reverse')
+            if p.get('extended'):
+                ap, dest = free(client,'127.0.0.1'), free(server,'127.0.0.1')
+                maps = [dict(entry=endpoint(loop,src), target=endpoint(loop,dst),network='both' if src==entry and (opts.udp or opts.objective=='gaming') else 'tcp')
+                        for src,dst in ((entry,backend),(echo_entry,echo_backend))]
+                echo_name = f"{p['id']}-latency"
+                started.append((b, echo_name))
+                b.call('echo', name=echo_name, ip=loop, port=echo_backend)
+                for node,role in ((server,'server'),(client,'client')):
+                    items = extended_bundle(p,node is server,sr['ip'],sr['ip'],tunnel,ap,dest,maps,token,
+                                            cert if node is server else ca,key,cert_pem,'tunnel-bench.local',opts.objective)
+                    for item in items:
+                        launch(node,role+'-'+item['engine'],item['config'],item['engine'])
             else:
-                relay, bridge_dst = entry, backend
-            sc, cc = configs(profile, bp_ip, bp_client_ip, bp_port, relay, bridge_dst, token, cert, key,
-                             cert_pem, ca, opts.streams, opts.pool, opts.objective, mtu,
-                             not wrapped and (opts.udp or opts.objective == 'gaming'),
-                             None if wrapped else echo_entry, None if wrapped else echo_backend)
-            if p.get('notrack'):
-                tag = f"tb-{p['id'][:16]}-{tunnel}"
-                for node, inf, outf in ((server, '--dport', '--sport'), (client, '--sport', '--dport')):
-                    for ch, fl in (('PREROUTING', inf), ('OUTPUT', outf)):
-                        rule = ['iptables', '-t', 'raw', '-A', ch, '-p', 'tcp', fl, str(tunnel), '-m', 'comment', '--comment', tag, '-j', 'NOTRACK']
-                        checked(node, rule, timeout=5)
-                        notrack_applied.append((node, ['iptables', '-t', 'raw', '-D', *rule[4:]]))
-            if p.get('outer_tls'):
-                cc = cc.replace(endpoint(loop, inner), endpoint(loop, bridge))
-            echo_name = f"{p['id']}-latency"
-            started.append((b, echo_name))
-            b.call('echo', name=echo_name, ip=loop, port=echo_backend)
-            launch(server, 'server', sc, engines[0])
-            launch(client, 'client', cc, engines[0])
-            if wrapped:
-                auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
-                core = dict(mode='reverse', token=auth, maps=[
-                    dict(entry=endpoint(loop, src), target=endpoint(loop, dst),
-                         network='both' if (opts.udp or opts.objective == 'gaming') and src == entry else 'tcp')
-                    for src, dst in ((entry, backend), (echo_entry, echo_backend))])
-                launch(client, 'core-listener', dict(core, listen=endpoint(loop, bridge_dst), connect=False), 'tuntunnel-core')
-                launch(server, 'core-dialer', dict(core, peer=endpoint(loop, relay), connect=True), 'tuntunnel-core')
+                bp_ip, bp_client_ip, bp_port = sr['ip'], cr['ip'], tunnel
+                if p.get('outer_tls'):
+                    inner, bridge = free(server, loop), free(client, loop)
+                    adapter = dict(engine='sing-box', transport=None)
+                    ss, cs = configs(adapter, sr['ip'], cr['ip'], tunnel, bridge, inner, token,
+                                     cert, key, cert_pem, ca, objective=opts.objective)
+                    launch(server, 'tls-server', ss, 'sing-box')
+                    launch(client, 'tls-client', cs, 'sing-box')
+                    bp_ip, bp_client_ip, bp_port = loop, loop, inner
+                mtu = min(1200, ar['mtu']-100, br['mtu']-100)
+                if mtu < 576: raise ValueError('selected interface MTU too small')
+                profile = dict(p, camouflage=getattr(opts, 'camouflage', 'www.microsoft.com:443'))
+                if p['engine'] == 'gost' and p['transport'] == 'relay+dtls':
+                    profile['reliable_ports'] = (free(client, loop), free(server, loop))
+                if wrapped:
+                    relay, bridge_dst = free(server, loop), free(client, loop)
+                    profile = dict(profile, direction='reverse')
+                else:
+                    relay, bridge_dst = entry, backend
+                sc, cc = configs(profile, bp_ip, bp_client_ip, bp_port, relay, bridge_dst, token, cert, key,
+                                 cert_pem, ca, opts.streams, opts.pool, opts.objective, mtu,
+                                 not wrapped and (opts.udp or opts.objective == 'gaming'),
+                                 None if wrapped else echo_entry, None if wrapped else echo_backend)
+                if p.get('notrack'):
+                    tag = f"tb-{p['id'][:16]}-{tunnel}"
+                    for node, inf, outf in ((server, '--dport', '--sport'), (client, '--sport', '--dport')):
+                        for ch, fl in (('PREROUTING', inf), ('OUTPUT', outf)):
+                            rule = ['iptables', '-t', 'raw', '-A', ch, '-p', 'tcp', fl, str(tunnel), '-m', 'comment', '--comment', tag, '-j', 'NOTRACK']
+                            checked(node, rule, timeout=5)
+                            notrack_applied.append((node, ['iptables', '-t', 'raw', '-D', *rule[4:]]))
+                if p.get('outer_tls'):
+                    cc = cc.replace(endpoint(loop, inner), endpoint(loop, bridge))
+                echo_name = f"{p['id']}-latency"
+                started.append((b, echo_name))
+                b.call('echo', name=echo_name, ip=loop, port=echo_backend)
+                launch(server, 'server', sc, engines[0])
+                launch(client, 'client', cc, engines[0])
+                if wrapped:
+                    auth = base64.b64encode(hashlib.sha256(('tuntunnel-core:' + token).encode()).digest()).decode()
+                    core = dict(mode='reverse', token=auth, maps=[
+                        dict(entry=endpoint(loop, src), target=endpoint(loop, dst),
+                             network='both' if (opts.udp or opts.objective == 'gaming') and src == entry else 'tcp')
+                        for src, dst in ((entry, backend), (echo_entry, echo_backend))])
+                    launch(client, 'core-listener', dict(core, listen=endpoint(loop, bridge_dst), connect=False), 'tuntunnel-core')
+                    launch(server, 'core-dialer', dict(core, peer=endpoint(loop, relay), connect=True), 'tuntunnel-core')
         step('Waiting handshake')
         deadline = time.monotonic()+opts.start_timeout
         while time.monotonic() < deadline:
@@ -2770,22 +2862,18 @@ def top_lines(report):
                f' | Ping {ping} ms | Stability {score}')
 
 
-def print_results(report):
+def print_results(report, board=None):
     results = measured_rows(report)
     ranking = [r['profile'] for r in results]
     obj_key = report.get('objective') or report.get('settings', {}).get('objective') or 'balance-speed'
     obj_name = OBJECTIVES.get(obj_key, {}).get('name', obj_key)
     line = '+' + '-' * 143 + '+'
-    print('\n' + line)
-    print(f'| {"TUNTUNNEL BENCHMARK SUMMARY":<80} Objective: {obj_name:<36} |')
+    title = f'TUNTUNNEL BENCHMARK SUMMARY · {obj_name}'
     path_line = selected_path(report.get('a', {}).get('chosen', {}), report.get('b', {}).get('chosen', {}))
-    print(f'| {path_line[:141]:<141} |')
-    print(line)
     hdr = f'| {"#":>2} | {"PROFILE":<22} | {"MODE":<8} | {"STATUS":<8} | {"UPLOAD (IR-AB)":>15} | {"DOWNLOAD (AB-IR)":>16} | {"RTT p95":>9} | {"STABILITY":>9} | {"DETAILS / REASON":<25} |'
-    print(hdr)
-    print(line)
+    rows = [line,hdr,line]
     for i, r in enumerate(results, 1):
-        pid = r.get('profile', '-')[:22]
+        pid = r.get('profile', '-')
         scr = (r.get('carrier_direction') or r.get('speed_orientation') or '-').upper()[:8]
         st = (r.get('status') or 'failed').upper()
 
@@ -2801,8 +2889,13 @@ def print_results(report):
             note = f'p50={s["rtt_p50_ms"]:.1f}ms rtx={s.get("retransmits", 0)}'
         else:
             note = r.get('speed_orientation', 'measured')
-        print(f'| {i:>2} | {pid:<22} | {scr:<8} | {st:<8} | {d_str:>15} | {r_str:>16} | {rtt_str:>9} | {score:>9} | {note[:25]:<25} |')
-    print(line)
+        rows.append(f'| {i:>2} | {pid:<22} | {scr:<8} | {st:<8} | {d_str:>15} | {r_str:>16} | {rtt_str:>9} | {score:>9} | {note[:25]:<25} |')
+    rows.append(line)
+    if board is None:
+        print(title, path_line, *rows, sep='\n')
+    else:
+        board.update(line=title, rows=rows)
+        print(path_line)
     if any(r.get('foreign_download') for r in results):
         print('AB = Mbps measured locally at the Foreign exit; not used for ranking.')
     if ranking:
@@ -2867,7 +2960,7 @@ def format_saved_table(report):
 
             vals = [
                 str(i),
-                (r.get('profile') or '-')[:24],
+                r.get('profile') or '-',
                 (r.get('engine') or '-')[:14],
                 rate(d),
                 download_label(r, rate(rv)),
@@ -3172,11 +3265,10 @@ def main():
             else:
                 ui(live=progress, rows=lines if rows else None)
 
-        numbers = {p['id']: i for i, p in enumerate(run_list, 1)}
         speed_results = {}
 
-        def table_row(p, col1, col2, status, metrics=('-', '-')):
-            return (f'| {numbers[p["id"]]:>3} | {p["id"][:23]:<23} | {p["engine"][:9]:<9} | '
+        def table_row(number, p, col1, col2, status, metrics=('-', '-')):
+            return (f'| {number:>3} | {p["id"]:<23} | {p["engine"][:9]:<9} | '
                     f'{col1:>16} | {col2:>16} | {status:<10} | {metrics[0]:>7} | {metrics[1]:>5} |')
 
         def connection_board(progress, tasks, snapshot=False):
@@ -3184,14 +3276,12 @@ def main():
             for p in run_list:
                 pid = p['id']
                 way = benchmark_directions(p)[0]
-                if both_links_failed(checks[pid]):
-                    continue
                 raw_st = tasks.get((pid, way)) or checks[pid].get(way, {}).get('status', 'QUEUED').upper()
-                link_str = {'FAILED': '✗', 'UNSUPPORTED': 'N/A', 'SKIPPED': 'N/A'}.get(raw_st, raw_st)
-                st = 'TESTING' if raw_st == 'TESTING' else 'QUEUED' if raw_st == 'QUEUED' else ('OK' if raw_st == 'OK' else 'N/A')
+                if raw_st not in ('TESTING', 'QUEUED', 'OK'):
+                    continue
                 mode_str = 'REV' if way == 'reverse' else 'DIR'
                 samples = checks[pid].get(way, {}).get('latency_ms', [])
-                rows.append(table_row(p, mode_str, link_str, st, display_metrics(dict(latency_ms=samples))))
+                rows.append(table_row(len(rows)+1, p, mode_str, raw_st, raw_st, display_metrics(dict(latency_ms=samples))))
             table(progress, rows, snapshot=snapshot)
 
         def speed_board(progress, tasks):
@@ -3199,28 +3289,25 @@ def main():
             for p in run_list:
                 pid = p['id']
                 way = benchmark_directions(p)[0]
-                if both_links_failed(checks[pid]):
-                    continue
                 row = speed_results.get((pid, way))
                 check = checks[pid][way]
+                if check['status'] != 'ok' or (row and row['status'] not in ('ok','partial')):
+                    continue
                 if row:
                     up_r, dn_r = report_rates(row)
                     up_s = f'{up_r:.2f} Mbps' if isinstance(up_r, (int, float)) and up_r > 0 else '✗'
                     dn_s = download_label(row, f'{dn_r:.2f} Mbps' if isinstance(dn_r, (int, float)) and dn_r > 0 else '✗')
-                    st = 'NO SPEED' if row['status'] == 'failed' else row['status'].upper()
-                elif check['status'] == 'ok':
+                    st = row['status'].upper()
+                else:
                     st = tasks.get((pid, way), 'QUEUED')
                     up_s = dn_s = '..' if st == 'TESTING' else 'Q'
-                else:
-                    st = 'N/A'
-                    up_s = dn_s = '✗' if check['status'] == 'failed' else '-'
                 metrics = display_metrics(row or dict(latency_ms=check.get('latency_ms', [])))
-                rows.append(table_row(p, up_s, dn_s, st, metrics))
+                rows.append(table_row(len(rows)+1, p, up_s, dn_s, st, metrics))
             table(progress, rows, speed=True)
 
         def run(p, swapped, probe_only=False):
             way = benchmark_directions(p)[0]
-            if p['engine'] in ('sing-box', 'xray') and way == 'reverse':
+            if not p.get('extended') and p['engine'] in ('sing-box', 'xray') and way == 'reverse':
                 p, swapped = dict(p, direction='direct'), True
             else:
                 swapped = False
@@ -3326,8 +3413,10 @@ def main():
         ui(f'Finished | elapsed {report["duration_seconds"]:.1f}s')
         import contextlib, io
         buf = io.StringIO()
+        final = {}
         with contextlib.redirect_stdout(buf):
-            print_results(report)
+            print_results(report, final)
+        draw_bench_board(sys.stdout, 0, **final)
         print(buf.getvalue(), end='')
         saved_text = format_saved_table(report)
         obj_slug = re.sub(r'[^A-Za-z0-9_-]+', '-', str(report.get('objective') or 'bench')).strip('-')
@@ -3341,11 +3430,24 @@ def main():
                     print(f'Quick-setup core unavailable: {exc}', file=sys.stderr)
         # The local side already saved the report; send it only to the Iran peer.
         try:
-            a.call('ui_done', text=buf.getvalue(), saved_text=saved_text, saved_name=txt_path.name, timeout=3)
+            a.call('ui_done', final=final, text=buf.getvalue(), saved_text=saved_text, saved_name=txt_path.name, timeout=3)
         except Exception as exc:
             print(f'Could not confirm report delivery to Iran: {exc}', file=sys.stderr)
         print('Saved JSON report:', path)
         print('Saved text report:', txt_path)
+        if interactive and not opts.yes:
+            if any(node.call('benchmark_bins') for node in nodes):
+                try:
+                    remove = input('Remove benchmark-only binaries and cache on both servers? [y/N]: ').strip().lower() in ('y','yes','1')
+                except EOFError:
+                    remove = False
+                for node in nodes:
+                    node.call('benchmark_bins',remove=remove,keep=not remove)
+            if report['ranking'] and isinstance(a,PairedNode) and 'apply_transport' in globals():
+                print('Enter the transport number on the Iran server to establish the tunnel.',flush=True)
+                code = a.call('select_transport',text=saved_text)
+                if code:
+                    globals()['apply_transport'](code,report)
         return 0 if report['ranking'] else 2
     finally:
         for node in reversed(nodes):

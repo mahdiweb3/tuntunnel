@@ -159,17 +159,20 @@ for side in ('iran', 'abroad'):
     catalog = catalog.split('Connection results · ', 1)[0].split('  Checking links', 1)[0]
     links = log.split('Connection results · ', 1)[1].split('     Passed:', 1)[0]
     for r in rows:
-        name = r['profile'][:12] if os.environ.get('TT_TEST_TTY') == '1' else r['profile']
+        name = r['profile']
         pattern = rf'(?m)^\s*\d+ {re.escape(name)} +|\| {re.escape(r["profile"])} +\|'
         assert re.search(pattern, catalog), (side, r['profile'])
-        assert bool(re.search(pattern, links)) == (r['status'] != 'filtered'), (side, r['profile'])
+        passed = any(c['status']=='ok' for c in r['connection'].values())
+        assert bool(re.search(pattern, links)) == passed, (side, r['profile'])
+    ids = [int(i) for i in re.findall(r'(?m)^\|?\s*(\d+) +(?:\||\S)', links.partition('\n')[2])]
+    assert ids == list(range(1,eligible+1)), (side,ids)
     assert log.count('TUNTUNNEL BENCHMARK SUMMARY') == 1, side
     if os.environ.get('TT_TEST_GRE') == '1':
         assert 'Network: gre | Servers: 11.74.8.1 <-> 11.74.8.2 | Test IPs: 10.74.9.1 <-> 10.74.9.2' in log, side
     assert '\nFinished | elapsed ' in log
     verdict = log.split('TUNTUNNEL BENCHMARK SUMMARY', 1)[1]
     for r in rows:
-        shown = any(line.split('|')[2].strip() == r['profile'][:22] for line in verdict.splitlines() if line.count('|') >= 9)
+        shown = bool(re.search(rf'(?m)^\|?\s*\d+ +(?:\| )?{re.escape(r["profile"])} +', verdict))
         assert shown == (r['status'] in ('ok','partial') and bool(r.get('summary'))), (side, r['profile'])
         assert r['stability_score'] is None or 0 <= r['stability_score'] <= 10, r['profile']
         if r['status'] == 'filtered':

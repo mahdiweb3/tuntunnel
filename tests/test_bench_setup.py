@@ -11,10 +11,9 @@ with patch.object(cli, 'local_ips', return_value={'192.0.2.2'}), patch.object(cl
     cli.configure_from_benchmark(cmd)
     create.assert_not_called()
     join.assert_not_called()
-    pair = cli.new_pair('qa','tt-httpsmux','192.0.2.1','192.0.2.2',30443,cli.parse_maps('29766=29766'))
-    with patch.object(cli, 'menu_input', return_value=cli.setup_link(pair)):
+    with patch.object(cli, 'menu_input', side_effect=AssertionError('unexpected prompt')):
         cli.configure_from_benchmark(cmd)
-    assert join.call_args.args[0].side == 'abroad'
+    join.assert_not_called()
     create.assert_not_called()
 assert '--side iran' in cmd
 ns = cli.parse_saved_setups(cmd)[0][1]
@@ -48,4 +47,8 @@ with patch.object(cli, 'local_ips', return_value={'192.0.2.1'}), patch.object(cl
             cli.configure_from_benchmark(body)
         selected=create.call_args.args[0]
         assert (selected.profile,selected.direction,selected.side)==(ids[number-1],'reverse','iran')
-print('PASS: benchmark roles and numbered selection beyond four')
+with patch.object(cli, 'local_ips', return_value={'192.0.2.1'}), patch.object(cli,'create',return_value='selected') as create, patch.object(cli,'menu_input',side_effect=['5']):
+    assert cli.configure_from_benchmark(body,paired=True)=='selected'
+    ns=create.call_args.args[0]
+    assert ns.yes and ns.paired and ns.profile==ids[4] and ns.carrier=='none'
+print('PASS: benchmark roles, one-input paired selection and saved rows')

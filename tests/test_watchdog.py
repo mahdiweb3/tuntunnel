@@ -60,12 +60,28 @@ with tempfile.TemporaryDirectory() as tmp:
             def props(unit):
                 n=len(samples)*step
                 return dict(ActiveState='inactive' if len(samples)==len(replies) else 'active',InvocationID='a',IPIngressBytes=str(n),IPEgressBytes=str(n))
-            with patch.object(cli, 'unit_props',side_effect=props), patch.object(cli,'watch_probe',side_effect=replies), patch.object(cli.time,'sleep',side_effect=lambda n:samples.append(cli.json.loads(path.read_text()))),patch.object(cli.time,'monotonic',side_effect=lambda:100+len(samples)*25):
+            with patch.object(cli,'watch_ports',return_value=[]), patch.object(cli, 'unit_props',side_effect=props), patch.object(cli,'watch_probe',side_effect=replies), patch.object(cli.time,'sleep',side_effect=lambda n:samples.append(cli.json.loads(path.read_text()))),patch.object(cli.time,'monotonic',side_effect=lambda:100+len(samples)*25):
                 cli.watch_run(d)
             assert run.call_count==expected and samples[-1]['retries']==0
             if expected:assert samples[2]['analysis']=='reconnect requested' and samples[-1]['ok']
             elif step:assert 'traffic present' in samples[-1]['analysis']
             else:assert 'idle' in samples[-1]['analysis']
+        for probe,expected in [(None,0),(True,1)]:
+            run.reset_mock()
+            samples=[]
+            replies=[probe]*4
+            with patch.object(cli,'watch_ports',return_value=['tcp:40406']), patch.object(cli,'unit_props',side_effect=props), patch.object(cli,'watch_probe',return_value=probe), patch.object(cli.time,'sleep',side_effect=lambda n:samples.append(cli.json.loads(path.read_text()))):
+                cli.watch_run(d)
+            assert run.call_count==expected and samples[2]['missing_ports']==['tcp:40406']
+    with socket.socket() as good, socket.socket() as bad:
+        good.bind(('127.0.0.1',0)); good.listen()
+        bad.bind(('127.0.0.1',0))
+        a,b = good.getsockname()[1],bad.getsockname()[1]
+        pair = dict(d,entry_bind='127.0.0.1',maps=cli.parse_maps(f'{a}={b},{b}={a}'))
+        assert cli.watch_ports(pair,True)==[f'tcp:{b}']
+        assert cli.watch_ports(pair,False)==[f'tcp:{b}']
+        bad.listen()
+        assert not cli.watch_ports(pair,True)
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
         s.listen()
