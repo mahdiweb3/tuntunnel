@@ -2,7 +2,7 @@
 
 [English](README.md) | [فارسی](README.fa.md)
 
-**Version `3.6.0.0`** · Check after installation: `tuntunnel --version`
+**Version `3.6.1.1`** · Check after installation: `tuntunnel --version`
 
 A Linux terminal tool for configuring tunnels, private network carriers, and comparing transport methods across two servers. The interactive interface uses a blue terminal theme.
 
@@ -10,9 +10,11 @@ A Linux terminal tool for configuring tunnels, private network carriers, and com
 
 *Main menu captured from the script. Host-specific details were redacted.*
 
-**3.6.0.0**
+**3.6.1.1**
 
-**Quick Setup:** Use version 3.6.0.0 on both hosts. After a live paired benchmark, choose a row on Iran to install on both hosts over the existing TLS session. No link paste. `0` cancels. Review mappings before choosing. Saved reports are offline and still require manual link transfer.
+Benchmark scopes: run all profiles, one direction, or an entire engine group. BackPack is in Other; sing-box and Xray share one option.
+
+**Quick Setup:** Use version 3.6.1.1 on both hosts. After a live paired benchmark, choose a row on Iran to install on both hosts over the existing TLS session. No link paste. `0` cancels. Review mappings before choosing. Saved reports are offline and still require manual link transfer.
 
 **Ranking:** `OK` rows come before `Partial`. Ultra Speed favors download. Balance Speed uses download, then stability. Gaming uses the lowest p95 ping, then stability. Balance keeps its previous scoring. A partial measurement does not confirm both directions.
 
@@ -23,7 +25,7 @@ The watchdog checks the path and tracks service RX/TX where supported. Monitorin
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Create a tunnel](#create-a-tunnel)
-- [Supported Protocols & Transports (v3.6.0.0)](#supported-protocols--transports-v3600)
+- [Supported Protocols & Transports (v3.6.1.1)](#supported-protocols--transports-v3611)
 - [Benchmark](#benchmark)
 - [Management](#management)
 - [Command-line reference](#command-line-reference)
@@ -46,7 +48,7 @@ Enter `00` at any menu prompt to return directly to the main menu. `0` goes back
 
 ### Install or verify this release
 
-To select this release, open **Update TunTunnel**, choose **Manual version**, and enter `v3.6.0.0`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
+To select this release, open **Update TunTunnel**, choose **Manual version**, and enter `v3.6.1.1`. The command `tuntunnel update` follows the latest stable release instead. Run `tuntunnel --version` on both servers. Updating the launcher does not switch on BBRv3 or change a running tunnel's settings.
 
 The release ZIP contains the launcher and source. `tuntunnel-linux-amd64` is the CLI, while `tuntunnel-core-linux-amd64` and `tuntunnel-core-linux-arm64` are transport engines, not replacements for the CLI. Check downloaded files against `SHA256SUMS` before running them.
 
@@ -150,18 +152,45 @@ Review downloaded scripts before running them as root. Only use a repository and
 
 ## Create a tunnel
 
-1. Install TunTunnel on both servers and open `tuntunnel` on the first server.
-2. Choose **Install / Configure Tunnel** and select the server location.
-3. Choose direct or reverse direction and a transport profile.
-4. Enter the tunnel name. Select the Iran network by number or enter its IP manually. Enter the corresponding foreign IP, the tunnel port, protocol (`tcp`, `both`, or `udp` where supported), and mappings such as `443=443`.
-5. The wizard uses the two selected IP addresses without an extra overlay prompt. Create private networks separately if needed.
-6. Set **Auto-Restart**. For manual creation, transfer the private setup link from Iran to the foreign host.
-7. On the foreign server, apply the setup link from **Install / Configure Tunnel** or with `tuntunnel link apply`.
-8. Open **Tunnel Management** on each server and check status and health. Test the mapped service end to end.
+```text
+[2] Install / Configure Tunnel
+└─ Server Location [2]
+   ├─ [1] Iran Server
+   │  ├─ Tunnel Direction [1]
+   │  │  [1] Reverse (Foreign dials Iran) — 80 profiles
+   │  │  [2] Direct (Iran dials Foreign) — 83 profiles
+   │  ├─ Select Transport Method: number | ?N | n / p
+   │  ├─ Tunnel name [main]
+   │  ├─ Iran Server IP or network number
+   │  ├─ Foreign Server IP
+   │  ├─ Tunnel port [30443]
+   │  ├─ Forwarded Protocol (when available)
+   │  │  [1] TCP only   [2] TCP + UDP   [3] UDP only
+   │  ├─ Port mappings [443=443]
+   │  ├─ Transport-specific questions (see below)
+   │  ├─ Proxy Protocol: [1] Off  [2] v2  [3] v1
+   │  ├─ Auto-restart every N hours on dialing side [0]
+   │  └─ Install → one private tuntunnel:// link
+   └─ [2] Abroad / Foreign Server
+      ├─ Setup Link (tuntunnel:// or TE1:)
+      ├─ Local tunnel name [keep]
+      └─ Install and start systemd service now? [y/N]
+```
+
+1. **Start on Iran.** Select `1` explicitly: Enter selects Foreign. Reverse means Foreign initiates the connection; Direct means Iran initiates it. Choose a profile by number. `?N` previews its full ID; `n` and `p` change pages. Use `0` for Back and `00` for Main Menu where shown.
+2. **Addresses and ports.** Choose an active Iran address by number or type it. Enter a different foreign IP on the same reachable path. Create any private network separately first. The tunnel port connects the hosts. A mapping such as `443=443,2053=8443` sends Iran entry port 2053 to port 8443 on the foreign host. Check exposure: entries bind to `0.0.0.0`, targets default to `127.0.0.1`.
+3. **Protocol.** TunTunnel Core defaults to TCP. Other selectable profiles default to TCP + UDP. Split-XHTTP uses TCP without asking. The wizard uses pool `48` and `balance-speed`.
+4. **Conditional questions.** Only the selected profile’s fields appear:
+   - Core WebSocket: use a CDN? Default No. If Yes, enter the WebSocket URL.
+   - Split-XHTTP: choose Reality or HTTP/2 TLS, then download IP/domain, TLS name (defaults to that address) and port (first entry port).
+   - Native: IPIP is automatic. No Proxy Protocol or restart question.
+   - Spoof-WG: IPv4 only. The optional feasibility check has its own pairing and list prompts. The form then asks for outbound and return transport, address list, source port and private WireGuard subnet. Use only authorized networks.
+5. **Before installation.** Proxy Protocol is offered for non-native TCP or mixed traffic. Keep it Off unless the destination accepts the header. Non-native profiles ask for `0` (off) or `1–168` hours on the dialing side. A new name installs immediately. An existing name triggers the service confirmation; decline to avoid replacing it.
+6. **Finish on Foreign.** Transfer Iran’s single setup link privately. Select `2`, paste it, keep or change the local name, then confirm with `y` (Enter cancels). Alternatively paste the link at location, direction or transport selection to skip renaming. Foreign does not generate a second link. Check both sides in **Tunnel Management** and test the mapped service from a client.
 
 A setup link can contain sensitive connection material. Never publish it or share it in a public issue.
 
-## Supported Protocols & Transports (v3.6.0.0)
+## Supported Protocols & Transports (v3.6.1.1)
 
 Choose from **163 transport entries** when creating a tunnel; the same catalog is what the benchmark tests.
 
@@ -195,17 +224,51 @@ TunTunnel supports **Direct** (Iran → Abroad) and **Reverse** (Abroad → Iran
 
 ## Benchmark
 
-1. Open **Find Best Tunnel Method** to view previous results or start a new benchmark. Choose **Iran Server** on the Iran host.
-2. Leave the pairing listener running and copy its one-use key.
-3. Enter the Iran IP/domain and the one-use key on the foreign server. Missing benchmark tools are staged automatically.
-4. Choose **Select Speed Profile** and concurrency (default 25, maximum 64, `--concurrency`). Select the foreign network by number or IP. TunTunnel matches the Iran route and checks both directions. Pairing fallback remains automatic; it does not select the test network.
-5. Compare measured throughput and latency in both directions. Keep firewall and provider limitations in mind; unsupported or unavailable engines may be skipped.
+Run the same version on both hosts. Start on Iran, then repeat **Run New Benchmark** on Foreign. Choose the same scope. If one side chooses **All**, the other selection applies. Two different restricted scopes stop the run. Counts refer to profiles, not unique protocols. Option 4 runs sing-box (46) and Xray (14) together. Option 7 runs BackPack (12), Kariz (8), Rathole (8), Native (1) and Spoof (1) together. Neither opens another direction menu.
+
+```text
+[1] Find Best Tunnel Method
+├─ [1] Run New Benchmark
+│  └─ Select Benchmark Scope [1]
+│     [1] All transports (163)
+│     [2] Reverse only (80)
+│     [3] Direct only (83)
+│     [4] sing-box + Xray (60)
+│     [5] GOST (44)
+│     [6] TunTunnel Core (29)
+│     [7] Other engines (30)
+│     [0] Back   [00] Main Menu
+└─ [2–4] Saved #1–3 (if available)
+
+[1] Iran Server: Generate key & wait
+[2] Foreign Server: Run benchmark
+    ├─ Iran server IP/Domain
+    ├─ One-use key from Iran
+    ├─ Iran SSH alias for temporary GRE (fallback only)
+    ├─ Tunnel Cores & Benchmark Prerequisites (automatic)
+    ├─ Select Speed Profile [4]
+    │  [1] Gaming         [2] Ultra speed
+    │  [3] Balance speed  [4] Balance
+    ├─ Parallel transports [25] (1–64)
+    ├─ Abroad network/IP [1]
+    ├─ Connection checks → Speed tests → Ranking → JSON + TXT
+    └─ Remove benchmark-only binaries and cache on both servers? [y/N]
+
+Iran: Quick Setup | Transport # [1-N] | [0] Back
+```
+
+1. **Iran:** choose `Iran Server`. Leave the listener open (TCP `47321` by default). Copy the one-use key privately. `Ctrl+C` stops the listener.
+2. **Foreign:** choose `Foreign Server`, enter Iran’s address and key. `0` backs out. Only the temporary GRE fallback asks for an SSH alias. Missing test tools are staged automatically.
+3. **Ranking:** Gaming favors low p95 RTT, Ultra speed favors download, Balance speed breaks download ties by stability, and Balance favors consistent, complete transfers, then low p95 RTT. Enter accepts profile 4. Choose parallelism, then the foreign network by number or IP. The Iran route is matched automatically.
+4. **Results:** connection direction is not payload direction. Reachable profiles proceed to speed tests. Review `OK` and `Partial` separately. Split-XHTTP’s foreign-only download is not an inter-host measurement. Cleanup appears only when test files exist; Enter keeps them.
+5. **Live Quick Setup:** if ranked rows exist, check the displayed mappings before choosing on Iran. A number installs on both hosts over the active session, without a link or another prompt. Defaults: generated name, `30443`, `443=443`, restart off. `0` skips installation.
+6. **Saved results:** up to three reports appear. With setup data on Iran, select a row, name, tunnel port, mappings and restart interval (except Native). Defaults come from the report where available. Transfer the resulting private link manually. Foreign does not start setup from a saved row.
 
 Use the same TLS pairing port on both hosts. CLI options: `--pair-port` and `--pair-timeout`.
 
-Use repeatable `--pair-via TYPE=HOST:PORT` (or the Foreign menu) to supply **already configured** carrier ingresses that forward a TCP stream to the same Iran TLS pairing listener. After TCP/TLS connection or handshake failure, try `reality`, `stealth`, `udp`, `xhttp`, `http`, `ws`, `tcpraw`, then `paqet`; repeated entries of the same type keep their supplied order (e.g. for different encryption configurations). The carrier is not created by the benchmark. The original certificate pin and one-use key still authenticate the listener, even over plain HTTP underlay; pin or authentication failures stop fallback. This does not change benchmark data addresses or transport directions. Example: `--pair-via ws=127.0.0.1:17401 --pair-via tcpraw=127.0.0.1:17402 --pair-via paqet=127.0.0.1:17403`, where those ports are local TCP listeners of the respective carrier clients, not the remote WebSocket or raw-packet endpoints.
+Use repeatable `--pair-via TYPE=HOST:PORT` to supply **already configured** carrier ingresses that forward a TCP stream to the same Iran TLS pairing listener. After TCP/TLS connection or handshake failure, try `reality`, `stealth`, `udp`, `xhttp`, `http`, `ws`, `tcpraw`, then `paqet`; repeated entries of the same type keep their supplied order (e.g. for different encryption configurations). The carrier is not created by the benchmark. The original certificate pin and one-use key still authenticate the listener, even over plain HTTP underlay; pin or authentication failures stop fallback. This does not change benchmark data addresses or transport directions. Example: `--pair-via ws=127.0.0.1:17401 --pair-via tcpraw=127.0.0.1:17402 --pair-via paqet=127.0.0.1:17403`, where those ports are local TCP listeners of the respective carrier clients, not the remote WebSocket or raw-packet endpoints.
 
-Every selected transport has `stability_score` in JSON and a `STABILITY` column in the final display and saved text. Scores from 0 to 10 combine transfer completion, echo success and throughput consistency in this run. Failed tests score 0; unsupported or skipped tests have no score (`null` / `-`). The score is not an uptime estimate and does not change objective ranking.
+Every selected transport has `stability_score` in JSON and a `STABILITY` column in the final display and saved text. Scores from 0 to 10 combine transfer completion, echo success and throughput consistency in this run. Failed tests score 0; unsupported or skipped tests have no score (`null` / `-`). The score is not an uptime estimate.
 
 If benchmark binaries are available, the foreign console offers to remove them from both benchmark caches. Existing system installations are not removed.
 

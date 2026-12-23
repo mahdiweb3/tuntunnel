@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.6.0.0'
+TT_VERSION = '3.6.1.1'
 
 from extended import extended_profiles, extended_bundle
 
@@ -1602,7 +1602,7 @@ class PairHandler(socketserver.StreamRequestHandler):
             if not accepted:
                 writer.write(json.dumps(dict(ok=False, error='invalid pairing key')).encode() + b'\n'); writer.flush()
                 return
-            writer.write(json.dumps(dict(ok=True, result=True)).encode() + b'\n'); writer.flush()
+            writer.write(json.dumps(dict(ok=True, result=True, scope=self.server.scope)).encode() + b'\n'); writer.flush()
             tls.settimeout(None)
             proc = subprocess.Popen([sys.executable, '-u', '-c', AGENT], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, bufsize=0)
@@ -1649,6 +1649,7 @@ class PairServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
     selector = selection = None
+    scope = 'all'
 
     def service_actions(self):
         if self.selection:
@@ -1710,13 +1711,14 @@ def public_v6():
         return []
 
 
-def run_pair_server(bind=None, port=47321, timeout=15):
+def run_pair_server(bind=None, port=47321, timeout=15, scope='all'):
     v6 = public_v6() if not bind and socket.has_dualstack_ipv6() else []
     bind = bind or ('::' if v6 else '0.0.0.0')
     try:
         server = PairServer(bind, port, timeout)
     except OSError as exc:
         raise RuntimeError(f'Pairing listener failed on {bind}:{port}: {exc}') from exc
+    server.scope = scope
     server.selector = globals().get('select_transport')
     host, actual_port = server.server_address[:2]
     print(f'\n{B_LINE}')
@@ -1847,6 +1849,7 @@ class PairedNode:
                 reply = self._exchange(dict(op='pair', token=self.token.hex()))
                 if not isinstance(reply, dict) or reply.get('ok') is not True:
                     raise RuntimeError('key rejected; use a fresh key from the current Iran listener')
+                self.scope = reply.get('scope', 'all')
             except (OSError, ValueError, RuntimeError) as exc:
                 raise RuntimeError(f'Pairing authentication failed: {exc}') from exc
             try:
@@ -3045,6 +3048,50 @@ def benchmark_batches(tasks, size, pause=8):
         yield tasks[start:start + size]
 
 
+def benchmark_scopes():
+    labels = {'sing-box-xray':'sing-box + Xray', 'gost':'GOST', 'tuntunnel-core':'TunTunnel Core'}
+    groups = {}
+    for p in PROFILES:
+        engine = p['engine']
+        key = 'sing-box-xray' if engine in ('sing-box', 'xray') else engine
+        groups.setdefault(key, []).append(p['id'])
+    scopes = {'all': ('All transports', [p['id'] for p in PROFILES])}
+    for way in ('reverse', 'direct'):
+        scopes[way] = (way.title() + ' only', [p['id'] for p in PROFILES if way in benchmark_directions(p)])
+    other = []
+    for engine in dict.fromkeys([*labels, *groups]):
+        if engine == 'backpack' or len(groups.get(engine, [])) < 10:
+            other.extend(groups.get(engine, []))
+        else:
+            scopes[engine] = (labels.get(engine, engine), groups[engine])
+    if other:
+        scopes['other'] = ('Other engines', other)
+    return scopes
+
+
+def resolve_scope(local, peer):
+    if peer not in benchmark_scopes() or (local != peer and 'all' not in (local, peer)):
+        raise ValueError('Different benchmark scopes. Select the same category on both servers.')
+    return peer if local == 'all' else local
+
+
+def choose_scope(scopes):
+    print(f'\n{B_LINE}\n  {B_TITLE}◆ Select Benchmark Scope{B_RST}\n{B_LINE}')
+    for i, (label, ids) in enumerate(scopes.values(), 1):
+        print(f'  {B_TITLE}[{i}]{B_RST} {label} {B_INFO}({len(ids)}){B_RST}')
+    small = set(scopes.get('other', ('', []))[1])
+    if small:
+        engines = sorted({p['engine'] for p in PROFILES if p['id'] in small})
+        print(f'      {B_INFO}{", ".join(engines)}{B_RST}')
+    print('  [0] Back' + ('    [00] Main Menu' if __name__ == '__bench__' else ''))
+    while True:
+        try: value = input('  Select an option [1]: ').strip().lower() or '1'
+        except EOFError: return None
+        if value in ('0','00','b','back','q','quit','exit'): return None
+        if value in map(str, range(1, len(scopes)+1)): return list(scopes)[int(value)-1]
+        print('  Invalid value. Try again.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--role', choices=('iran', 'abroad'), help='Host role; omit for interactive choice')
@@ -3062,7 +3109,10 @@ def main():
     parser.add_argument('--inventory', action='store_true', help='List networks only; no traffic/processes')
     parser.add_argument('--list', action='store_true', help='List encrypted transport+crypto+tool matrix')
     parser.add_argument('--concurrency', type=int, default=0, help='Parallel transports per batch (default: 25, maximum: 64; 8s between batches)')
-    parser.add_argument('--profiles', help='Comma-separated IDs; default all (missing tools recorded skipped)')
+    scopes = benchmark_scopes()
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument('--scope', choices=scopes, help='Benchmark category')
+    subset.add_argument('--profiles', help='Comma-separated IDs; default all (missing tools recorded skipped)')
     parser.add_argument('--camouflage', default='microsoft.com:443', help='TLS1.3 host:port for ShadowTLS/REALITY (HTTP/2 for gRPC/XHTTP)')
     parser.add_argument('--objective', choices=OBJECTIVES, help='Speed profile; interactive selector before path probes')
     parser.add_argument('--seconds', type=int, help='Override selected speed profile duration')
@@ -3091,7 +3141,11 @@ def main():
         except OSError:
             pass
     interactive = opts.role is None
-    if interactive:
+    ask_scope = interactive and not opts.scope and not opts.profiles
+    while interactive:
+        if ask_scope:
+            opts.scope = choose_scope(scopes)
+            if not opts.scope: return 0
         rule = B_LINE.replace('─' * 58, '─' * min(86, shutil.get_terminal_size().columns - 1))
         print(f'\n{rule}')
         print(f'  {B_TITLE}◆ Find Best Tunnel Method{B_RST}')
@@ -3107,12 +3161,15 @@ def main():
             except EOFError:
                 return 0
             if role in ('0', 'b', 'back', 'exit', 'q', 'quit'):
+                if ask_scope: break
                 return 0
             if role in ('1', 'iran'):
                 opts.role = 'iran'; break
             if role in ('2', 'abroad', 'foreign'):
                 opts.role = 'abroad'; break
             print(f'  {B_ERR}Invalid value: choose 1 (Iran), 2 (Abroad), or 0 (Back).{B_RST}')
+        if opts.role: break
+    opts.scope = opts.scope or 'all'
     if opts.role == 'abroad' and not opts.iran_ssh and not opts.pair_via:
         try:
             opts.pair_via = [pair_endpoint(v.strip()) for v in os.environ.get('TT_PAIR_VIA', '').split(',') if v.strip()]
@@ -3125,7 +3182,7 @@ def main():
     if opts.role == 'iran':
         if opts.a_ip or opts.b_ip or opts.yes or opts.inventory or opts.iran_ssh or opts.pair_via:
             parser.error('Iran role only starts the one-use paired agent; networks are tested from the abroad server')
-        return run_pair_server(opts.pair_bind, opts.pair_port, opts.pair_timeout)
+        return run_pair_server(opts.pair_bind, opts.pair_port, opts.pair_timeout, opts.scope)
     pair_key = ''
     if opts.iran_ssh:
         if opts.iran_host or opts.pair_key or opts.pair_via or opts.iran_ssh == 'local':
@@ -3181,6 +3238,11 @@ def main():
              pair_connect(iran_host, opts.pair_port, pair_key, overrides, opts.pair_timeout, opts.pair_via,
                           gre=gre_fallback if not opts.inventory and (interactive or opts.pair_gre_ssh) else None))
         nodes.append(a)
+        opts.scope = resolve_scope(opts.scope, getattr(a, 'scope', 'all'))
+        label, allowed = scopes[opts.scope]
+        selected.intersection_update(allowed)
+        if not selected: raise ValueError('No requested profiles match the paired benchmark scope.')
+        print(f'Benchmark scope: {label} | {len(selected)} transports')
         if not opts.inventory:
             if not confirm_and_install_test_cores([('Foreign Server (Local)', b), (f'Iran Server ({iran_host})', a)], selected=selected, auto_yes=opts.yes):
                 return 0
@@ -3218,11 +3280,11 @@ def main():
             aa, bb = choose_test_network(a, bi, ar_all, br_all)
             check_path(a, b, aa, bb)
         print('\nSelected path:', selected_path(aa, bb))
-        print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(PROFILES))}')
+        print(f'Runs: {opts.rounds} × {opts.seconds}s | Streams: {opts.streams} | Parallel: {worker_count(opts.concurrency, len(selected))}')
         print('Selected transports get a connection check. Reachable transports are speed-tested in both payload directions except Split-XHTTP, whose download is measured at the Foreign exit.')
         print('No service, firewall or sysctl changes.')
         report = dict(schema=2, created_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                      objective=opts.objective,
+                      objective=opts.objective, scope=opts.scope if not opts.profiles else 'custom',
                       a=dict(host='Iran (paired agent)', chosen=aa, inventory=ai),
                       b=dict(host='Abroad (local)', chosen=bb, inventory=bi),
                       settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'concurrency', 'udp', 'udp_rate', 'maps']},

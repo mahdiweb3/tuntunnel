@@ -42,7 +42,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.6.0.0'
+VERSION = '3.6.1.1'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -3205,9 +3205,6 @@ def run_benchmark_setup():
 def find_best_tunnel_wizard():
     while True:
         saved = saved_benchmarks(limit=3)
-        if not saved:
-            run_benchmark_setup()
-            return
         options = [('new', 'Run New Benchmark')] + [(str(i), f'Saved #{i}: {lbl}') for i, (_, lbl) in enumerate(saved, 1)]
         try:
             pick = choose('Benchmark — New or View Saved Results (last 3)', options)
@@ -5444,7 +5441,7 @@ def wizard():
         t_cnt = show_system_header()
         try:
             choice = choose('Main Menu', [
-                ('bench', f'Find Best Tunnel Method  {B_SOFT}(All transports){C_RST}'),
+                ('bench', 'Find Best Tunnel Method'),
                 ('config', 'Install / Configure Tunnel'),
                 ('spoof_test', f'Spoof Tunnel Test  {B_SOFT}(Route & IP){C_RST}'),
                 ('network', f'Create Private Network  {B_SOFT}({len(CARRIERS) + len(PRIVATE_KINDS)} methods){C_RST}'),
