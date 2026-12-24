@@ -217,12 +217,13 @@ if __name__ == '__main__':
     assert [g for g in bench.benchmark_batches(list(range(25)), 12, pause=0)] == \
         [list(range(12)), list(range(12, 24)), [24]]
     assert bench.worker_count(0, 200) == 25
-    assert bench.DEFAULT_WORKERS == 25 and bench.MAX_WORKERS == 64
+    assert bench.DEFAULT_WORKERS == 25 and bench.MAX_WORKERS == 100
     assert bench.worker_count(0, 121) == 25
     assert bench.worker_count(64, 121) == 64
-    assert bench.worker_count(100, 121) == 64
+    assert bench.worker_count(100, 121) == 100
+    assert bench.worker_count(150, 121) == 100
     assert bench.worker_count(0, 5) == 5
-    with patch('builtins.input', side_effect=['abc', '99', '17']):
+    with patch('builtins.input', side_effect=['abc', '101', '17']):
         assert bench.choose_workers() == 17
     with patch('builtins.input', side_effect=['']):
         assert bench.choose_workers() == 25

@@ -32,6 +32,13 @@ for target_node, new_lines in sorted(repls, key=lambda x: x[0].lineno, reverse=T
 cores = [root / '.tools' / 'tuntunnel-core', *root.glob('tuntunnel-core-linux-*')]
 pins = sorted({hashlib.sha256(p.read_bytes()).hexdigest() for p in cores if p.is_file()})
 cli = ''.join(lines).replace(marker,shared).replace('QUICK_PINS = ()', f'QUICK_PINS = {tuple(pins)!r}')
+panel = {name: (root / 'src' / name).read_text() for name in ('panel_server.py', 'panel_ops.py', 'panel.html')}
+for name, text in panel.items():
+    if name.endswith('.py'):
+        compile(text, name, 'exec')
+import json
+payload = base64.b64encode(zlib.compress(json.dumps(panel, ensure_ascii=False).encode(), 9)).decode()
+cli = cli.replace('PANEL_B64 = None', 'PANEL_B64 = ' + repr(payload))
 compile(cli, 'embedded-cli', 'exec')
 template = root / 'tunnel-extra.sh'
 if not template.exists():

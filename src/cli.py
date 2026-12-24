@@ -42,7 +42,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.6.1.1'
+VERSION = '3.7.0.1'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -2050,6 +2050,8 @@ def prerequisites():
 
 
 def install_manager():
+    if SELF == Path('/etc/tuntunnel-node/manager'):
+        return
     source = os.environ.get('TE_SOURCE', '')
     if source and Path(source).is_file():
         SELF.parent.mkdir(parents=True, exist_ok=True)
@@ -2527,6 +2529,15 @@ WantedBy=multi-user.target
         units.append(link_unit.name)
     after = 'network-online.target' + (f' {units[0]}' if units else '')
     requires = f'Requires={units[0]}\n' if units else ''
+    if SELF == Path('/etc/tuntunnel-node/manager') and not units:
+        for rec in saved_networks():
+            peers=private_args(rec)[3:] if rec['carrier'] in PRIVATE_KINDS else addresses(rec)
+            if set(peers)=={d['iran_ip'],d['abroad_ip']}:
+                dep=network_unit(rec['name']).name
+                after+=' '+dep
+                requires=f'Requires={dep}\n'
+                mesh_guard(rec,True)
+                break
     bundled = (folder / 'bundle.json').exists()
     if bundled:
         py_bin = shutil.which('python3', path='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin') or sys.executable
@@ -4099,14 +4110,45 @@ def network_unit(name):
     return UNITS / f'tunnel-extra-net-{name}.service'
 
 
+def mesh_guard(rec,enable):
+    dev=device(rec)
+    table='tt_'+hashlib.sha256(dev.encode()).hexdigest()[:16]
+    exists=not run(['nft','list','table','inet',table],check=False).returncode
+    rules=[f'delete table inet {table}'] if exists else []
+    if enable:
+        a,b=private_args(rec)[3:] if rec['carrier'] in PRIVATE_KINDS else addresses(rec)
+        ip='ip6' if ':' in a else 'ip'
+        rules.extend([f'add table inet {table}',
+            f'add chain inet {table} transit {{ type filter hook forward priority -10; policy accept; }}',
+            f'add rule inet {table} transit iifname "{dev}" drop',
+            f'add rule inet {table} transit oifname "{dev}" drop',
+            f'add chain inet {table} host {{ type filter hook input priority -10; policy accept; }}',
+            f'add chain inet {table} peer',f'add rule inet {table} host iifname "{dev}" jump peer'])
+        add=f'add rule inet {table} peer '
+        rules.append(add+'icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept')
+        local,peer=(a,b) if rec['side']=='iran' or rec['carrier'] in PRIVATE_KINDS else (b,a)
+        rules.extend([add+f'{ip} saddr != {peer} drop',add+f'{ip} daddr != {local} drop',
+                      add+'ct state established,related accept',add+('icmpv6' if ip=='ip6' else 'icmp')+' type echo-request accept'])
+        for t in all_tunnels():
+            if {t.get('iran_ip'),t.get('abroad_ip')}=={a,b} and t.get('role')=='server':
+                for proto in ('tcp','udp'):
+                    rules.append(add+f"{ip} saddr {peer} {ip} daddr {local} {proto} dport {port(t['port'])} accept")
+        rules.append(add+'drop')
+    if rules:subprocess.run(['nft','-f','-'],input='\n'.join(rules)+'\n',text=True,check=True,timeout=10)
+
+
 def net_link(name, up):
     rec = next((r for r in saved_networks() if r['name'] == name), None)
     if not rec or rec.get('side') not in ('iran', 'abroad'):
         raise ValueError('Network not found (or created by an older version without boot persistence).')
+    managed=SELF==Path('/etc/tuntunnel-node/manager')
+    if managed and up:mesh_guard(rec,True)
     if rec['carrier'] in PRIVATE_KINDS:
-        return private_link(rec,up)
-    data = network_data(rec)
-    link_action(data, 'server' if side_for(data, 'server') == rec['side'] else 'client', up=up)
+        private_link(rec,up)
+    else:
+        data = network_data(rec)
+        link_action(data, 'server' if side_for(data, 'server') == rec['side'] else 'client', up=up)
+    if managed and not up:mesh_guard(rec,False)
 
 
 def list_networks():
@@ -4645,6 +4687,11 @@ def edit_tunnel(name, args=None):
     cur_maps = ','.join(f"{m['entry']}={m['target']}" for m in d['maps'])
     cur_net = d['maps'][0].get('network', 'both') if d.get('maps') else 'both'
     if args is not None and any(getattr(args, k, None) is not None for k in ('profile', 'direction', 'tunnel_port', 'maps', 'network', 'pool', 'tune', 'restart_hours', 'iran_ip', 'abroad_ip', 'target', 'entry_bind', 'proxy_protocol', 'local_bbr3')):
+        if hasattr(args, 'cdn'):
+            if args.cdn:
+                d['cdn'] = cdn_url(args.cdn).geturl()
+            else:
+                d.pop('cdn', None)
         if getattr(args, 'local_bbr3', None) is not None:
             if args.local_bbr3:
                 d['local_bbr3'] = True
@@ -4759,6 +4806,7 @@ def edit_tunnel(name, args=None):
     if args is not None and getattr(args, 'dry_run', False):
         print(setup_link(d))
         return
+    d['name'] = name_ok(getattr(args, 'new_name', name))
     print(f"Applying {d['profile']} to {name}; waiting for service restart...", flush=True)
     with tempfile.TemporaryDirectory(prefix='te-edit-') as tmp:
         staged = Path(tmp) / 'staged'
@@ -4779,7 +4827,9 @@ def edit_tunnel(name, args=None):
         binary = stage_bundle(d, role, staged)
         tune_host = getattr(args, 'tune_host', False)
         with network_update(d['tune']) if tune_host else contextlib.nullcontext():
-            install(d, role, staged, binary)
+            with getattr(args, 'rename_guard', contextlib.nullcontext)():
+                install(d, role, staged, binary)
+        name = d['name']
         print(f"Saved locally: {name} ({d['profile']}). Check the peer configuration.", flush=True)
         show(d, role, include_link=False)
 
@@ -5592,10 +5642,23 @@ def manage(action, name=None):
             print(f"Tunnel {d['name']} stopped.")
 
 
+PANEL_B64 = None
+
+
+def load_panel():
+    files = (json.loads(zlib.decompress(base64.b64decode(PANEL_B64))) if PANEL_B64 else
+             {n: (Path(__file__).parent / n).read_text() for n in ('panel_server.py', 'panel_ops.py', 'panel.html')})
+    ns = dict(globals(), PANEL_HTML=files['panel.html'])
+    for name in ('panel_server.py', 'panel_ops.py'):
+        exec(compile(files[name], name, 'exec'), ns)
+    return ns
+
+
 def parser():
     ap = argparse.ArgumentParser(prog='tuntunnel', description='Unified Multi-Engine Tunnel & Overlay Network Manager')
     ap.add_argument('--version', action='version', version=f'TunTunnel {VERSION}')
     sub = ap.add_subparsers(dest='command')
+    sub.add_parser('panel', help='HTTPS admin panel').add_argument('operation', choices=('setup','status','password','serve','remove'), nargs='?', default='status')
     sub.add_parser('uninstall', help='Back up and uninstall TunTunnel on this host')
     c = sub.add_parser('create', help='Create tunnel pair and connection code')
     c.add_argument('--name', default='main')
@@ -5707,8 +5770,19 @@ def parser():
 
 
 def main():
+    global SELF
+    if _self_path() == Path('/etc/tuntunnel-node/manager'):
+        SELF = _self_path()
+        if sys.argv[1:] == ['_mesh_worker']:
+            root_required()
+            return load_panel()['_mesh_worker']()
+    if sys.argv[1:] == ['_panel_worker']:
+        root_required()
+        return load_panel()['panel_worker']()
     args = parser().parse_args()
-    if args.command == 'create':
+    if args.command == 'panel':
+        load_panel()['panel_main'](args.operation)
+    elif args.command == 'create':
         create(args)
     elif args.command == 'join':
         join(args)
@@ -5754,6 +5828,7 @@ def main():
     elif args.command:
         manage(args.command, getattr(args, 'name', None))
     else:
+        load_panel()['panel_startup']()
         wizard()
 
 

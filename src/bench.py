@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.6.1.1'
+TT_VERSION = '3.7.0.1'
 
 from extended import extended_profiles, extended_bundle
 
@@ -206,7 +206,7 @@ OBJECTIVES = {
 
 
 DEFAULT_WORKERS = 25
-MAX_WORKERS = 64
+MAX_WORKERS = 100
 
 
 def worker_count(requested, total):
@@ -379,7 +379,7 @@ def ensure_node_prerequisites(node, announce=True, state=None):
 
 
 def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
-    engines = sorted({engine for p in PROFILES if p['id'] in selected for engine in profile_engines(p)})
+    engines = sorted({engine for p in PROFILES if p['id'] in selected and not (PANEL_NODES and p.get('raw')) for engine in profile_engines(p)})
     states = [(label, node, check_node_prerequisites(node, engines)) for label, node in nodes_with_labels]
     print(f'\n{B_LINE}')
     print(f'  {B_TITLE}◆ Tunnel Cores & Benchmark Prerequisites{B_RST}')
@@ -401,7 +401,7 @@ def confirm_and_install_test_cores(nodes_with_labels, selected, auto_yes=False):
                 ensure_node_prerequisites(node, announce=True, state=st)
             except Exception as exc:
                 print(f'  {B_WARN}⚠ Direct install warning on {label}: {exc}{B_RST}')
-    if len(states) >= 2:
+    if len(states) >= 2 and not PANEL_NODES:
         # ponytail: sync binaries bidirectionally so either peer can supply preinstalled tools
         for label, dst_node, _ in ordered:
             recheck = dst_node.call('which', names=engines)
@@ -604,6 +604,16 @@ def summarize_side(runs, udp_runs, direction, rounds):
 
 
 def summarize_directions(runs, udp_runs, latency, loaded, rounds, expected=None):
+    def short_reason(text, limit=120):
+        text = (text or '').strip()
+        if text.startswith('{'):
+            try:
+                err = json.loads(text).get('error')
+                if err:
+                    text = str(err)
+            except ValueError:
+                pass
+        return ' '.join(text.split())[:limit]
     if expected:
         side = summarize_side(runs, udp_runs, expected, rounds)
         other = dict(status='not-applicable')
@@ -615,7 +625,7 @@ def summarize_directions(runs, udp_runs, latency, loaded, rounds, expected=None)
             rtt_p95_ms=percentile(latency, .95) if latency else 0,
             loaded_rtt_p95_ms=percentile(loaded, .95) if loaded else None,
             retransmits=side['retransmits'])
-        return dict(status=side['status'], direct=direct, reverse=reverse, summary=summary, reason=side.get('reason', ''))
+        return dict(status=side['status'], direct=direct, reverse=reverse, summary=summary, reason=short_reason(side.get('reason', ''), 120))
     direct = summarize_side(runs, udp_runs, 'up', rounds)
     reverse = summarize_side(runs, udp_runs, 'down', rounds)
     full = summarize(runs, latency, loaded, rounds)
@@ -637,12 +647,12 @@ def summarize_directions(runs, udp_runs, latency, loaded, rounds, expected=None)
         )
         reasons = []
         if direct.get('reason'):
-            reasons.append('direct: ' + direct['reason'].splitlines()[0][:120])
+            reasons.append('direct: ' + short_reason(direct['reason'], 120))
         if reverse.get('reason'):
-            reasons.append('reverse: ' + reverse['reason'].splitlines()[0][:120])
+            reasons.append('reverse: ' + short_reason(reverse['reason'], 120))
         return dict(status='partial', direct=direct, reverse=reverse, summary=summary,
                     reason='; '.join(reasons) or 'one direction incomplete')
-    reasons = [lbl + ': ' + side.get('reason', 'failed').splitlines()[0][:100]
+    reasons = [lbl + ': ' + short_reason(side.get('reason', 'failed'), 100)
                for lbl, side in (('direct', direct), ('reverse', reverse)) if side.get('reason')]
     return dict(status='failed', direct=direct, reverse=reverse, summary=None,
                 reason='; '.join(reasons) or 'both directions failed')
@@ -1142,6 +1152,8 @@ def find_tool(name):
     if name in ('gost','sing-box','tuntunnel-core'):
         folder = pathlib.Path(os.environ.get('TE_SOURCE') or sys.argv[0]).resolve().parent
         arch = {'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
+        if name=='tuntunnel-core' and arch:
+            candidates.extend(pathlib.Path(base)/f'tuntunnel-core-linux-{arch}' for base in ('/etc/tuntunnel-node','/usr/local/lib/tunnel-extra'))
         if name=='gost':
             candidates.extend([folder/'.tools'/f'gost-tt-{arch}',pathlib.Path('/opt/tunnel-extra/bin')/f'gost-tt-{arch}'])
         if os.environ.get('TE_SOURCE'):
@@ -1156,10 +1168,12 @@ def find_tool(name):
     if name in (*ENGINE_TOOLS, 'tuntunnel-core', 'gost-dtls'):
         candidates.append(pathlib.Path('/usr/local/bin') / name)
         pattern = 'gost-v3.2.6' if name == 'gost-dtls' else f'{name}*'
-        candidates.extend(sorted(pathlib.Path('/opt/tunnel-extra/bin').glob(pattern), reverse=True))
+        folder = pathlib.Path('/opt/tunnel-extra/bin')
+        if os.access(folder, os.R_OK | os.X_OK):
+            candidates.extend(sorted(folder.glob(pattern), reverse=True))
     candidates.extend(pathlib.Path(d) / name for d in os.get_exec_path())
     for p in dict.fromkeys(candidates):
-        if not p.is_file() or not os.access(p, os.X_OK):
+        if not os.access(p, os.X_OK) or not p.is_file():
             continue
         if name == 'sing-box':
             info = run([str(p),'version'],timeout=5)['stdout']
@@ -1411,7 +1425,8 @@ def dispatch(op, k):
         namespaces=run(["ip","netns","list"])
         interfaces = json.loads(addrs["stdout"])
         by_name = {link['ifname']: link for link in interfaces}
-        for path in pathlib.Path('/etc/tunnel-extra/networks').glob('*.json'):
+        networks = pathlib.Path('/etc/tunnel-extra/networks')
+        for path in networks.glob('*.json') if os.access(networks, os.R_OK | os.X_OK) else ():
             try:
                 rec = json.loads(path.read_text())
                 name, kind = rec['name'], rec['carrier']
@@ -1898,6 +1913,9 @@ class PairedNode:
                 except OSError: pass
 
 
+PANEL_NODES = {}
+
+
 class Node:
     def __init__(self, target, overrides=None):
         if target != 'local' and (target.startswith('-') or '\n' in target or any(c.isspace() for c in target)):
@@ -1955,6 +1973,32 @@ class Node:
                 self.proc.terminate()
                 self.proc.wait(timeout=5)
             self.proc.stdout.close()
+
+
+class PanelNode(Node):
+    def __init__(self, side):
+        self.target, self.overrides, self.lock = side, {}, threading.Lock()
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(300)
+        self.sock.connect(PANEL_NODES[side])
+        self.reader = self.sock.makefile('rb')
+        try: self.root = self.call('root')
+        except BaseException:
+            self.close()
+            raise
+
+    def call(self, op, **kwargs):
+        with self.lock:
+            self.sock.sendall((json.dumps(dict(op=op, args=kwargs))+'\n').encode())
+            line = self.reader.readline(67108865)
+        if not line: raise RuntimeError(f'{self.target}: node disconnected')
+        data = json.loads(line)
+        if not data['ok']: raise RuntimeError(f'{self.target}: {data["error"]}')
+        return data['result']
+
+    def close(self):
+        self.reader.close()
+        self.sock.close()
 
 
 def show_networks(label, inv, rows):
@@ -2526,7 +2570,7 @@ def run_profile(p, a, b, ar, br, opts, step_cb=None, probe_only=False, swapped=F
             return result
         else:
             step('Starting tunnel & TLS')
-            naive = p['transport'].startswith('naive-')
+            naive = (p.get('transport') or '').startswith('naive-')
             shared = None if naive else getattr(opts, '_shared_cert', None)
             if shared:
                 cert_pem, key_pem = shared
@@ -3184,7 +3228,9 @@ def main():
             parser.error('Iran role only starts the one-use paired agent; networks are tested from the abroad server')
         return run_pair_server(opts.pair_bind, opts.pair_port, opts.pair_timeout, opts.scope)
     pair_key = ''
-    if opts.iran_ssh:
+    if PANEL_NODES:
+        iran_host = 'Iran node'
+    elif opts.iran_ssh:
         if opts.iran_host or opts.pair_key or opts.pair_via or opts.iran_ssh == 'local':
             parser.error('--iran-ssh requires a remote SSH target and cannot be combined with --iran-host, --pair-key or --pair-via')
         iran_host = opts.iran_ssh
@@ -3219,7 +3265,7 @@ def main():
     nodes = []
     try:
         overrides = {t: getattr(opts, 'a_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')}
-        b = Node('local', {t: getattr(opts, 'b_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
+        b = PanelNode('abroad') if PANEL_NODES else Node('local', {t: getattr(opts, 'b_' + t.replace('-', '_')) for t in ('backpack', 'sing-box', 'xray')})
         nodes.append(b)
         def gre_fallback(remote):
             target = opts.pair_gre_ssh
@@ -3234,7 +3280,7 @@ def main():
             control = Node(target)
             nodes.append(control)
             return temporary_gre(control, b, remote)
-        a = (Node(iran_host, overrides) if opts.iran_ssh else
+        a = (PanelNode('iran') if PANEL_NODES else Node(iran_host, overrides) if opts.iran_ssh else
              pair_connect(iran_host, opts.pair_port, pair_key, overrides, opts.pair_timeout, opts.pair_via,
                           gre=gre_fallback if not opts.inventory and (interactive or opts.pair_gre_ssh) else None))
         nodes.append(a)
@@ -3244,7 +3290,7 @@ def main():
         if not selected: raise ValueError('No requested profiles match the paired benchmark scope.')
         print(f'Benchmark scope: {label} | {len(selected)} transports')
         if not opts.inventory:
-            if not confirm_and_install_test_cores([('Foreign Server (Local)', b), (f'Iran Server ({iran_host})', a)], selected=selected, auto_yes=opts.yes):
+            if not confirm_and_install_test_cores([('Foreign Server' if PANEL_NODES else 'Foreign Server (Local)', b), (f'Iran Server ({iran_host})', a)], selected=selected, auto_yes=opts.yes):
                 return 0
         ai = a.inventory()
         bi = b.inventory()
@@ -3286,7 +3332,7 @@ def main():
         report = dict(schema=2, created_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                       objective=opts.objective, scope=opts.scope if not opts.profiles else 'custom',
                       a=dict(host='Iran (paired agent)', chosen=aa, inventory=ai),
-                      b=dict(host='Abroad (local)', chosen=bb, inventory=bi),
+                      b=dict(host='Abroad (node)' if PANEL_NODES else 'Abroad (local)', chosen=bb, inventory=bi),
                       settings={k: getattr(opts, k) for k in ['objective', 'seconds', 'rounds', 'streams', 'pool', 'omit', 'concurrency', 'udp', 'udp_rate', 'maps']},
                       results=[], ranking=[], notes=[
                           'Upload is Iran to Abroad; download is Abroad to Iran; received application goodput',
@@ -3313,11 +3359,20 @@ def main():
         def ui(line=None, live=None, rows=None):
             nonlocal shown
             shown = draw_bench_board(sys.stderr, shown, line, live, rows)
+            if PANEL_NODES:return
             for node in (a, b):
                 try: node.call('ui_update', line=line, live=live, rows=rows)
                 except (RuntimeError, OSError, NameError): pass
 
         def table(progress, rows, snapshot=False, speed=False):
+            if os.environ.get('TT_PANEL_LIVE'):
+                path = pathlib.Path(os.environ['TT_PANEL_LIVE'])
+                tmp = path.with_suffix('.new')
+                cells = [[c.strip() for c in row.split('|')[1:-1]] for row in rows]
+                count = progress.split()[-1].split('/')
+                done, size = map(int,count) if len(count)==2 else (total if 'results' in progress else 0,total)
+                tmp.write_text(json.dumps(dict(speed=speed,done=done,total=size,rows=cells,iran=aa['ip'],abroad=bb['ip'])))
+                tmp.replace(path)
             left, right = ('UPLOAD (IR-AB)', 'DOWNLOAD (AB-IR)') if speed else ('MODE', 'LINK')
             header = f'| {"#":>3} | {"PROFILE":<23} | {"ENGINE":<9} | {left:>16} | {right:>16} | {"STATUS":<10} | {"RTT ms":>7} | {"STAB":>5} |'
             rule = '+' + '-' * (len(header) - 2) + '+'
@@ -3339,7 +3394,7 @@ def main():
                 pid = p['id']
                 way = benchmark_directions(p)[0]
                 raw_st = tasks.get((pid, way)) or checks[pid].get(way, {}).get('status', 'QUEUED').upper()
-                if raw_st not in ('TESTING', 'QUEUED', 'OK'):
+                if not PANEL_NODES and raw_st not in ('TESTING', 'QUEUED', 'OK'):
                     continue
                 mode_str = 'REV' if way == 'reverse' else 'DIR'
                 samples = checks[pid].get(way, {}).get('latency_ms', [])
@@ -3354,6 +3409,8 @@ def main():
                 row = speed_results.get((pid, way))
                 check = checks[pid][way]
                 if check['status'] != 'ok' or (row and row['status'] not in ('ok','partial')):
+                    if PANEL_NODES:
+                        rows.append(table_row(len(rows)+1,p,'-','-','FAILED' if row else 'SKIPPED'))
                     continue
                 if row:
                     up_r, dn_r = report_rates(row)
@@ -3380,7 +3437,7 @@ def main():
                     with IPIP_LOCK:
                         return run_profile(p, src, dst, src_ip, dst_ip, opts, probe_only=probe_only, swapped=swapped)
                 return run_profile(p, src, dst, src_ip, dst_ip, opts, probe_only=probe_only, swapped=swapped)
-            except (RuntimeError, ValueError, OSError) as exc:
+            except Exception as exc:
                 return dict(profile=p['id'], engine=p['engine'], status='failed', reason=str(exc))
 
         def phase(executor, tasks, name, worker, board, pause=8):
@@ -3454,7 +3511,7 @@ def main():
             ui(f'     Passed: {passed}/{total} transports')
             ui(f'2/2  Speed tests · {len(eligible)} transports')
             speed_results.clear()
-            for p, swapped, r in phase(executor, eligible, '  Measured', run, speed_board):
+            for p, swapped, r in phase(executor, eligible, '  Measured', run, speed_board, pause=1 if PANEL_NODES else 8):
                 r.update(connection=checks[p['id']], speed_orientation=direction(p, swapped))
                 r['stability_score'] = stability_score(r)
                 if r.get('summary') is not None:
@@ -3492,7 +3549,8 @@ def main():
                     print(f'Quick-setup core unavailable: {exc}', file=sys.stderr)
         # The local side already saved the report; send it only to the Iran peer.
         try:
-            a.call('ui_done', final=final, text=buf.getvalue(), saved_text=saved_text, saved_name=txt_path.name, timeout=3)
+            if not PANEL_NODES:
+                a.call('ui_done', final=final, text=buf.getvalue(), saved_text=saved_text, saved_name=txt_path.name, timeout=3)
         except Exception as exc:
             print(f'Could not confirm report delivery to Iran: {exc}', file=sys.stderr)
         print('Saved JSON report:', path)
