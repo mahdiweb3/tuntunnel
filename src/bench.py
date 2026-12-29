@@ -37,7 +37,7 @@ GST = 'https://github.com/go-gost/gost'
 BH = 'https://github.com/Musixal/Backhaul'
 RH = 'https://github.com/rathole-org/rathole'
 TT = 'https://github.com/mahdiweb3/tuntunnel'
-TT_VERSION = '3.7.0.1'
+TT_VERSION = '3.8.1.0'
 
 from extended import extended_profiles, extended_bundle
 

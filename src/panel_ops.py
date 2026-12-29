@@ -251,8 +251,17 @@ def _po_state():
         props = unit_props(unit_name(t['name']))
         rx, tx = traffic_sample(t, props, None, time.time()).get('bytes', (None, None))
         side = side_for(t, t['role'])
+        eng = PROFILES[t['profile']]['engine']
+        t_cfg = tune(t) or {}
+        side_info = ''
+        if eng == 'backpack':
+            side_info = f"role={t['role']}, pool≤32, mux={t_cfg.get('mux', 8)}, keepalive=60s, heartbeat=20s" if side == 'abroad' else f"role={t['role']}, pool≤32, mux={t_cfg.get('mux', 8)}, keepalive=60s, entry={t['entry_bind']}"
+            if PROFILES[t['profile']].get('transport') in ('kcp', 'pck', 'xdi'):
+                side_info += f", kcp_wnd={t_cfg.get('window', 2048)}, fec={t_cfg.get('fec', 3)}, tick={t_cfg.get('tick', 20)}ms"
+        else:
+            side_info = policy_label(t) or f"role={t['role']}"
         tunnels.append(dict(localMismatch=bool(assigned) and t[side + '_ip'] not in assigned,
-                            name=t['name'], profile=t['profile'], direction=direction_for(t),
+                            name=t['name'], profile=t['profile'], engine=eng, role=t['role'], side_info=side_info, direction=direction_for(t),
                             side=side, iran_ip=t['iran_ip'], abroad_ip=t['abroad_ip'],
                             port=t['port'], maps=','.join(f"{m['entry']}={m['target']}" for m in t['maps']),
                             network=t['maps'][0]['network'], active=props.get('ActiveState') == 'active',

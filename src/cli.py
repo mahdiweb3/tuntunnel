@@ -42,7 +42,7 @@ C_RED = '\033[1;38;5;196m'
 C_DIM = '\033[2;37m'
 C_RST = '\033[0m'
 
-VERSION = '3.7.0.1'
+VERSION = '3.8.1.0'
 PROXY_PROTOCOLS = ('off', 'v1', 'v2')
 SPOOF_TRANSPORTS = ('tcp', 'udp', 'icmp')
 SPLIT_UPLINKS = ('reality', 'h2tls', 'carrier')
@@ -1152,14 +1152,18 @@ def make_config(d, role, directory):
                 listener['tls'] = dict(certFile=cert, keyFile=key)
             if transport == 'dtls':
                 listener['metadata'] = dict(mtu='1200', flightInterval='1000ms')  # gost dtls rejects zero defaults
-            metadata = dict(bind=direction == 'reverse', udpBufferSize='65535', nodelay=bool(d.get('framed_udp')))
+            elif transport in ('tcp', 'tls', 'ws', 'wss', 'grpc', 'h2', 'pht'):
+                listener['metadata'] = dict(listener.get('metadata', {}), keepAlive=True)
+            metadata = dict(bind=direction == 'reverse', keepAlive=True, readTimeout='120s', udpBufferSize='65535', nodelay=bool(d.get('framed_udp')))  # ponytail: 120s avoids 20s idle drops that leave stale reverse binds
             if 'connectTimeout' in opts:
-                metadata.update({'readTimeout': opts['connectTimeout'], 'mux.maxStreamBuffer': opts['mux.maxStreamBuffer']})
+                metadata['mux.maxStreamBuffer'] = opts['mux.maxStreamBuffer']
             return dict(log=dict(level='warn'), services=[dict(name='tunnel', addr=endpoint(listen, d['port']),
                 listener=listener, handler=dict(type='relay', auth=auth, metadata=metadata))])
         node = dict(name='peer', addr=endpoint(remote, d['port']), connector=dict(type='relay', auth=auth), dialer=dict(type=transport))
         if opts:
             node['dialer' if transport in ('kcp', 'quic') else 'connector']['metadata'] = opts
+        if transport in ('tcp', 'tls', 'ws', 'wss', 'grpc', 'h2', 'pht'):
+            node['dialer']['metadata'] = dict(node['dialer'].get('metadata', {}), keepAlive=True)
         if d.get('framed_udp') and direction == 'direct':
             node['connector']['metadata'] = dict(node['connector'].get('metadata', {}), nodelay=True)
         if encrypted:
@@ -1172,7 +1176,7 @@ def make_config(d, role, directory):
         if transport == 'dtls':
             node['dialer']['metadata'] = dict(mtu='1200', flightInterval='1000ms')
         if transport == 'grpc' and d['server_name'] != 'tunnel-extra.local':
-            node['dialer']['metadata'] = dict(host=d['server_name'])  # gRPC authority must match custom cert name, not dial IP
+            node['dialer']['metadata'] = dict(node['dialer'].get('metadata', {}), host=d['server_name'])  # gRPC authority must match custom cert name, not dial IP
         services = []
         for m in d['maps']:
             for network in ('tcp', 'udp') if m['network'] == 'both' else (m['network'],):
@@ -1181,9 +1185,11 @@ def make_config(d, role, directory):
                     listener=dict(type=kind, **(dict(chain='tunnel') if direction == 'reverse' else {})),
                     handler=dict(type=kind, **(dict(chain='tunnel') if direction == 'direct' else {})),
                     forwarder=dict(nodes=[dict(name='backend', addr=endpoint(map_host(d, m, 'target'), m['target']))])))
+                if direction == 'reverse':
+                    services[-1]['listener']['metadata'] = dict(services[-1]['listener'].get('metadata', {}), keepAlive=True, ttl='120s')
                 if network == 'udp':
                     for component in ('listener', 'handler'):
-                        services[-1][component]['metadata'] = dict(readBufferSize='65535')
+                        services[-1][component]['metadata'] = dict(services[-1][component].get('metadata', {}), readBufferSize='65535')
         return dict(log=dict(level='warn'), services=services, chains=[dict(name='tunnel', hops=[dict(name='peer', nodes=[node])])])
     if p['engine'] == 'rathole':
         transport = dict(type=p['transport'])
@@ -2841,23 +2847,31 @@ def show_system_header():
     for c in ('backpack', 'sing-box', 'xray'):
         found = bool(shutil.which(c) or Path(f'/usr/local/bin/{c}').exists() or (BIN.exists() and any(BIN.glob(f'{c}*'))))
         cores.append(f'{C_GREEN}{c}:✓{C_RST}' if found else f'{C_YELLOW}{c}:✗{C_RST}')
-    items = all_tunnels()
-    active_cnt = sum(1 for d in items if subprocess.run(['systemctl', 'is-active', unit_name(d['name'])], capture_output=True, text=True, check=False).stdout.strip() == 'active')
+    names = {d['name'] for d in all_tunnels()}
+    tdir = ROOT / 'tunnels'
+    if tdir.is_dir():
+        for entry in tdir.iterdir():
+            if entry.is_dir() and not entry.is_symlink() and re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,19}', entry.name):
+                if (UNITS / unit_name(entry.name)).is_file():
+                    names.add(entry.name)
+    active_cnt = sum(1 for n in names if subprocess.run(['systemctl', 'is-active', unit_name(n)], capture_output=True, text=True, check=False).stdout.strip() == 'active')
     priv_str = ', '.join(priv_ips[:2]) if priv_ips else '-'
-    width = menu_width()
-    if width >= 59 and shutil.get_terminal_size().lines >= 23:
-        print(BANNER.rstrip().replace('\n\n', '\n'))
-    else:
-        print(f'{B_BRIGHT}  TunTunnel  {B_SOFT}v{VERSION}{C_RST}')
+    print(f'{B_BRIGHT}  TunTunnel {B_SOFT}v{VERSION}{C_RST}  {C_DIM}{distro} • linux/{arch}{C_RST}')
     divider()
-    def info(key, value, extra):
-        pad = width - 13 - len(re.sub(r'\033\[[0-9;]*m', '', value + extra))
-        print(f'  {B_SOFT}{key:<9}{C_RST}{value}', end='')
-        print((' ' * (pad + 2) if pad >= 0 else '\n           ') + extra)
-    info('Host', f'{C_WHITE}{host}{C_RST}', f'{C_DIM}{distro} • linux/{arch}{C_RST}')
-    info('Network', f'{B_BRIGHT}IPv4{C_RST} {pub_v4}', f'{B_BRIGHT}Private{C_RST} {priv_str}')
-    info('Cores', '  '.join(cores), f'Active tunnels  {C_GREEN if active_cnt else C_WHITE}{active_cnt}/{len(items)}{C_RST}')
-    return len(items)
+    print(f'  {B_SOFT}Host:{C_RST} {C_WHITE}{host}{C_RST}')
+    auth_path = ROOT / 'panel' / 'auth.json'
+    if auth_path.is_file():
+        try:
+            pcfg = json.loads(auth_path.read_text())
+            phost = pcfg.get('public_host') or pcfg.get('bind', '127.0.0.1')
+            pport = pcfg.get('port', 8443)
+            print(f'  {B_SOFT}Panel:{C_RST} {B_BRIGHT}https://{phost}:{pport}/{C_RST}')
+        except (OSError, ValueError):
+            pass
+    print(f'  {B_SOFT}IPv4:{C_RST} {pub_v4}  {C_DIM}•{C_RST}  {B_SOFT}Private:{C_RST} {priv_str}')
+    tcol = C_GREEN if active_cnt else C_WHITE
+    print(f'  {B_SOFT}Cores:{C_RST} {" ".join(cores)}  {C_DIM}•{C_RST}  {B_SOFT}Tunnels:{C_RST} {tcol}{active_cnt}/{len(names)}{C_RST}')
+    return len(names)
 
 
 def prompt(label, default=None, validator=None, allow_back=True, *, zero_is_value=False):
@@ -5246,6 +5260,25 @@ def single_tunnel_menu(tname):
             return
 
 
+def web_panel_menu():
+    pm = load_panel()['panel_main']
+    while True:
+        configured = (ROOT / 'panel' / 'auth.json').is_file()
+        opts = (
+            [('status', 'Panel Status & URL'), ('password', 'Change Password'), ('remove', 'Remove Panel')]
+            if configured else
+            [('setup', 'Setup Web Panel')]
+        )
+        try:
+            act = choose('Web Panel', opts)
+        except Back:
+            return
+        try:
+            pm(act)
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f'  {C_RED}Error: {exc}{C_RST}')
+
+
 def manage_tunnels_wizard():
     while True:
         try:
@@ -5255,6 +5288,7 @@ def manage_tunnels_wizard():
                 ('metrics', 'Tunnel Metrics & Traffic Analysis (RX/TX, health, recovery)'),
                 ('restart_all', 'Restart All (Every tunnel at once)'),
                 ('health', 'Health Check (All Tunnels)'),
+                ('spoof_test', f'Spoof Tunnel Test  {B_SOFT}(Route & IP){C_RST}'),
             ], allow_link=True)
         except Back:
             return
@@ -5268,6 +5302,8 @@ def manage_tunnels_wizard():
             elif act == 'optimize':
                 tname = select_tunnel_prompt('Select Tunnel to Optimize')
                 optimize_tunnel_wizard(tname, matched=matching_benchmark_for_tunnel(load(tname), purpose='optimize'))
+            elif act == 'spoof_test':
+                spoof_test_wizard()
             elif act == 'health':
                 health_check()
             elif act == 'metrics':
@@ -5493,7 +5529,7 @@ def wizard():
             choice = choose('Main Menu', [
                 ('bench', 'Find Best Tunnel Method'),
                 ('config', 'Install / Configure Tunnel'),
-                ('spoof_test', f'Spoof Tunnel Test  {B_SOFT}(Route & IP){C_RST}'),
+                ('panel', 'Web Panel'),
                 ('network', f'Create Private Network  {B_SOFT}({len(CARRIERS) + len(PRIVATE_KINDS)} methods){C_RST}'),
                 ('manage', f'Tunnel Management  {B_SOFT}({t_cnt} configured){C_RST}'),
                 ('update', update_label),
@@ -5511,8 +5547,8 @@ def wizard():
                 find_best_tunnel_wizard()
             elif choice == 'config':
                 configure_tunnel_wizard()
-            elif choice == 'spoof_test':
-                spoof_test_wizard()
+            elif choice == 'panel':
+                web_panel_menu()
             elif choice == 'network':
                 create_network_wizard()
             elif choice == 'manage':

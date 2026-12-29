@@ -412,7 +412,7 @@ def _panel_register(action,d):
     elif set(d)!={'id'} or current['id'] in _node_current:
         raise ValueError('نود متصل است.')
     cfg=_panel_auth()
-    host=f"{cfg['bind']}:{cfg['port']}"
+    host=f"{_panel_public_host(cfg)}:{cfg['port']}"
     key=secrets.token_hex(32)
     cert=_panel_ssl.PEM_cert_to_DER_cert((folder/'cert.pem').read_text())
     pin=hashlib.sha256(cert).hexdigest()
@@ -574,19 +574,42 @@ def _panel_hash(password, salt):
     return hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), 600000).hex()
 
 
-def _panel_save(username, password, port, bind='127.0.0.1'):
+def _panel_public_host(cfg):
+    return cfg.get('public_host') or cfg['bind']
+
+
+def _primary_ipv4():
+    try:
+        ips = sorted(local_ips())
+    except Exception:
+        return '127.0.0.1'
+    pub = [ip for ip in ips if ':' not in ip and not ipaddress.ip_address(ip).is_loopback and not ipaddress.ip_address(ip).is_private and not ipaddress.ip_address(ip).is_link_local]
+    priv = [ip for ip in ips if ':' not in ip and not ipaddress.ip_address(ip).is_loopback and not ipaddress.ip_address(ip).is_link_local]
+    return (pub or priv or ['127.0.0.1'])[0]
+
+
+def _panel_save(username, password, port, bind='127.0.0.1', public_host=None):
     if not isinstance(password, str) or not 12 <= len(password) <= 256 or not password.strip():
         raise ValueError('Use a password of 12 to 256 characters.')
     salt = secrets.token_hex(16)
-    write(ROOT / 'panel' / 'auth.json', json.dumps(dict(
-        username=username, bind=bind, salt=salt, digest=_panel_hash(password, salt), port=port)))
+    doc = dict(username=username, bind=bind, salt=salt, digest=_panel_hash(password, salt), port=port)
+    if public_host and public_host != bind:
+        doc['public_host'] = public_host
+    write(ROOT / 'panel' / 'auth.json', json.dumps(doc))
 
 
-def _panel_password():
+def _panel_password(suggest=False):
+    suggested = secrets.token_urlsafe(12) if suggest else ''
     with _panel_warnings.catch_warnings():
         _panel_warnings.simplefilter('error', _panel_getpass.GetPassWarning)
         try:
-            password = _panel_getpass.getpass('New panel password (12–256 characters): ')
+            if suggested:
+                print(f'Suggested password: {suggested}')
+                password = _panel_getpass.getpass('New panel password [Enter to use suggested]: ')
+                if not password:
+                    return suggested
+            else:
+                password = _panel_getpass.getpass('New panel password (12–256 characters): ')
             if password != _panel_getpass.getpass('Confirm password: '):
                 raise ValueError('Passwords do not match.')
             return password
@@ -597,10 +620,10 @@ def _panel_password():
 def _panel_credentials():
     if not sys.stdin.isatty():
         raise RuntimeError('Run tuntunnel panel setup in a terminal.')
-    username = input('Panel username: ').strip()
+    username = input('Panel username [admin]: ').strip() or 'admin'
     if not re.fullmatch(r'[a-zA-Z0-9_.-]{1,64}', username):
         raise ValueError('Use 1–64 letters, digits, dots, dashes or underscores.')
-    return username, _panel_password()
+    return username, _panel_password(suggest=True)
 
 
 def _panel_auth():
@@ -618,6 +641,626 @@ def _panel_lock():
         yield
     finally:
         os.close(fd)
+
+
+def _panel_audit(action, detail=''):
+    path = ROOT / 'panel' / 'audit.jsonl'
+    entry = json.dumps(dict(ts=time.strftime('%Y-%m-%d %H:%M:%S'), action=action, detail=str(detail)[:160]), ensure_ascii=False)
+    lines = (path.read_text().splitlines()[-199:] if path.is_file() else []) + [entry]
+    write(path, '\n'.join(lines) + '\n')
+
+
+def _panel_audit_list():
+    path = ROOT / 'panel' / 'audit.jsonl'
+    if not path.is_file():
+        return []
+    out = []
+    for line in reversed(path.read_text().splitlines()[-80:]):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _panel_alerts_load():
+    path = ROOT / 'panel' / 'alerts.json'
+    if not path.is_file():
+        return dict(telegram_token='', telegram_chat='', webhook='', telegram_proxy='', bot_enabled=True)
+    try:
+        d = json.loads(path.read_text())
+        return dict(
+            telegram_token=d.get('telegram_token', ''),
+            telegram_chat=d.get('telegram_chat', ''),
+            webhook=d.get('webhook', ''),
+            telegram_proxy=d.get('telegram_proxy', ''),
+            bot_enabled=bool(d.get('bot_enabled', True)),
+        )
+    except (OSError, ValueError):
+        return dict(telegram_token='', telegram_chat='', webhook='', telegram_proxy='', bot_enabled=True)
+
+
+def _panel_alerts_save(data):
+    prev = _panel_alerts_load()
+    tok = str(data.get('telegram_token') or '').strip()
+    if not tok and prev['telegram_token']:
+        tok = prev['telegram_token']  # ponytail: keep saved token when field left blank
+    chat = str(data.get('telegram_chat') or '').strip()
+    hook = str(data.get('webhook') or '').strip()
+    pxy = str(data.get('telegram_proxy') or '').strip()
+    bot_en = data.get('bot_enabled', prev.get('bot_enabled', True))
+    bot_en = str(bot_en).lower() not in ('0', 'false', 'off', 'no') if not isinstance(bot_en, bool) else bot_en
+    if hook and not re.fullmatch(r'https?://\S{3,500}', hook):
+        raise ValueError('آدرس وب‌هوک نامعتبر است.')
+    if tok and not re.fullmatch(r'[0-9]{5,16}:[A-Za-z0-9_-]{20,80}', tok):
+        raise ValueError('توکن تلگرام نامعتبر است.')
+    if chat and not re.fullmatch(r'-?[0-9]{4,20}', chat):
+        raise ValueError('چت‌آیدی تلگرام نامعتبر است.')
+    if pxy and not re.fullmatch(r'(?:https?|socks5h?)://\S{3,200}', pxy):
+        raise ValueError('آدرس پروکسی تلگرام نامعتبر است (http:// یا socks5://).')
+    write(ROOT / 'panel' / 'alerts.json', json.dumps(dict(telegram_token=tok, telegram_chat=chat, webhook=hook, telegram_proxy=pxy, bot_enabled=bot_en)))
+    return dict(saved=True, telegram_set=bool(tok and chat), webhook_set=bool(hook), proxy_set=bool(pxy), bot_enabled=bot_en)
+
+
+def _panel_tg_request(url, payload=None, proxy='', timeout=8):
+    import urllib.request
+    data = json.dumps(payload).encode() if payload is not None else None
+    if proxy and proxy.startswith(('http://', 'https://')):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
+        req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'} if data else {})
+        with opener.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    if proxy and proxy.startswith(('socks5://', 'socks5h://')) and shutil.which('curl'):
+        cmd = ['curl', '-fsS', '--max-time', str(int(timeout)), '--proxy', proxy]
+        if data is not None:
+            cmd += ['-X', 'POST', '-H', 'Content-Type: application/json', '--data-binary', data.decode()]
+        cmd.append(url)
+        res = run(cmd, check=False)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or 'curl proxy error').strip()[:160])
+        return json.loads(res.stdout or '{}')
+    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'} if data else {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def _panel_alert_send(text):
+    import urllib.request
+    cfg = _panel_alerts_load()
+    sent, errors = [], []
+    if cfg['telegram_token'] and cfg['telegram_chat']:
+        url = f"https://api.telegram.org/bot{cfg['telegram_token']}/sendMessage"
+        try:
+            _panel_tg_request(url, dict(chat_id=cfg['telegram_chat'], text=text), cfg.get('telegram_proxy', ''))
+            sent.append('telegram')
+        except Exception as exc:
+            errors.append(f'telegram: {exc}')
+    if cfg['webhook']:
+        payload = json.dumps(dict(text=text, content=text)).encode()
+        try:
+            req = urllib.request.Request(cfg['webhook'], data=payload, headers={'Content-Type': 'application/json', 'User-Agent': 'TunTunnel/3.7'})
+            with urllib.request.urlopen(req, timeout=8):
+                sent.append('webhook')
+        except Exception as exc:
+            errors.append(f'webhook: {exc}')
+    return dict(sent=sent, errors=errors)
+
+
+def _panel_doctor():
+    checks = []
+    # Disk
+    try:
+        st = shutil.disk_usage('/')
+        free_gb = st.free / (1024 ** 3)
+        pct = round(100 * st.used / max(1, st.total))
+        checks.append(dict(name='فضای دیسک (/)', status='ok' if pct < 85 else 'warn' if pct < 95 else 'bad', detail=f'{free_gb:.1f} GB آزاد ({pct}٪ پر)'))
+    except OSError as exc:
+        checks.append(dict(name='فضای دیسک (/)', status='bad', detail=str(exc)))
+    # RAM
+    try:
+        mem = {}
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                mem[parts[0].rstrip(':')] = int(parts[1])
+        tot = mem.get('MemTotal', 1)
+        avail = mem.get('MemAvailable', 0)
+        pct = round(100 * (tot - avail) / max(1, tot))
+        checks.append(dict(name='حافظه رم', status='ok' if pct < 85 else 'warn' if pct < 95 else 'bad', detail=f'{avail // 1024} MB آزاد از {tot // 1024} MB ({pct}٪)'))
+    except OSError:
+        pass
+    # TLS cert
+    cert_path = ROOT / 'panel' / 'cert.pem'
+    if cert_path.is_file():
+        res = run(['openssl', 'x509', '-in', str(cert_path), '-noout', '-checkend', str(7 * 86400)], check=False)
+        end = run(['openssl', 'x509', '-in', str(cert_path), '-noout', '-enddate'], check=False).stdout.strip().replace('notAfter=', '')
+        checks.append(dict(name='گواهی TLS پنل', status='ok' if res.returncode == 0 else 'warn', detail=end or 'نامشخص'))
+    # Core tools
+    for tool in ('ip', 'iperf3', 'openssl', 'tuntunnel-core', 'gost', 'sing-box', 'xray'):
+        found = shutil.which(tool) or (BIN / tool).exists() or (BIN / f'{tool}-linux-amd64').exists()
+        checks.append(dict(name=f'ابزار {tool}', status='ok' if found else 'warn', detail='موجود' if found else 'یافت نشد'))
+    # Nodes
+    nodes = _panel_nodes()
+    if nodes:
+        ready = sum(1 for n in nodes if n.get('ready') is not False)
+        checks.append(dict(name='نودهای متصل', status='ok' if ready == len(nodes) else 'warn', detail=f'{ready} از {len(nodes)} آماده'))
+    return dict(checks=checks, at=time.strftime('%Y-%m-%d %H:%M:%S'))
+
+
+def _panel_backup():
+    cfg = _panel_auth()
+    tunnels = []
+    tdir = ROOT / 'tunnels'
+    if tdir.is_dir():
+        for pj in sorted(tdir.glob('*/pair.json')):
+            try:
+                d = json.loads(pj.read_text())
+                tunnels.append({k: d.get(k) for k in ('name', 'profile', 'role', 'direction', 'iran_ip', 'abroad_ip', 'tunnel_port', 'maps', 'carrier', 'tune', 'pool') if k in d})
+            except (OSError, ValueError):
+                continue
+    return dict(
+        version=VERSION,
+        exported_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        panel=dict(username=cfg['username'], bind=cfg['bind'], public_host=cfg.get('public_host'), port=cfg['port']),
+        quotas=_panel_usage_load().get('quotas', {}),
+        tunnels=tunnels,
+    )
+
+
+def _panel_usage_load():
+    path = ROOT / 'panel' / 'usage.json'
+    if not path.is_file():
+        return dict(month=time.strftime('%Y-%m'), totals={}, last={}, quotas={}, warned={}, daily={})
+    try:
+        d = json.loads(path.read_text())
+        if d.get('month') != time.strftime('%Y-%m'):
+            return dict(month=time.strftime('%Y-%m'), totals={}, last={}, quotas=d.get('quotas', {}), warned={}, daily=d.get('daily', {}))
+        return dict(month=d['month'], totals=d.get('totals', {}), last=d.get('last', {}), quotas=d.get('quotas', {}), warned=d.get('warned', {}), daily=d.get('daily', {}))
+    except (OSError, ValueError):
+        return dict(month=time.strftime('%Y-%m'), totals={}, last={}, quotas={}, warned={}, daily={})
+
+
+def _panel_usage_update(counters):
+    # ponytail: monthly delta tracker in usage.json; resets totals on month rollover; warns once at >=80% quota; keeps 14 daily buckets
+    u = _panel_usage_load()
+    changed = False
+    warned = u.setdefault('warned', {})
+    daily = u.setdefault('daily', {})
+    today = time.strftime('%Y-%m-%d')
+    day_rx = day_tx = 0
+    for name, val in (counters or {}).items():
+        if not isinstance(val, (list, tuple)) or len(val) != 2:
+            continue
+        rx, tx = int(val[0] or 0), int(val[1] or 0)
+        prev = u['last'].get(name, [rx, tx])
+        drx = rx - prev[0] if rx >= prev[0] else rx
+        dtx = tx - prev[1] if tx >= prev[1] else tx
+        if drx or dtx or name not in u['last']:
+            tot = u['totals'].get(name, [0, 0])
+            u['totals'][name] = [tot[0] + max(0, drx), tot[1] + max(0, dtx)]
+            u['last'][name] = [rx, tx]
+            day_rx += max(0, drx)
+            day_tx += max(0, dtx)
+            changed = True
+    # check per-tunnel & _global quota >=80%
+    if changed:
+        if day_rx or day_tx:
+            dcur = daily.get(today, [0, 0])
+            daily[today] = [dcur[0] + day_rx, dcur[1] + day_tx]
+            for old_k in sorted(daily)[:-14]:
+                daily.pop(old_k, None)
+        tot_all = sum((v[0] + v[1]) for v in u['totals'].values())
+        checks = {k: (u['totals'].get(k, [0, 0])[0] + u['totals'].get(k, [0, 0])[1]) for k in u['quotas'] if k != '_global'}
+        if '_global' in u['quotas']:
+            checks['_global'] = tot_all
+        for k, used in checks.items():
+            q = u['quotas'].get(k, 0)
+            if q > 0 and (used / 1e9) >= 0.8 * q and not warned.get(k):
+                warned[k] = True
+                _panel_alert_send(f"هشدار سهمیه ترافیک TunTunnel ({k}): {used/1e9:.2f} GB از {q} GB مصرف شده است.")
+        write(ROOT / 'panel' / 'usage.json', json.dumps(u))
+    return u
+
+
+def _panel_quota_save(data):
+    name = str(data.get('name') or '').strip()
+    if name != '_global' and not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,19}', name):
+        raise ValueError('نام تانل نامعتبر است.')
+    gb = data.get('quota_gb', 0)
+    try:
+        gb = float(gb)
+    except (TypeError, ValueError):
+        raise ValueError('سقف مصرف باید عدد باشد.')
+    if gb < 0 or gb > 1_000_000:
+        raise ValueError('سقف مصرف نامعتبر است.')
+    u = _panel_usage_load()
+    if gb == 0:
+        u['quotas'].pop(name, None)
+    else:
+        u['quotas'][name] = round(gb, 2)
+    write(ROOT / 'panel' / 'usage.json', json.dumps(u))
+    return dict(saved=True, quotas=u['quotas'])
+
+
+def _panel_backup_restore(data):
+    # ponytail: restores safe metadata (quotas) only; never touches auth.json/keys/live pair.json
+    bk = data.get('backup')
+    if not isinstance(bk, dict) or not bk.get('version'):
+        raise ValueError('فایل بکاپ نامعتبر است.')
+    quotas = bk.get('quotas')
+    restored = 0
+    if isinstance(quotas, dict):
+        u = _panel_usage_load()
+        for k, v in quotas.items():
+            if (k == '_global' or re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,19}', str(k))) and isinstance(v, (int, float)) and 0 < v <= 1_000_000:
+                u['quotas'][str(k)] = round(float(v), 2)
+                restored += 1
+        write(ROOT / 'panel' / 'usage.json', json.dumps(u))
+    return dict(restored_quotas=restored, tunnels_in_backup=len(bk.get('tunnels') or []))
+
+
+def _panel_cause_hint(name):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,19}', str(name or '')):
+        raise ValueError('نام تانل نامعتبر است.')
+    res = run(['journalctl', '--no-pager', '-u', unit_name(name), '-n', '40', '-o', 'cat'], check=False)
+    txt = (res.stdout or '').lower()
+    rules = [
+        ('address already in use', 'پورت در حال استفاده است (address already in use). نشست قبلی هنوز آزاد نشده یا سرویس دیگری روی این پورت گوش می‌دهد.'),
+        ('connection refused', 'سرویس مقصد پاسخ نمی‌دهد (connection refused). پورت مقصد یا فعال بودن سرویس پشت تانل را بررسی کنید.'),
+        ('i/o timeout', 'تایم‌اوت شبکه (i/o timeout). فایروال یا اختلال مسیر بین ایران و خارج را بررسی کنید.'),
+        ('context deadline exceeded', 'تایم‌اوت هندشیک/وب‌سوکت (deadline exceeded). دسترسی به دامین/CDN یا پورت تانل را بررسی کنید.'),
+        ('tls handshake error', 'خطای هندشیک TLS. تطابق گواهی، ساعت سرور یا اسکنر خارجی را بررسی کنید.'),
+        ('permission denied', 'خطای دسترسی فایل یا پورت (permission denied).'),
+    ]
+    found = [msg for key, msg in rules if key in txt]
+    return dict(name=name, hints=found or ['خطای شناخته‌شده‌ای در ۴۰ خط اخیر یافت نشد.'])
+
+
+def _panel_cert_issue(data):
+    domain = str(data.get('domain') or '').strip().lower()
+    email = str(data.get('email') or '').strip()
+    if not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}', domain):
+        raise ValueError('نام دامنه نامعتبر است.')
+    if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
+        raise ValueError('ایمیل نامعتبر است.')
+    if not shutil.which('certbot'):
+        raise ValueError('ابزار certbot روی سرور نصب نیست.')
+    args = ['certbot', 'certonly', '--standalone', '-d', domain, '--non-interactive', '--agree-tos']
+    args += (['-m', email] if email else ['--register-unsafely-without-email'])
+    res = run(args, check=False)
+    live = Path('/etc/letsencrypt/live') / domain
+    if res.returncode != 0 or not (live / 'fullchain.pem').is_file() or not (live / 'privkey.pem').is_file():
+        raise ValueError((res.stderr or res.stdout or 'صدور گواهی Let\'s Encrypt ناموفق بود.').strip().splitlines()[-1][:240])
+    folder = ROOT / 'panel'
+    shutil.copyfile(live / 'fullchain.pem', folder / 'cert.pem')
+    shutil.copyfile(live / 'privkey.pem', folder / 'key.pem')
+    (folder / 'key.pem').chmod(0o600)
+    return dict(issued=True, domain=domain, note='برای اعمال گواهی جدید سرویس پنل را ری‌استارت کنید.')
+
+
+def _panel_doctor_repair():
+    # ponytail: safe auto-repair only (enable IP forwarding + reload sysctl + ensure cron/log cap or restart failed unit)
+    fixed = []
+    res = run(['sysctl', '-w', 'net.ipv4.ip_forward=1'], check=False)
+    if res.returncode == 0:
+        fixed.append('net.ipv4.ip_forward=1')
+    tdir = ROOT / 'tunnels'
+    if tdir.is_dir():
+        for pj in sorted(tdir.glob('*/pair.json')):
+            u = unit_name(pj.parent.name)
+            st = run(['systemctl', 'is-active', u], check=False)
+            if st.returncode != 0 and (st.stdout or '').strip() in ('failed', 'activating'):
+                run(['systemctl', 'restart', u], check=False)
+                fixed.append(f'restarted:{u}')
+    return dict(repaired=fixed)
+
+
+def _panel_status_report():
+    tdir = ROOT / 'tunnels'
+    lines = [f'TunTunnel Status · v{VERSION}']
+    up = down = 0
+    if tdir.is_dir():
+        for pj in sorted(tdir.glob('*/pair.json')):
+            name = pj.parent.name
+            st = run(['systemctl', 'is-active', unit_name(name)], check=False)
+            active = st.returncode == 0 and (st.stdout or '').strip() == 'active'
+            up += int(active)
+            down += int(not active)
+            lines.append(f"{'🟢' if active else '🔴'} {name}")
+    u = _panel_usage_load()
+    tot_gb = sum(v[0] + v[1] for v in u['totals'].values()) / 1e9
+    lines.append(f'Active: {up} | Down: {down} | Month: {tot_gb:.2f} GB')
+    return '\n'.join(lines)
+
+
+def _panel_base_path():
+    path = ROOT / 'panel' / 'base_path.txt'
+    if not path.is_file():
+        return ''
+    bp = path.read_text().strip()
+    return bp if re.fullmatch(r'/[a-zA-Z0-9_-]{4,32}', bp) else ''
+
+
+def _panel_base_path_save(data):
+    bp = str(data.get('base_path') or '').strip()
+    if bp and not bp.startswith('/'):
+        bp = '/' + bp
+    bp = bp.rstrip('/')
+    if bp and not re.fullmatch(r'/[a-zA-Z0-9_-]{4,32}', bp):
+        raise ValueError('مسیر مخفی نامعتبر است (۴ تا ۳۲ کاراکتر حروف/عدد/خط‌تیره).')
+    p = ROOT / 'panel' / 'base_path.txt'
+    if bp:
+        write(p, bp)
+    elif p.is_file():
+        p.unlink()
+    return dict(saved=True, base_path=bp)
+
+
+_TG_BOT_STATE = {'started': False, 'offset': 0, 'bench_lock': False, 'bench_draft': {}}
+
+
+def _panel_tg_call(method, payload=None, cfg=None, timeout=12):
+    cfg = cfg or _panel_alerts_load()
+    if not cfg.get('telegram_token'):
+        return None
+    url = f"https://api.telegram.org/bot{cfg['telegram_token']}/{method}"
+    return _panel_tg_request(url, payload, str(cfg.get('telegram_proxy') or ''), timeout=timeout)
+
+
+def _panel_tg_menu_kb():
+    return dict(inline_keyboard=[
+        [dict(text='📊 وضعیت', callback_data='status'), dict(text='🚇 تانل‌ها', callback_data='tunnels')],
+        [dict(text='🖥 سرورها', callback_data='nodes'), dict(text='📈 مصرف', callback_data='usage')],
+        [dict(text='⚡ بنچمارک زنده', callback_data='bench'), dict(text='🩺 دکتر', callback_data='doctor')],
+        [dict(text='🛠 تعمیر خودکار', callback_data='repair'), dict(text='📜 لاگ امنیتی', callback_data='audit')],
+        [dict(text='💾 بکاپ JSON', callback_data='backup')],
+    ])
+
+
+def _panel_tg_send_or_edit(chat_id, text, reply_markup=None, msg_id=None, cfg=None):
+    txt = (text or '—')[:3900]
+    payload = dict(chat_id=chat_id, text=txt)
+    if reply_markup is not None:
+        payload['reply_markup'] = reply_markup
+    if msg_id:
+        payload['message_id'] = msg_id
+        try:
+            return _panel_tg_call('editMessageText', payload, cfg)
+        except Exception:
+            return None
+    res = _panel_tg_call('sendMessage', payload, cfg)
+    return res.get('result', {}).get('message_id') if isinstance(res, dict) else None
+
+
+def _panel_tg_live_bench(chat_id, iran_id, abroad_id, scope='quick', cfg=None):
+    # ponytail: single background thread editing one Telegram message every 2.5s until job finishes
+    if _TG_BOT_STATE['bench_lock']:
+        _panel_tg_send_or_edit(chat_id, 'بنچمارک دیگری در حال اجراست. برای لغو: /stop', cfg=cfg)
+        return
+    _TG_BOT_STATE['bench_lock'] = True
+    stop_kb = dict(inline_keyboard=[[dict(text='⛔ توقف بنچمارک', callback_data='stop')]])
+    msg_id = _panel_tg_send_or_edit(chat_id, f'⚡ شروع بنچمارک ({scope})\nایران: {iran_id}\nخارج: {abroad_id}\n...', reply_markup=stop_kb, cfg=cfg)
+    try:
+        panel_dispatch('benchmark', dict(iran_node=iran_id, abroad_node=abroad_id, scope=scope))
+    except Exception as exc:
+        _TG_BOT_STATE['bench_lock'] = False
+        _panel_tg_send_or_edit(chat_id, f'❌ خطا در شروع بنچمارک:\n{exc}', reply_markup=_panel_tg_menu_kb(), msg_id=msg_id, cfg=cfg)
+        return
+
+    def _watch():
+        last_txt = ''
+        try:
+            for _ in range(240):
+                time.sleep(2.5)
+                prog = panel_dispatch('progress', {})
+                running = bool(prog.get('running'))
+                tail = (prog.get('tail') or prog.get('text') or '').strip()[-2800:]
+                hdr = f"⚡ بنچمارک زنده ({'در حال اجرا...' if running else 'پایان یافت'})\nایران: {iran_id} ⇄ خارج: {abroad_id} ({scope})\n"
+                body = hdr + (f'\n{tail}' if tail else '\nدر حال آماده‌سازی...')
+                if body != last_txt:
+                    _panel_tg_send_or_edit(chat_id, body, reply_markup=(stop_kb if running else _panel_tg_menu_kb()), msg_id=msg_id, cfg=cfg)
+                    last_txt = body
+                if not running:
+                    break
+        finally:
+            _TG_BOT_STATE['bench_lock'] = False
+
+    _panel_threading.Thread(target=_watch, daemon=True).start()
+
+
+def _panel_tg_bot_reply(cmd, chat_id, cfg):
+    parts = cmd.strip().split()
+    if not parts:
+        return None
+    head = parts[0].lstrip('/').lower().split('@')[0]
+    arg1 = parts[1] if len(parts) > 1 else ''
+    arg2 = parts[2] if len(parts) > 2 else ''
+
+    if head in ('start', 'menu', 'help'):
+        return ('مدیریت کامل پنل TunTunnel از تلگرام.\nدستورات:\n/status · /tunnels · /nodes · /usage\n/doctor · /repair · /audit · /backup\n/bench · /stop\n/cause <name> · /logs <name>\n/quota <name|_global> <gb>\n/restart <name> · /readdress <id> <ip>', _panel_tg_menu_kb())
+    if head == 'status':
+        return (_panel_status_report(), _panel_tg_menu_kb())
+    if head == 'tunnels':
+        tdir = ROOT / 'tunnels'
+        rows = []
+        kb = []
+        if tdir.is_dir():
+            for pj in sorted(tdir.glob('*/pair.json')):
+                n = pj.parent.name
+                st = run(['systemctl', 'is-active', unit_name(n)], check=False)
+                up = st.returncode == 0 and (st.stdout or '').strip() == 'active'
+                rows.append(f"{'🟢' if up else '🔴'} {n}")
+                kb.append([dict(text=f'🔄 {n}', callback_data=f'restart:{n}'), dict(text=f'🔎 {n}', callback_data=f'cause:{n}')])
+        kb.append([dict(text='⬅️ منو', callback_data='menu')])
+        return ('تانل‌ها:\n' + ('\n'.join(rows) or 'تانلی ثبت نشده.'), dict(inline_keyboard=kb))
+    if head == 'nodes':
+        rows = _node_rows()
+        if not rows:
+            return ('سروری ثبت نشده است.', _panel_tg_menu_kb())
+        lines = [f"{'🇮🇷' if r.get('side')=='iran' else '🌍'} {r.get('alias') or r.get('id')} · {r.get('host')} ({r.get('id')})" for r in rows]
+        return ('سرورها:\n' + '\n'.join(lines), _panel_tg_menu_kb())
+    if head == 'usage':
+        u = _panel_usage_load()
+        lines = [f"📊 مصرف ماه {u['month']}:"]
+        for k in sorted(set(list(u['totals']) + list(u['quotas']))):
+            rx, tx = u['totals'].get(k, [0, 0])
+            gb = (rx + tx) / 1e9
+            q = u['quotas'].get(k)
+            lines.append(f"• {k}: {gb:.2f} GB" + (f" / {q} GB" if q else ''))
+        return ('\n'.join(lines) if len(lines) > 1 else 'هنوز مصرفی ثبت نشده.', _panel_tg_menu_kb())
+    if head == 'doctor':
+        d = _panel_doctor()
+        lines = [f"{'✅' if c['status']=='ok' else '⚠️'} {c['name']}: {c['detail']}" for c in d.get('checks', [])]
+        return ('🩺 دکتر سیستم:\n' + '\n'.join(lines), _panel_tg_menu_kb())
+    if head == 'repair':
+        r = _panel_doctor_repair()
+        return ('🛠 تعمیر انجام شد:\n' + ('\n'.join(r['repaired']) or 'موردی برای تعمیر نبود.'), _panel_tg_menu_kb())
+    if head == 'audit':
+        items = _panel_audit_list()[:10]
+        lines = [f"{it.get('at','')[-8:]} {it.get('action')} {it.get('detail','')}" for it in items]
+        return ('📜 ۱۰ رویداد آخر:\n' + ('\n'.join(lines) or 'خالی.'), _panel_tg_menu_kb())
+    if head == 'backup':
+        bk = _panel_backup()
+        return (f"💾 بکاپ v{bk['version']}\nتانل‌ها: {len(bk['tunnels'])}\nسهمیه‌ها: {len(bk.get('quotas',{}))}\nزمان: {bk['exported_at']}", _panel_tg_menu_kb())
+    if head == 'cause' and arg1:
+        r = _panel_cause_hint(arg1)
+        return (f"🔎 تشخیص علت {arg1}:\n" + '\n'.join(r['hints']), _panel_tg_menu_kb())
+    if head == 'logs' and arg1:
+        res = run(['journalctl', '--no-pager', '-u', unit_name(arg1), '-n', '25', '-o', 'cat'], check=False)
+        return (f"📄 لاگ {arg1}:\n{(res.stdout or res.stderr or 'خالی.')[-3000:]}", _panel_tg_menu_kb())
+    if head == 'restart' and arg1:
+        if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,19}', arg1):
+            return ('نام تانل نامعتبر است.', _panel_tg_menu_kb())
+        run(['systemctl', 'restart', unit_name(arg1)], check=False)
+        _panel_audit('bot_restart', arg1)
+        return (f'🔄 تانل {arg1} ری‌استارت شد.', _panel_tg_menu_kb())
+    if head == 'quota' and arg1 and arg2:
+        res = _panel_quota_save(dict(name=arg1, quota_gb=arg2))
+        _panel_audit('bot_quota', f'{arg1}={arg2}GB')
+        return (f"✅ سهمیه {arg1} ذخیره شد ({arg2} GB).", _panel_tg_menu_kb())
+    if head == 'readdress' and arg1 and arg2:
+        res = _panel_node_readdress(dict(id=arg1, host=arg2))
+        _panel_audit('bot_readdress', f"{res['old_host']}->{res['host']}")
+        return (f"✅ IP سرور {arg1} تغییر کرد: {res['old_host']} ← {res['host']}", _panel_tg_menu_kb())
+    if head == 'stop':
+        panel_dispatch('cancel', {})
+        _TG_BOT_STATE['bench_lock'] = False
+        return ('⛔ دستور توقف بنچمارک ارسال شد.', _panel_tg_menu_kb())
+    if head == 'bench':
+        if arg1 and arg2:
+            sc = parts[3] if len(parts) > 3 else 'quick'
+            _panel_tg_live_bench(chat_id, arg1, arg2, sc, cfg)
+            return None
+        rows = _node_rows()
+        ir = [r for r in rows if r.get('side') == 'iran']
+        ab = [r for r in rows if r.get('side') != 'iran']
+        if not ir or not ab:
+            return ('برای بنچمارک حداقل یک سرور ایران و یک سرور خارج لازم است.\nیا مستقیم: /bench <iran_id> <abroad_id> [quick|full]', _panel_tg_menu_kb())
+        kb = [[dict(text=f"🇮🇷 {r.get('alias') or r['id']}", callback_data=f"bir:{r['id']}")] for r in ir[:8]]
+        kb.append([dict(text='⬅️ منو', callback_data='menu')])
+        return ('سرور ایران را برای بنچمارک زنده انتخاب کنید:', dict(inline_keyboard=kb))
+    return ('دستور ناشناخته. /menu را بفرستید.', _panel_tg_menu_kb())
+
+
+def _panel_tg_bot_handle_update(upd, cfg):
+    allowed = str(cfg.get('telegram_chat') or '').strip()
+    if not allowed:
+        return None
+    msg = upd.get('message')
+    cb = upd.get('callback_query')
+    if msg:
+        cid = str((msg.get('chat') or {}).get('id', ''))
+        if cid != allowed:
+            return None
+        text = str(msg.get('text') or '').strip()
+        if not text:
+            return None
+        out = _panel_tg_bot_reply(text, cid, cfg)
+        if out:
+            return _panel_tg_send_or_edit(cid, out[0], out[1], cfg=cfg)
+        return None
+    if cb:
+        cid = str(((cb.get('message') or {}).get('chat') or {}).get('id', ''))
+        mid = (cb.get('message') or {}).get('message_id')
+        data = str(cb.get('data') or '')
+        if cid != allowed:
+            return None
+        try:
+            _panel_tg_call('answerCallbackQuery', dict(callback_query_id=cb['id']), cfg)
+        except Exception:
+            pass
+        if data.startswith('bir:'):
+            ir_id = data.split(':', 1)[1]
+            _TG_BOT_STATE['bench_draft'][cid] = ir_id
+            ab = [r for r in _node_rows() if r.get('side') != 'iran']
+            kb = [[dict(text=f"🌍 {r.get('alias') or r['id']}", callback_data=f"bab:{r['id']}")] for r in ab[:8]]
+            kb.append([dict(text='⬅️ منو', callback_data='menu')])
+            return _panel_tg_send_or_edit(cid, f'سرور خارج را انتخاب کنید (ایران: {ir_id}):', dict(inline_keyboard=kb), msg_id=mid, cfg=cfg)
+        if data.startswith('bab:'):
+            ab_id = data.split(':', 1)[1]
+            ir_id = _TG_BOT_STATE['bench_draft'].get(cid)
+            if not ir_id:
+                return _panel_tg_send_or_edit(cid, 'ابتدا سرور ایران را انتخاب کنید.', _panel_tg_menu_kb(), msg_id=mid, cfg=cfg)
+            _panel_tg_live_bench(cid, ir_id, ab_id, 'quick', cfg)
+            return None
+        if data.startswith('restart:'):
+            out = _panel_tg_bot_reply('/restart ' + data.split(':', 1)[1], cid, cfg)
+        elif data.startswith('cause:'):
+            out = _panel_tg_bot_reply('/cause ' + data.split(':', 1)[1], cid, cfg)
+        else:
+            out = _panel_tg_bot_reply('/' + data, cid, cfg)
+        if out:
+            return _panel_tg_send_or_edit(cid, out[0], out[1], msg_id=mid, cfg=cfg)
+    return None
+
+
+def _panel_tg_bot_start():
+    if _TG_BOT_STATE['started']:
+        return
+    _TG_BOT_STATE['started'] = True
+
+    def _loop():
+        while True:
+            cfg = _panel_alerts_load()
+            if not cfg.get('bot_enabled') or not cfg.get('telegram_token') or not cfg.get('telegram_chat'):
+                time.sleep(5)
+                continue
+            try:
+                res = _panel_tg_call('getUpdates', dict(offset=_TG_BOT_STATE['offset'], timeout=20, allowed_updates=['message', 'callback_query']), cfg, timeout=28)
+                for upd in (res or {}).get('result') or []:
+                    _TG_BOT_STATE['offset'] = max(_TG_BOT_STATE['offset'], int(upd.get('update_id', 0)) + 1)
+                    try:
+                        _panel_tg_bot_handle_update(upd, cfg)
+                    except Exception:
+                        pass
+            except Exception:
+                time.sleep(5)
+
+    _panel_threading.Thread(target=_loop, daemon=True).start()
+
+
+def _panel_node_readdress(data):
+    nid = str(data.get('id') or '').strip()
+    raw_host = str(data.get('host') or '').strip()
+    if not nid or not raw_host:
+        raise ValueError('شناسه نود و آدرس IP جدید الزامی است.')
+    try:
+        ip = ipaddress.ip_address(raw_host)
+        if ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified or '%' in str(ip):
+            raise ValueError
+    except ValueError:
+        raise ValueError('آدرس IP معتبر نیست.')
+    folder = ROOT / 'panel'
+    rows = _node_rows()
+    target = next((r for r in rows if r['id'] == nid), None)
+    if not target:
+        raise ValueError('سرور پیدا نشد.')
+    if any(r['host'] == str(ip) and r['id'] != nid for r in rows):
+        raise ValueError('این IP قبلاً برای سرور دیگری ثبت شده است.')
+    old_host = target['host']
+    target['host'] = str(ip)
+    write(folder / 'nodes.json', json.dumps(rows))
+    return dict(id=nid, old_host=old_host, host=str(ip))
 
 
 def _panel_traffic(names):
@@ -671,14 +1314,18 @@ class _PanelHandler(_panel_http.BaseHTTPRequestHandler):
             payload=_node_script()
             self.send_response_only(200);self.send_header('Content-Type','application/octet-stream')
             self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload);return
-        if self.path != '/' or self.headers.get_all('Host') != [self.server.host]:
+        bp = _panel_base_path()
+        valid_paths = (bp, bp + '/') if bp else ('/',)
+        if self.path not in valid_paths or self.headers.get_all('Host') != [self.server.host]:
             return self._reply(404, 'Not found.')
         self._reply(200)
 
     def do_POST(self):
         assert isinstance(self.server, _PanelServer)
         if self.path=='/node':return _node_relay(self)
-        if self.path != '/api':
+        bp = _panel_base_path()
+        valid_api = (bp + '/api',) if bp else ('/api',)
+        if self.path not in valid_api:
             return self._reply(404, 'Not found.')
         try:
             length, = self.headers.get_all('Content-Length', [])
@@ -725,22 +1372,26 @@ class _PanelHandler(_panel_http.BaseHTTPRequestHandler):
             if action == 'logout':
                 del srv.sessions[sid]
                 write(sessions, json.dumps(srv.sessions))
+                _panel_audit('logout', cfg['username'])
                 return 200, {}, ''
             if action in ('password', 'login'):
-                srv.failures = [t for t in srv.failures if now - t < 60]
+                srv.failures = [t for t in srv.failures if now - t < 900]
                 if len(srv.failures) >= 5:
-                    return 429, 'Too many attempts. Try again in one minute.'
+                    return 429, 'Too many attempts. Try again in 15 minutes.'
                 password = data.get('password' if action == 'login' else 'current')
                 if (not isinstance(password, str) or len(password) > 256 or
                         not secrets.compare_digest(_panel_hash(password, cfg['salt']), cfg['digest']) or
                         (action == 'login' and data.get('username') != cfg['username'])):
                     srv.failures.append(now)
+                    _panel_audit('login_failed', data.get('username', ''))
                     return 401, 'Invalid credentials.'
                 srv.failures.clear()
                 if action == 'password':
-                    _panel_save(cfg['username'], data.get('password'), cfg['port'], cfg['bind'])
+                    _panel_save(cfg['username'], data.get('password'), cfg['port'], cfg['bind'], cfg.get('public_host'))
                     srv.sessions.clear()
                     write(sessions, '{}')
+                    _panel_audit('password_changed', cfg['username'])
+                    _panel_alert_send(f'TunTunnel panel password changed on {_panel_public_host(cfg)}')
                     return 200, {}, ''
                 if len(srv.sessions) >= 32:
                     del srv.sessions[next(iter(srv.sessions))]
@@ -748,15 +1399,85 @@ class _PanelHandler(_panel_http.BaseHTTPRequestHandler):
                 self.remember = data.get('remember',True) is True
                 srv.sessions[hashlib.sha256(token.encode()).hexdigest()] = (now + (_PANEL_TTL if self.remember else 43200), cfg['salt'])
                 write(sessions, json.dumps(srv.sessions))
+                _panel_audit('login', cfg['username'])
                 return 200, {'username': cfg['username']}, token
+            if action == 'doctor':
+                _panel_audit('doctor')
+                return 200, _panel_doctor()
+            if action == 'audit':
+                return 200, dict(items=_panel_audit_list())
+            if action == 'alerts':
+                acfg = _panel_alerts_load()
+                return 200, dict(telegram_set=bool(acfg['telegram_token'] and acfg['telegram_chat']), telegram_chat=acfg['telegram_chat'], webhook=acfg['webhook'], telegram_proxy=acfg.get('telegram_proxy', ''), bot_enabled=bool(acfg.get('bot_enabled', True)))
+            if action == 'alertsave':
+                res = _panel_alerts_save(data)
+                _panel_audit('alertsave', f"tg={res['telegram_set']} hook={res['webhook_set']} pxy={res['proxy_set']}")
+                return 200, res
+            if action == 'tgstatus':
+                msg = _panel_status_report()
+                res = _panel_alert_send(msg)
+                _panel_audit('tgstatus', ','.join(res['sent']) or 'err')
+                return 200, dict(text=msg, **res)
+            if action == 'basepath':
+                return 200, dict(base_path=_panel_base_path())
+            if action == 'basepathsave':
+                res = _panel_base_path_save(data)
+                _panel_audit('basepathsave', res['base_path'] or '/')
+                return 200, res
+            if action == 'alerttest':
+                res = _panel_alert_send(f'TunTunnel test alert from {_panel_public_host(cfg)} ({time.strftime("%H:%M:%S")})')
+                _panel_audit('alerttest', ','.join(res['sent']) or 'none')
+                return 200, res
+            if action == 'backup':
+                _panel_audit('backup')
+                return 200, _panel_backup()
+            if action == 'restore':
+                res = _panel_backup_restore(data)
+                _panel_audit('restore', f"quotas={res['restored_quotas']}")
+                return 200, res
+            if action == 'usage':
+                return 200, _panel_usage_load()
+            if action == 'quotasave':
+                res = _panel_quota_save(data)
+                _panel_audit('quotasave', f"{data.get('name')}={data.get('quota_gb')}GB")
+                return 200, res
+            if action == 'cause':
+                return 200, _panel_cause_hint(data.get('name'))
+            if action == 'readdress':
+                res = _panel_node_readdress(data)
+                _panel_audit('readdress', f"{res['old_host']}->{res['host']}")
+                return 200, res
+            if action == 'sessions':
+                return 200, dict(count=len(srv.sessions), current=True)
+            if action == 'revokesessions':
+                keep = {sid: srv.sessions[sid]} if sid in srv.sessions else {}
+                revoked = len(srv.sessions) - len(keep)
+                srv.sessions = keep
+                write(sessions, json.dumps(srv.sessions))
+                _panel_audit('revokesessions', f'revoked={revoked}')
+                return 200, dict(revoked=revoked, count=len(srv.sessions))
+            if action == 'certissue':
+                res = _panel_cert_issue(data)
+                _panel_audit('certissue', res['domain'])
+                return 200, res
+            if action == 'doctorrepair':
+                res = _panel_doctor_repair()
+                _panel_audit('doctorrepair', ','.join(res['repaired']) or 'none')
+                return 200, res
             if action == 'traffic':
                 counters = _panel_traffic(srv.tunnel_names)
+                _panel_usage_update(counters)
                 return 200, dict(at=time.monotonic(), counters=counters)
             if action in ('mesh','meshnet','meshdelete','meshtunnel'):
-                try:return 200,_mesh_manage(action,data)
+                try:
+                    res = _mesh_manage(action,data)
+                    _panel_audit(action, data.get('name', data.get('id', '')))
+                    return 200, res
                 except OSError:raise ValueError('ارتباط با نود قطع شد؛ وضعیت را تازه کنید.')
             if action=='nodes':return 200,_panel_nodes()
             result = panel_dispatch(action, data)
+            if action not in ('state', 'progress', 'logs', 'report', 'latest'):
+                _panel_audit(action, data.get('name', ''))
             if action == 'state':
                 result['privateKinds'] = PRIVATE_KINDS
                 result['v6Inside'] = V6_INSIDE
@@ -767,9 +1488,9 @@ class _PanelHandler(_panel_http.BaseHTTPRequestHandler):
 
 
 class _PanelServer(_panel_http.ThreadingHTTPServer):
-    def __init__(self, port, tls, bind):
+    def __init__(self, port, tls, bind, public_host=None):
         super().__init__((bind, port), _PanelHandler)
-        self.host = bind + ':' + str(self.server_port)
+        self.host = (public_host or bind) + ':' + str(self.server_port)
         self.tls = tls
         self.slots = _panel_threading.BoundedSemaphore(16)
         self.tunnel_names = []
@@ -803,17 +1524,36 @@ def _panel_server():
     tls.minimum_version = _panel_ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(str(folder / 'cert.pem'), str(folder / 'key.pem'))
     cfg = _panel_auth()
-    return _PanelServer(cfg['port'], tls, cfg['bind'])
+    return _PanelServer(cfg['port'], tls, cfg['bind'], cfg.get('public_host'))
 
 
 def _panel_display():
     cfg = _panel_auth()
-    port, bind = cfg['port'], cfg['bind']
+    port, bind, pub = cfg['port'], cfg['bind'], _panel_public_host(cfg)
     cert = _panel_ssl.PEM_cert_to_DER_cert((ROOT / 'panel' / 'cert.pem').read_text())
-    print(f'TunTunnel panel: https://{bind}:{port}/')
+    print(f'TunTunnel panel: https://{pub}:{port}/')
     if bind == '127.0.0.1':
         print(f'Remote access: ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} user@SERVER')
     print('Verify self-signed certificate SHA-256:', hashlib.sha256(cert).hexdigest().upper())
+
+
+def _issue_panel_cert(folder, public_host, is_domain):
+    if is_domain and shutil.which('certbot'):
+        res = run(['certbot', 'certonly', '--standalone', '-d', public_host,
+                   '--non-interactive', '--agree-tos', '--register-unsafely-without-email'], check=False)
+        live = Path('/etc/letsencrypt/live') / public_host
+        if res.returncode == 0 and (live / 'fullchain.pem').is_file() and (live / 'privkey.pem').is_file():
+            shutil.copyfile(live / 'fullchain.pem', folder / 'cert.pem')
+            shutil.copyfile(live / 'privkey.pem', folder / 'key.pem')
+            (folder / 'key.pem').chmod(0o600)
+            return
+        print(f'certbot failed for {public_host}; using self-signed TLS certificate.')
+    san = f'DNS:{public_host}' if is_domain else f'IP:{public_host}'
+    run(['openssl', 'req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-sha256', '-days', '825',
+         '-subj', f'/CN={public_host}', '-addext', f'subjectAltName={san}',
+         '-addext', 'basicConstraints=critical,CA:FALSE',
+         '-keyout', folder / 'key.pem', '-out', folder / 'cert.pem'])
+    (folder / 'key.pem').chmod(0o600)
 
 
 def _panel_setup(unit):
@@ -822,13 +1562,23 @@ def _panel_setup(unit):
         raise RuntimeError('Panel already exists. Use tuntunnel panel password or remove.')
     username, password = _panel_credentials()
     bind = '127.0.0.1'
+    public_host = '127.0.0.1'
+    is_domain = False
     if sys.stdin.isatty() and sys.stdout.isatty():
-        print('Local SSH access is safest. Other IPs expose admin access; restrict the firewall first.')
-        value = input('Panel IPv4 address [127.0.0.1]: ').strip()
-        if value:
+        detected = _primary_ipv4()
+        print('Local SSH access is safest. Public IP/domain exposes admin access; restrict the firewall first.')
+        value = input(f'Panel IPv4 address or domain [{detected}]: ').strip() or detected
+        try:
             bind = str(ipaddress.IPv4Address(value))
             if bind != '127.0.0.1' and (bind not in local_ips() or ipaddress.ip_address(bind).is_unspecified):
                 raise ValueError('Choose an assigned interface IP.')
+            public_host = bind
+        except ipaddress.AddressValueError:
+            if not re.fullmatch(r'(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+', value) or not any(c.isalpha() for c in value):
+                raise ValueError('Enter a valid IPv4 address or domain name.')
+            bind = '0.0.0.0'
+            public_host = value.lower()
+            is_domain = True
     with socket.socket() as probe:
         try:
             probe.bind((bind, 8443))
@@ -838,12 +1588,8 @@ def _panel_setup(unit):
     folder.mkdir(mode=0o700, parents=True)
     try:
         prerequisites()
-        _panel_save(username, password, port, bind)
-        run(['openssl', 'req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-sha256', '-days', '825',
-             '-subj', f'/CN={bind}', '-addext', f'subjectAltName=IP:{bind}',
-             '-addext', 'basicConstraints=critical,CA:FALSE',
-             '-keyout', folder / 'key.pem', '-out', folder / 'cert.pem'])
-        (folder / 'key.pem').chmod(0o600)
+        _panel_save(username, password, port, bind, public_host)
+        _issue_panel_cert(folder, public_host, is_domain)
         if os.environ.get('TE_SOURCE') and _self_path() != SELF:
             install_manager()
         if not os.access(SELF, os.X_OK):
@@ -888,6 +1634,7 @@ def panel_main(command):
     unit = UNITS / _PANEL_UNIT
     folder = ROOT / 'panel'
     if command == 'serve':
+        _panel_tg_bot_start()
         with _panel_server() as server:
             notify = os.environ.pop('NOTIFY_SOCKET', None)
             if notify:
@@ -903,7 +1650,7 @@ def panel_main(command):
         password = _panel_password()
         with _panel_lock():
             cfg = _panel_auth()
-            _panel_save(cfg['username'], password, cfg['port'], cfg['bind'])
+            _panel_save(cfg['username'], password, cfg['port'], cfg['bind'], cfg.get('public_host'))
         print('Panel password changed. Sign in again.')
     elif command == 'remove':
         if unit.exists():
@@ -930,7 +1677,7 @@ def panel_startup():
     skipped = ROOT / '.panel-skipped'
     try:
         if (ROOT / 'panel').exists():
-            panel_main('status')
+            return  # URL is shown under Host in the main header; don't re-print on every run.
         elif sys.stdin.isatty() and sys.stdout.isatty() and not skipped.exists():
             if input('Set up HTTPS admin panel now? [Y/n] ').strip().lower() in ('', 'y', 'yes'):
                 panel_main('setup')

@@ -142,14 +142,14 @@ def test_all_interactive_menus():
          patch.object(cli, 'all_tunnels', return_value=[]), \
          patch.object(cli, 'find_best_tunnel_wizard', side_effect=lambda: calls.append('bench')), \
          patch.object(cli, 'configure_tunnel_wizard', side_effect=lambda: calls.append('config')), \
-         patch.object(cli, 'spoof_test_wizard', side_effect=lambda: (calls.append('spoof_test'), cli.choose('Spoof submenu', []))[1]), \
+         patch.object(cli, 'web_panel_menu', side_effect=lambda: (calls.append('panel'), cli.choose('Panel submenu', []))[1]), \
          patch.object(cli, 'create_network_wizard', side_effect=lambda: calls.append('network')), \
          patch.object(cli, 'manage_tunnels_wizard', side_effect=lambda: calls.append('manage')), \
          patch.object(cli, 'update_menu', side_effect=lambda: calls.append('update')), \
          patch.object(cli, 'uninstall', side_effect=lambda: (calls.append('uninstall'), False)[1]), \
          patch.object(cli, 'join', side_effect=lambda ns: calls.append(('join', ns.code))):
         run_inputs(cli.wizard, ['1', '2', '3', '0', '4', '5', '6', '7', 'tuntunnel://abc', '0'])
-    assert calls == ['bench', 'config', 'spoof_test', 'network', 'manage', 'update', 'uninstall', ('join', 'tuntunnel://abc')], calls
+    assert calls == ['bench', 'config', 'panel', 'network', 'manage', 'update', 'uninstall', ('join', 'tuntunnel://abc')], calls
 
     # 2. configure_from_benchmark
     body = (
@@ -182,10 +182,11 @@ def test_all_interactive_menus():
          patch.object(cli, 'link_test', side_effect=lambda n: mcalls.append(('test', n))), \
          patch.object(cli, 'tunnel_metrics', side_effect=lambda: mcalls.append('metrics')), \
          patch.object(cli, 'restart_all', side_effect=lambda: mcalls.append('restart_all')), \
+         patch.object(cli, 'spoof_test_wizard', side_effect=lambda: mcalls.append('spoof_test')), \
          patch.object(cli, 'auto_refresh', side_effect=lambda **kw: mcalls.append(('ar', kw))):
-        _, overview = run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '3', '4', '5', '0'])
+        _, overview = run_inputs(cli.manage_tunnels_wizard, ['1', '1', '2', '1', '3', '4', '5', '6', '0'])
     assert 'Auto Refresh' not in overview and 'Live tunnel table' not in overview
-    assert mcalls == [('single', '1'), ('opt', '1'), 'metrics', 'restart_all', 'health'], mcalls
+    assert mcalls == [('single', '1'), ('opt', '1'), 'metrics', 'restart_all', 'health', 'spoof_test'], mcalls
 
     # Per-tunnel menu
     scalls = []
